@@ -369,50 +369,71 @@ class DeductionPreprocessor:
         self._event_fts_dirty = True
 
     def retrieve_latest_intervention(self) -> dict | None:
-        """检索最近的用户干预或不可变目标指令。
+        """检索最近的一条用户干预或不可变目标指令。
 
-        优先用 LanceDB 的 .where() 过滤下推（避免整表 to_arrow 扫描）；不支持时回退全表扫描。
+        兼容接口：内部走 retrieve_directives(limit=1)。多条指令场景
+        （反事实假设 + 推演前目标 + 导演提示并存）请用 retrieve_directives。
+        """
+        directives = self.retrieve_directives(limit=1)
+        return directives[0] if directives else None
+
+    def retrieve_directives(self, limit: int = 3) -> list[dict]:
+        """检索按优先级排序的前 N 条外部指令（干预/不可变目标/导演提示）。
+
+        锚点链路修复：旧版只返回最高优先级一条——反事实假设（priority 0.95）
+        在场时会遮蔽推演前目标（0.9）与导演提示（0.95），决策 prompt 的
+        「外部指令」槽位丢失锚点信息。现按 (-priority, -round_number) 排序、
+        内容去重后返回至多 limit 条。
+
+        优先用 LanceDB 的 .where() 过滤下推（避免整表 to_arrow 扫描）；
+        不支持时回退全表扫描。
         """
         if self._event_table is None:
-            return None
+            return []
         where_clause = ("priority >= 0.9 OR "
                         "event_type IN ('user_intervention', 'immutable_goal')")
+        items: list[dict] = []
         try:
             rows = self._event_table.search().where(where_clause).limit(100).to_list()
-            interventions = [{
+            items = [{
                 "content": r.get("content", ""),
                 "round_number": r.get("round_number", 0) or 0,
                 "priority": r.get("priority", 0.0) or 0.0,
             } for r in rows]
-            if interventions:
-                interventions.sort(key=lambda x: (-x["priority"], -x["round_number"]))
-                return interventions[0]
-            return None
         except Exception:
-            return self._intervention_scan()
+            items = self._scan_directives()
+        items.sort(key=lambda x: (-x["priority"], -x["round_number"]))
+        out: list[dict] = []
+        seen: set[str] = set()
+        for it in items:
+            content = str(it.get("content", "") or "").strip()
+            if not content or content in seen:
+                continue
+            seen.add(content)
+            out.append(it)
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
 
-    def _intervention_scan(self) -> dict | None:
-        """回退路径：全表扫描筛选干预/目标（旧实现，兼容不支持 where 的环境）。"""
+    def _scan_directives(self) -> list[dict]:
+        """回退路径：全表扫描筛选干预/目标（兼容不支持 where 的环境）。"""
         try:
             raw = self._event_table.to_arrow().to_pydict()
             has_priority = "priority" in raw
             has_etype = "event_type" in raw
-            interventions = []
+            items = []
             for i in range(len(raw["event_id"])):
                 p = raw.get("priority", [0])[i] if has_priority else 0
                 et = raw.get("event_type", [""])[i] if has_etype else ""
                 if p >= 0.9 or et in ("user_intervention", "immutable_goal"):
-                    interventions.append({
+                    items.append({
                         "content": raw["content"][i],
                         "round_number": raw["round_number"][i],
                         "priority": p,
                     })
-            if interventions:
-                interventions.sort(key=lambda x: (-x["priority"], -x.get("round_number", 0)))
-                return interventions[0]
+            return items
         except Exception:
-            pass
-        return None
+            return []
 
     _EVENT_EXCLUDED_TYPES = frozenset({"immutable_goal", "user_intervention"})
 

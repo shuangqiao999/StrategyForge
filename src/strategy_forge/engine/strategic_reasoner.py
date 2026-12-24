@@ -171,15 +171,32 @@ class StrategicReasoner:
         return self._per_agent_goals.get(agent.entity_id, self._immutable_goals)
 
     def _cached_intervention(self, round_number: int) -> str:
-        """Fetch latest intervention, cached per round."""
+        """Fetch external directives, cached per round.
+
+        锚点链路修复：旧版只取最高优先级一条——反事实假设（priority 0.95）
+        在场时会遮蔽推演前目标（0.9）与导演提示，「外部指令」槽位丢失锚点。
+        现取前 3 条（preprocessor.retrieve_directives，按内容去重）；
+        预处理器不支持批量接口时回退旧的单条接口。
+        """
         if self._intervention_round == round_number and self._intervention_cache is not None:
             return self._intervention_cache
         self._intervention_round = round_number
         if self._preprocessor is not None:
             try:
-                iv = self._preprocessor.retrieve_latest_intervention()
-                if iv:
-                    self._intervention_cache = iv.get("content", "")
+                fetch_multi = getattr(self._preprocessor, "retrieve_directives", None)
+                if callable(fetch_multi):
+                    items = fetch_multi(limit=3) or []
+                else:
+                    single = self._preprocessor.retrieve_latest_intervention()
+                    items = [single] if single else []
+                contents: list[str] = []
+                for it in items:
+                    c = str((it or {}).get("content", "") or "").strip()
+                    if c and c not in contents:
+                        contents.append(c)
+                if contents:
+                    self._intervention_cache = ("\n".join(f"- {c}" for c in contents)
+                                                if len(contents) > 1 else contents[0])
                     return self._intervention_cache
             except Exception:
                 pass
@@ -423,6 +440,13 @@ class StrategicReasoner:
         # 干预/目标关键词分词每轮只提取一次（jieba 有缓存，仍避免逐候选重复调用）
         intervention_kws = _match_keywords(intervention_text) if intervention_text else []
         goal_kws = _match_keywords(" ".join(agent.goals)) if agent.goals else []
+        # 锚点对齐关键词：与干预/目标同款走 jieba 分词——旧版
+        # [\u4e00-\u9fff]{2,4} 贪婪定长切块横跨词边界（"保障粮食安全和能源供应"
+        # → "保障粮食"/"安全和能"/"源供应"），锚点句几乎无法被候选命中；
+        # 且旧版在逐候选循环内重算，现提出循环外每轮一次。
+        imm_kws: set[str] = set()
+        for _g in (_agent_goals or []):
+            imm_kws.update(_match_keywords(_g))
         for c in candidates:
             score = 0.0
             # Risk penalty
@@ -442,11 +466,9 @@ class StrategicReasoner:
                 score += 0.2
             # Global immutable-goal alignment bonus: reward candidates whose
             # rationale engages with the core deduction question's keywords
-            if _agent_goals:
-                imm_kws = {w for g in _agent_goals
-                           for w in re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z]{3,}", g)}
-                text = c.get("content", "") + c.get("rationale", "")
-                hits = sum(1 for kw in imm_kws if kw in text)
+            # （分词关键词对 cand_text 统一小写匹配）
+            if imm_kws:
+                hits = sum(1 for kw in imm_kws if kw in cand_text)
                 if hits >= 2:
                     score += 0.4
                 elif hits == 1:

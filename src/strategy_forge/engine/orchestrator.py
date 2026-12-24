@@ -248,6 +248,12 @@ class DeductionOrchestrator:
         self._max_actions: int = 3
         self._quick_mode: bool = False
         self._goal_resolution: str = ""
+        # 锚点收敛痕迹（随报告落盘供前端展示"核心锚点收敛了吗、结论是什么"）：
+        # 是否收敛 / 收敛轮次 / 判定次数 / 最近一次未收敛检查的缺口描述
+        self._goal_converged: bool = False
+        self._goal_converged_round: int = 0
+        self._goal_check_count: int = 0
+        self._goal_last_gap: str = ""
         # P2: 书籍模式（book_id 非空）——本体/图谱/情报在书籍摄入时已完成，
         # 会话启动时只物化资产（引擎已复制图目录），跳过重复摄入
         self._book_id: str = str(getattr(session, "book_id", "") or "")
@@ -1348,12 +1354,16 @@ class DeductionOrchestrator:
             # ── 目标收敛检查：每 conv_interval 轮判定核心问题是否已可明确回答 ──
             if (pre_goals and rnd < total_rounds and rnd >= conv_interval
                     and rnd % conv_interval == 0):
+                self._goal_check_count = getattr(self, "_goal_check_count", 0) + 1
                 resolved, verdict = await self._check_goal_convergence(rounds)
                 if resolved:
                     self._goal_resolution = verdict
+                    self._goal_converged = True
+                    self._goal_converged_round = rnd
                     self._log("simulation",
                               f"目标收敛检查(第{rnd}轮): 核心问题已有明确答案，提前收束 — {verdict}")
                     break
+                self._goal_last_gap = verdict or ""
                 if verdict:
                     self._log("simulation", f"目标收敛检查(第{rnd}轮): 尚未收敛 — {verdict}")
                     # 导演反馈闭环：把"缺失的决定性事件"注入后续轮次，
@@ -1440,6 +1450,24 @@ class DeductionOrchestrator:
             logger.debug("[Orchestrator] 目标收敛判定失败(忽略): %s", e)
         return False, ""
 
+    def _goal_resolution_payload(self) -> dict | None:
+        """锚点（推演前目标）收敛情况，随报告落盘供前端展示。
+
+        未设置推演前目标时返回 None（payload 不携带该键，普通推演零变化）。
+        全部 getattr 兜底：object.__new__ 构造的最小实例可能未跑 __init__。
+        """
+        goals = [str(g) for g in (getattr(self, "_pre_goals", []) or []) if str(g).strip()]
+        if not goals:
+            return None
+        return {
+            "goals": goals,
+            "converged": bool(getattr(self, "_goal_converged", False)),
+            "resolution": getattr(self, "_goal_resolution", "") or "",
+            "converged_round": int(getattr(self, "_goal_converged_round", 0) or 0),
+            "checks": int(getattr(self, "_goal_check_count", 0) or 0),
+            "last_gap": getattr(self, "_goal_last_gap", "") or "",
+        }
+
     async def _phase5_report(self) -> None:
         _current_phase.set("report")
         # 修复（P2）：phase5 此前无取消检查——用户在报告阶段点取消仍会
@@ -1488,6 +1516,12 @@ class DeductionOrchestrator:
             "deviation_analysis": report.deviation_analysis,
             "conclusion": report.conclusion,
         }
+        # 锚点收敛情况随报告落盘（前端报告页展示"核心锚点收敛了吗、结论
+        # 是什么"）——旧版 _goal_resolution 只注入 LLM prompt，用户看不到
+        # 结构化结论，只能自己在叙事正文里淘。
+        _grp = self._goal_resolution_payload()
+        if _grp is not None:
+            report_payload["goal_resolution"] = _grp
         # P3: 反事实推演信息随报告落盘（前端/API 展示分支点与假设）
         _cf_branch = getattr(self, "_branch_chapter_obj", None)
         _cf_hyp = getattr(self, "_counterfactual", "")

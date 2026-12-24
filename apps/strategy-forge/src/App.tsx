@@ -75,6 +75,16 @@ interface ReportData {
     // P1a：win_score 语义澄清（逼近度连续分≠达标），后端裁决随 payload 下发
     score_note?: string;
   };
+  // ── 锚点（推演前目标）收敛情况：核心锚点是否收敛、结论是什么 ──
+  // 后端随报告落盘（goal_resolution）；未设置推演前目标时不下发。
+  goal_resolution?: {
+    goals?: string[];
+    converged?: boolean;
+    resolution?: string;
+    converged_round?: number;
+    checks?: number;
+    last_gap?: string;
+  };
   // ── P3/P4 反事实推演：分支点信息 + 差分分析（分析师视角，含正典基线） ──
   counterfactual?: {
     branch_title?: string;
@@ -1045,7 +1055,13 @@ export default function App() {
         body: JSON.stringify({
           title: title.trim() || "集成推演",
           source_material: sourceMaterial,
-          config: { domain, total_rounds: rounds, quick_mode: quickMode },
+          config: {
+            domain, total_rounds: rounds, quick_mode: quickMode,
+            // 锚点继承：创建页设置的推演前目标（核心锚点）必须带入集成
+            // 推演的每次运行——否则 N 次运行全部无锚点，"集成"沦为无
+            // 方向即兴表演的重复（旧版静默丢弃用户设置）。
+            pre_goals: preGoal.trim() ? [preGoal.trim()] : [],
+          },
           n_runs: ensRuns,
         }),
       });
@@ -1065,7 +1081,7 @@ export default function App() {
       alert("发起集成推演失败: " + (err.message || "未知错误"));
     }
     setEnsStarting(false);
-  }, [sourceMaterial, title, domain, rounds, quickMode, ensRuns, pollEnsemble]);
+  }, [sourceMaterial, title, domain, rounds, quickMode, ensRuns, pollEnsemble, preGoal]);
 
   const handleEnsembleCancel = useCallback(async () => {
     if (!ensJob || ensJob.status !== "running") return;
@@ -1561,7 +1577,7 @@ export default function App() {
         <div className="mb-4 bg-bg border border-border rounded-[10px] p-4">
           <div style={{ fontSize: 13, fontWeight: 700, color: "#cbd5e1", marginBottom: 4 }}>🎲 集成推演（共识聚合）</div>
           <div style={{ fontSize: 11, color: "#64748b", marginBottom: 8, lineHeight: 1.6 }}>
-            对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。
+            对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置，含推演前目标锚点），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 8 }}>
             <select
@@ -1894,6 +1910,30 @@ export default function App() {
                           {report.verdict.score_note && (
                             <div style={{ fontSize: 12, color: "#64748b", marginTop: 6, lineHeight: 1.5 }}>
                               ℹ️ {report.verdict.score_note}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* ── 锚点（推演前目标）收敛情况：核心锚点是否收敛、结论 ── */}
+                      {report.goal_resolution && (report.goal_resolution.goals || []).length > 0 && (
+                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${report.goal_resolution.converged ? "#a855f7" : "#f59e0b"}` }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#94a3b8", marginBottom: 8 }}>
+                            🎯 推演目标（核心锚点）· {report.goal_resolution.converged
+                              ? `已收敛（第 ${report.goal_resolution.converged_round || "?"} 轮）`
+                              : "未收敛"}
+                          </div>
+                          {(report.goal_resolution.goals || []).map((g: string, i: number) => (
+                            <div key={`goal-${i}`} style={{ fontSize: 13, color: "#e2e8f0", marginBottom: 4, lineHeight: 1.5 }}>◆ {g}</div>
+                          ))}
+                          {report.goal_resolution.converged ? (
+                            <div style={{ fontSize: 13, color: "#d8b4fe", marginTop: 6, lineHeight: 1.6 }}>
+                              ✅ 收敛结论：{report.goal_resolution.resolution || "—"}
+                            </div>
+                          ) : (
+                            <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, lineHeight: 1.6 }}>
+                              经 {report.goal_resolution.checks || 0} 次判定尚未得出明确答案
+                              {report.goal_resolution.last_gap ? `；最近一次判定仍缺：${report.goal_resolution.last_gap}` : ""}
                             </div>
                           )}
                         </div>
