@@ -362,7 +362,12 @@ class SimulationEngine:
         self._event_category_log: dict[str, dict] = {}
         self._reflection_baselines: dict[str, dict[str, float]] = {}
         # 修复（第二轮审计）：指标告急反思冷却记录（agent_id → 触发轮号）
-        self._last_metric_alert_round: dict[str, int] = {}
+        # 修复（反思闸门补遗）：指标告急冷却记录改为每指标独立
+        # {agent_id: {metric: round}}——旧版每 agent 共享一个时间戳：
+        # 指标 A 告急触发反思后，3 轮冷却窗口内新出现的指标 B 危机会被
+        # A 的冷却挡掉（新危机等旧危机冷却=耽误事）。现各指标冷却互不干扰，
+        # 首次告急仍立即触发（缺省 -10）。
+        self._last_metric_alert_round: dict[str, dict[str, int]] = {}
         # 反思轮间隔初始化：改用已播种的 self._rng（旧版用未播种全局 random，
         # 跨重启不可复现）
         self._last_reflection_round_n: dict[str, int] = {
@@ -596,7 +601,9 @@ class SimulationEngine:
             "_env_snapshots": {k: [dict(s) for s in v]
                                for k, v in getattr(self, "_env_snapshots", {}).items()},
             "_last_reflection_round_n": dict(getattr(self, "_last_reflection_round_n", {})),
-            "_last_metric_alert_round": dict(getattr(self, "_last_metric_alert_round", {})),
+            "_last_metric_alert_round": {k: dict(v) for k, v in
+                                         (getattr(self, "_last_metric_alert_round", {}) or {}).items()
+                                         if isinstance(v, dict)},
             "_last_round_outcomes": dict(getattr(self, "_last_round_outcomes", {})),
             "_prev_rel_map": {k: {"allies": list(v.get("allies", [])),
                                   "opponents": list(v.get("opponents", []))}
@@ -655,7 +662,14 @@ class SimulationEngine:
         self._reflection_baselines = saved.get("_reflection_baselines", {})
         self._env_snapshots = saved.get("_env_snapshots", {})
         self._last_reflection_round_n = saved.get("_last_reflection_round_n", {})
-        self._last_metric_alert_round = saved.get("_last_metric_alert_round", {})
+        # 旧快照兼容：旧版 _last_metric_alert_round 为 {agent: int}（每 agent
+        # 共享冷却），新版为 {agent: {metric: int}}（每指标独立）。恢复时把
+        # 遗留 int 值归一为空 dict——代价仅是恢复后首次告急多触发一次反思
+        # （无害），好过结构不匹配导致后续 .get(m) 崩溃。
+        self._last_metric_alert_round = {
+            k: (dict(v) if isinstance(v, dict) else {})
+            for k, v in (saved.get("_last_metric_alert_round") or {}).items()
+        }
         self._last_round_outcomes = saved.get("_last_round_outcomes", {})
         self._prev_rel_map = saved.get("_prev_rel_map", {})
         # 恢复规则注册表（含同步影子）
@@ -1175,15 +1189,17 @@ class SimulationEngine:
         # 量化模式补充：指标告急触发反思
         if state is not None and rule_engine is not None:
             thr_map = getattr(rule_engine, "thresholds", lambda: {})()
+            # 每指标独立冷却：同一指标持续告急每 3 轮至多反思一次（防同一
+            # 情境反复烧 token）；但不同指标各自独立计时——新出现的危机指标
+            # 立即触发，不被其他指标的冷却窗口挡掉（旧版每 agent 共享一个
+            # 时间戳：指标 A 触发后指标 B 的危机会被挡 3 轮）
+            alert_map = self._last_metric_alert_round.setdefault(agent_id, {})
             for m, v in getattr(state, "metrics", {}).items():
                 thr = thr_map.get(m, 0)
                 if thr > 0 and v <= thr * 1.3:
-                    # 修复（第二轮审计）：冷却——旧版指标持续低于告警线期间
-                    # 每轮都触发一次反思 LLM 调用（可达多轮），烧 token 且
-                    # 日志刷屏。现每 agent 至多每 3 轮触发一次。
-                    last_alert = self._last_metric_alert_round.get(agent_id, -10)
+                    last_alert = alert_map.get(m, -10)
                     if round_number - last_alert >= 3:
-                        self._last_metric_alert_round[agent_id] = round_number
+                        alert_map[m] = round_number
                         return f"指标告急({m}={v:.0f},阈={thr:.0f})"
         # 条件5: 内源主动自省（每5轮，但要有足够自身素材才触发）
         if round_number > 0 and round_number % 5 == 0 and len(_own_active_events()) >= 2:

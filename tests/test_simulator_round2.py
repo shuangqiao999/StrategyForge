@@ -9,7 +9,8 @@
 4. 声誉更新多目标拆分（"乙方、丙方"）+ target 为名称/ID 双形态解析
 5. 环境趋势快照真实轮号（_round 键）+ 下划线内部键不参与 diff +
    旧快照无轮号时回退下标标签
-6. _should_reflect 指标告急冷却（每 agent 至多每 3 轮一次）
+6. _should_reflect 指标告急冷却（每指标独立 3 轮窗口，新危机指标不被
+   其他指标冷却挡掉）+ 旧快照 int 格式恢复归一
 7. _should_reflect _own_active_events 全历史按 agent 过滤
    （旧版全局最近 10 条窗口 → 多智能体时自身素材被挤出 → 恒不触发）
 8. _flush_final_delays force 参数 + flush_pending_delays_final 公开入口
@@ -54,7 +55,7 @@ def test_mechanism_state_snapshot_roundtrip():
     ]
     eng._event_category_log["a1"] = {"attack": [{"round": 2, "content": "试探进攻"}]}
     eng.reasoner._trust_matrix["a1"]["乙方"] = -2.5
-    eng._last_metric_alert_round["a1"] = 7
+    eng._last_metric_alert_round["a1"] = {"strength": 7}
 
     saved = json.loads(json.dumps(eng.get_state(), ensure_ascii=False))  # 硬契约
     eng2 = _mk_engine()
@@ -62,7 +63,7 @@ def test_mechanism_state_snapshot_roundtrip():
 
     assert eng2._pending_corrections == eng._pending_corrections
     assert eng2._event_category_log == eng._event_category_log
-    assert eng2._last_metric_alert_round == {"a1": 7}
+    assert eng2._last_metric_alert_round == {"a1": {"strength": 7}}
     # 信任矩阵必须保持嵌套 defaultdict（record_interaction 直接 [] 访问，
     # 纯 dict 恢复会在新 source 键上 KeyError）
     from collections import defaultdict
@@ -183,6 +184,48 @@ def test_metric_alert_reflection_cooldown():
     # 冷却期满（14-11=3 ≥ 3）再次触发
     r4 = eng._should_reflect("a1", 14, st, re_)
     assert r4 is not None and r4.startswith("指标告急")
+
+
+class _FakeRE2:
+    def thresholds(self):
+        return {"strength": 20.0, "morale": 30.0}
+
+
+class _FakeState2:
+    # 两个指标均告急：strength 10 ≤ 26，morale 20 ≤ 39
+    metrics = {"strength": 10.0, "morale": 20.0}
+
+
+def test_metric_alert_cooldown_per_metric_not_shared():
+    """反思闸门补遗回归：冷却按指标独立，不按 agent 共享。
+
+    旧版每 agent 共享一个冷却时间戳——strength 在第 11 轮触发反思后，
+    第 12 轮 morale 新告急会被 strength 的冷却挡掉（新危机等旧危机冷却）。
+    现各指标独立计时：morale 的危机立即触发。
+    """
+    eng = _mk_engine()
+    eng._last_reflection_round_n["a1"] = 10  # 避免条件3干扰
+    re_, st = _FakeRE2(), _FakeState2()
+
+    # 注意 dict 迭代序：strength 先被检查并触发（写入冷却）
+    r1 = eng._should_reflect("a1", 11, st, re_)
+    assert r1 is not None and "strength" in r1
+    # 下一轮：strength 仍在冷却，但 morale 是新危机 → 立即触发
+    r2 = eng._should_reflect("a1", 12, st, re_)
+    assert r2 is not None and "morale" in r2
+    # 两指标均已记录冷却：同一轮再问不再触发
+    assert eng._should_reflect("a1", 12, st, re_) is None
+
+
+def test_legacy_alert_round_int_normalized_on_restore():
+    """旧快照 {agent: int} 恢复归一为 {agent: {}}：不崩溃、下次告急立即可触发。"""
+    eng = _mk_engine()
+    eng.restore_state({"_last_metric_alert_round": {"a1": 7}})
+    assert eng._last_metric_alert_round == {"a1": {}}
+    re_, st = _FakeRE(), _FakeState()
+    # 归一后无冷却记录 → 首次告急立即触发（-10 缺省）
+    r = eng._should_reflect("a1", 3, st, re_)
+    assert r is not None and r.startswith("指标告急")
 
 
 # ── 7. _own_active_events 全历史过滤 ─────────────────────────────────────
