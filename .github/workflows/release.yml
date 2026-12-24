@@ -130,11 +130,24 @@ jobs:
         run: |
           python -m PyInstaller strategy-forge-backend.spec --noconfirm
 
-      - name: 拷贝 data/rule/ 到 dist
+      - name: 拷贝 data/rule/ 与 data/custom_dict/ 到 dist
         shell: bash
         run: |
+          # 修复（P0-7）：旧版只拷 rules.json，其余 3 个规则文件缺失——
+          # 运行期 frozen 路径解析为 exe 同级目录（非 _internal），导致
+          # 发布版 Layer3 配置/别名词典/域提示词全部加载失败静默回退。
+          # spec datas 打进 _internal 的副本运行期读不到（死副本），
+          # 必须显式拷到 exe 同级 data/ 下（与 AGENTS.md 本地打包流程一致）。
           mkdir -p dist/strategy-forge-backend/data/rule/custom
-          cp -r data/rule/rules.json dist/strategy-forge-backend/data/rule/
+          mkdir -p dist/strategy-forge-backend/data/custom_dict
+          cp data/rule/rules.json \
+             data/rule/domain_prompts.json \
+             data/rule/entity_alias.json \
+             data/rule/layer3_config.yaml \
+             dist/strategy-forge-backend/data/rule/
+          cp data/custom_dict/classic_names.txt \
+             dist/strategy-forge-backend/data/custom_dict/
+          ls -la dist/strategy-forge-backend/data/rule/
 
       - name: 拷入 Tauri 资源目录
         shell: bash

@@ -20,7 +20,11 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_RANGE = [0.0, 100.0]
 
-# 最小硬编码兜底（与旧版 RULE_TEMPLATES 逐字一致，确保降级安全）
+# 最小硬编码兜底（与旧版 RULE_TEMPLATES 一致，确保降级安全）。
+# 注意：tech/info_war/geo_strategy 旧版为 {"metrics": {名: {base, decay}}} 异构格式，
+# 缺 actions/thresholds/initial_metrics/win_targets——rules.json 加载失败时这三域
+# 实体指标全空、裁决返回 None。现统一为与其余域相同的格式（数值与 data/rule/rules.json
+# 对应域一致），保证兜底路径与正常路径行为一致。
 _FALLBACK_RULES: dict[str, dict[str, Any]] = {
     "military": {
         "name": "\u2694\ufe0f \u519b\u4e8b\u6218\u4e89",
@@ -141,32 +145,351 @@ _FALLBACK_RULES: dict[str, dict[str, Any]] = {
         },
     },
     "tech": {
-        "metrics": {
-            "technology_level": {"base": 50, "decay": 0.0},
-            "chip_supply": {"base": 50, "decay": 0.0},
-            "patent_count": {"base": 30, "decay": 0.0},
-            "talent_pool": {"base": 40, "decay": 0.001},
-            "market_share": {"base": 30, "decay": 0.002},
-            "capital_reserve": {"base": 50, "decay": 0.001},
+        "name": "🔬 科技竞赛",
+        "domain": "tech",
+        "display_name": "科技竞赛",
+        "metrics": ["tech_lead", "chip_stock", "talent_pool", "patent_barrier", "commercialization"],
+        "initial_metrics": {
+            "tech_lead": 50,
+            "chip_stock": 60,
+            "talent_pool": 55,
+            "patent_barrier": 45,
+            "commercialization": 40,
+        },
+        "thresholds": {
+            "tech_lead": 15,
+            "chip_stock": 15,
+            "talent_pool": 10,
+            "patent_barrier": 10,
+        },
+        "actions": ["invest_rd", "export_control", "talent_war", "standards_battle", "observe", "intel_gather"],
+        "self_effects": {
+            "intel_gather": {
+                "chip_stock": -8,
+                "tech_lead": 2,
+                "talent_pool": 1,
+            },
+            "invest_rd": {
+                "chip_stock": -15,
+                "tech_lead": 12,
+                "talent_pool": 2,
+                "patent_barrier": 3,
+            },
+            "export_control": {
+                "chip_stock": -8,
+                "commercialization": -10,
+            },
+            "talent_war": {
+                "commercialization": -10,
+                "talent_pool": 10,
+            },
+            "standards_battle": {
+                "patent_barrier": 10,
+                "commercialization": -6,
+            },
+            "observe": {
+                "tech_lead": 1,
+            },
+        },
+        "target_effects": {
+            "export_control": {
+                "chip_stock": -25,
+                "tech_lead": -10,
+                "commercialization": -5,
+            },
+            "talent_war": {
+                "talent_pool": -10,
+            },
+            "standards_battle": {
+                "commercialization": -8,
+                "patent_barrier": -5,
+            },
+            "intel_gather": {
+                "_intel_exposed": 1,
+            },
+        },
+        "win_targets": {
+            "metrics": {
+                "tech_lead": 60,
+                "commercialization": 50,
+            },
+            "threshold_logic": "all",
         },
     },
     "info_war": {
-        "metrics": {
-            "public_trust": {"base": 50, "decay": 0.001},
-            "narrative_control": {"base": 50, "decay": 0.001},
-            "media_penetration": {"base": 40, "decay": 0.001},
-            "information_accuracy": {"base": 50, "decay": 0.0},
-            "censorship_level": {"base": 30, "decay": 0.0},
+        "name": "📰 舆论信息战",
+        "domain": "info_war",
+        "display_name": "舆论信息战",
+        "metrics": ["narrative_dominance", "public_trust", "polarization", "media_reach"],
+        "initial_metrics": {
+            "narrative_dominance": 50,
+            "public_trust": 65,
+            "polarization": 35,
+            "media_reach": 50,
+        },
+        "thresholds": {
+            "public_trust": 15,
+            "narrative_dominance": 10,
+        },
+        "actions": ["propaganda", "fact_check", "leak_info", "framing_battle", "observe", "intel_gather"],
+        "self_effects": {
+            "intel_gather": {
+                "media_reach": -8,
+                "narrative_dominance": 3,
+                "public_trust": -2,
+            },
+            "propaganda": {
+                "narrative_dominance": 10,
+                "polarization": 8,
+                "public_trust": -5,
+            },
+            "fact_check": {
+                "public_trust": 8,
+                "polarization": -5,
+                "narrative_dominance": -3,
+            },
+            "leak_info": {
+                "narrative_dominance": -8,
+                "polarization": 12,
+                "public_trust": -10,
+            },
+            "framing_battle": {
+                "narrative_dominance": 6,
+                "media_reach": 8,
+                "public_trust": -3,
+            },
+            "observe": {
+                "media_reach": 2,
+            },
+        },
+        "target_effects": {
+            "propaganda": {
+                "public_trust": -8,
+            },
+            "leak_info": {
+                "public_trust": -12,
+                "polarization": 10,
+            },
+            "framing_battle": {
+                "public_trust": -6,
+                "narrative_dominance": -4,
+            },
+            "intel_gather": {
+                "_intel_exposed": 1,
+            },
+        },
+        "win_targets": {
+            "metrics": {
+                "public_trust": 60,
+                "narrative_dominance": 55,
+            },
+            "threshold_logic": "all",
         },
     },
     "geo_strategy": {
-        "metrics": {
-            "military_power": {"base": 50, "decay": 0.0},
-            "economic_power": {"base": 50, "decay": 0.0},
-            "diplomatic_influence": {"base": 40, "decay": 0.001},
-            "energy_security": {"base": 40, "decay": 0.0},
-            "alliance_strength": {"base": 30, "decay": 0.001},
-            "technology_advantage": {"base": 40, "decay": 0.0},
+        "name": "🌐 大国博弈（跨域联动）",
+        "domain": "geo_strategy",
+        "display_name": "大国博弈",
+        "metrics": ["strength", "morale", "supply", "fatigue", "cash_flow", "supply_chain", "support_rate", "intl_relations", "unity", "tech_lead", "public_trust", "polarization", "energy_resource", "grain_resource", "global_reputation", "alliance_trust", "talent_pool"],
+        "initial_metrics": {
+            "strength": 100,
+            "morale": 75,
+            "supply": 85,
+            "fatigue": 10,
+            "cash_flow": 65,
+            "supply_chain": 70,
+            "support_rate": 55,
+            "intl_relations": 60,
+            "unity": 55,
+            "tech_lead": 50,
+            "public_trust": 65,
+            "polarization": 35,
+            "energy_resource": 70,
+            "grain_resource": 65,
+            "global_reputation": 60,
+            "alliance_trust": 50,
+            "talent_pool": 50,
+        },
+        "thresholds": {
+            "strength": 15,
+            "morale": 20,
+            "supply": 10,
+            "cash_flow": 10,
+            "supply_chain": 15,
+            "support_rate": 15,
+            "unity": 10,
+            "tech_lead": 15,
+            "public_trust": 15,
+            "energy_resource": 15,
+            "grain_resource": 10,
+            "global_reputation": 15,
+            "alliance_trust": 10,
+        },
+        "actions": [
+            "military_offensive",
+            "economic_mobilization",
+            "diplomatic_engagement",
+            "tech_investment",
+            "domestic_propaganda",
+            "trade_warfare",
+            "defensive_buildup",
+            "observe",
+            "intel_gather",
+            {
+                "name": "tech_sanctions_with_narrative",
+                "description": "技术封锁+国际舆论污名化",
+            },
+            {
+                "name": "military_deterrence_with_diplomacy",
+                "description": "军事威慑+外交斡旋对冲",
+            },
+            {
+                "name": "energy_hostage_diplomacy",
+                "description": "能源供应+技术置换+外交捆绑",
+            },
+            {
+                "name": "trade_blockade_with_talent_war",
+                "description": "贸易封锁+高端人才争夺",
+            },
+        ],
+        "self_effects": {
+            "intel_gather": {
+                "cash_flow": -12,
+                "supply": -6,
+                "fatigue": 4,
+                "tech_lead": 2,
+            },
+            "military_offensive": {
+                "strength": -15,
+                "supply": -12,
+                "fatigue": 10,
+                "morale": -5,
+                "cash_flow": -12,
+                "supply_chain": -5,
+                "support_rate": 5,
+                "intl_relations": -12,
+                "unity": 4,
+            },
+            "economic_mobilization": {
+                "cash_flow": -12,
+                "supply_chain": 12,
+                "strength": 5,
+                "morale": 3,
+                "support_rate": -2,
+                "unity": -1,
+            },
+            "diplomatic_engagement": {
+                "intl_relations": 12,
+                "cash_flow": 3,
+                "fatigue": 6,
+                "support_rate": -2,
+                "public_trust": -1,
+            },
+            "tech_investment": {
+                "cash_flow": -20,
+                "tech_lead": 12,
+                "strength": 5,
+                "supply_chain": 3,
+            },
+            "domestic_propaganda": {
+                "support_rate": 8,
+                "unity": 3,
+                "morale": 5,
+                "public_trust": -5,
+                "polarization": 6,
+                "intl_relations": -3,
+            },
+            "trade_warfare": {
+                "cash_flow": -8,
+                "supply_chain": 10,
+                "support_rate": 6,
+                "intl_relations": -12,
+                "public_trust": -4,
+                "polarization": 4,
+            },
+            "defensive_buildup": {
+                "strength": 3,
+                "supply": -5,
+                "fatigue": -2,
+                "morale": 5,
+                "cash_flow": -8,
+                "support_rate": 2,
+            },
+            "observe": {
+                "fatigue": -5,
+                "morale": 1,
+                "unity": 1,
+                "public_trust": 1,
+            },
+            "tech_sanctions_with_narrative": {
+                "tech_lead": 8,
+                "talent_pool": 6,
+                "cash_flow": -6,
+                "public_trust": 5,
+                "intl_relations": -12,
+                "global_reputation": -8,
+                "supply_chain": -4,
+            },
+            "military_deterrence_with_diplomacy": {
+                "strength": 5,
+                "morale": 8,
+                "intl_relations": 10,
+                "cash_flow": -4,
+                "supply": -8,
+                "fatigue": 3,
+            },
+            "energy_hostage_diplomacy": {
+                "energy_resource": 12,
+                "cash_flow": 10,
+                "intl_relations": 8,
+                "global_reputation": -5,
+                "alliance_trust": -4,
+                "tech_lead": 4,
+            },
+            "trade_blockade_with_talent_war": {
+                "cash_flow": -8,
+                "supply_chain": -6,
+                "talent_pool": 8,
+                "tech_lead": 6,
+                "intl_relations": -8,
+                "global_reputation": -6,
+            },
+        },
+        "target_effects": {
+            "military_offensive": {
+                "strength": -20,
+                "morale": -12,
+                "supply": -8,
+                "supply_chain": -10,
+                "cash_flow": -8,
+                "intl_relations": -5,
+                "public_trust": -4,
+            },
+            "trade_warfare": {
+                "supply_chain": -25,
+                "cash_flow": -12,
+                "support_rate": -6,
+                "intl_relations": -8,
+                "tech_lead": -5,
+            },
+            "domestic_propaganda": {
+                "public_trust": -6,
+                "intl_relations": -3,
+            },
+            "diplomatic_engagement": {
+                "intl_relations": 3,
+            },
+            "intel_gather": {
+                "_intel_exposed": 1,
+            },
+        },
+        "win_targets": {
+            "metrics": {
+                "strength": 60,
+                "support_rate": 60,
+                "unity": 60,
+            },
+            "threshold_logic": "all",
         },
     },
 }
@@ -183,22 +506,28 @@ def _load_json_file(path: Path) -> dict[str, dict[str, Any]] | None:
     except Exception:
         logger.debug("[rule_templates] 无法加载 %s，跳过", path)
         return None
-    # 支持两份格式：{"domain1":{...}, "domain2":{...}} 或 {"domain":"...", ...}
-    if all(isinstance(v, dict) and ("domain" in v or "metrics" in v) for v in data.values()):
-        rules: dict[str, dict[str, Any]] = {}
-        for k, v in data.items():
-            dom = v.get("domain", k)
-            if "name" not in v:
-                v["name"] = v.get("display_name", dom)
-            rules[dom] = v
-        return rules
-    if isinstance(data, dict) and "domain" in data:
-        dom = data.get("domain", "")
-        if dom:
-            if "name" not in data:
-                data["name"] = data.get("display_name", dom)
-            return {dom: data}
-    return None
+    if not isinstance(data, dict):
+        logger.debug("[rule_templates] %s 顶层不是对象，跳过", path)
+        return None
+    # 格式一：单域包 {"domain": "...", "metrics": [...], ...}（顶层自身即规则）
+    dom = data.get("domain")
+    if isinstance(dom, str) and dom:
+        if "name" not in data:
+            data["name"] = data.get("display_name", dom)
+        return {dom: data}
+    # 格式二：多域包 {domain_key: {...}, ...}。逐键校验：非法顶层键
+    # （如用户自定义包携带 "_comment"/"_version" 等元信息）跳过并告警，
+    # 合法域照常加载——旧版 all() 一票否决会导致整文件被拒、全量回退兜底。
+    rules: dict[str, dict[str, Any]] = {}
+    for k, v in data.items():
+        if not (isinstance(v, dict) and ("domain" in v or "metrics" in v)):
+            logger.warning("[rule_templates] %s 跳过非法顶层键: %s", path.name, k)
+            continue
+        dom = v.get("domain", k)
+        if "name" not in v:
+            v["name"] = v.get("display_name", dom)
+        rules[dom] = v
+    return rules or None
 
 
 def reload_rules() -> None:
@@ -268,10 +597,14 @@ def get_template(domain: str) -> dict[str, Any] | None:
 
 
 def _deep_merge(base: dict, child: dict) -> dict:
-    """深度合并：child 覆盖 base 的同名字段。
+    """深度合并：child 覆盖 base 的同名字段。**不修改 base/child 的任何嵌套对象**。
 
     - actions：并集去重（子域继承祖先全部动作）。
     - metrics / initial_metrics：白名单覆盖（子域显式定义即整体覆盖，避免跨域指标污染）。
+    - ode_engine：equations/params 字典级合并，但必须重建新 dict——旧版原地
+      改写 `result[key]["equations"]`，而 result 是 base 的**浅拷贝**，其
+      ode_engine 与祖先缓存是同一对象 → 构建 geo 模板时 military 缓存被永久
+      污染（strength 混入 geo 的 logistic 方程，进程级生效）。
     """
     result = dict(base)
     for key, val in child.items():
@@ -293,14 +626,24 @@ def _deep_merge(base: dict, child: dict) -> dict:
                 else:
                     merged.append(cv)
             result[key] = merged
-        elif key in ("metrics", "initial_metrics"):
-            # 白名单覆盖：子域显式给出即整体覆盖，不做并集
+        elif key in ("metrics", "initial_metrics", "elimination", "win_targets"):
+            # 白名单覆盖：子域显式给出即整体覆盖，不做并集/递归合并。
+            # elimination/win_targets 同样整体覆盖：其 weights/hard_core/metrics
+            # 引用域内特定指标，递归合并会把祖先域的键混入子域配置
+            # （如 tech 的 chip_stock 混入 geo_strategy 的 elimination），
+            # 产生幽灵权重与初值误判出局。
             result[key] = val
         elif key == "ode_engine" and key in result:
-            result[key]["equations"] = {**result[key].get("equations", {}),
-                                         **val.get("equations", {})}
-            result[key]["params"] = {**result[key].get("params", {}),
-                                       **val.get("params", {})}
+            # 不可变写法：重建新 ode_engine dict，绝不原地改写 base 侧对象
+            _base_ode = result[key] if isinstance(result[key], dict) else {}
+            _child_ode = val if isinstance(val, dict) else {}
+            result[key] = {
+                **_base_ode,
+                "equations": {**_base_ode.get("equations", {}),
+                               **_child_ode.get("equations", {})},
+                "params": {**_base_ode.get("params", {}),
+                            **_child_ode.get("params", {})},
+            }
         elif isinstance(val, dict) and isinstance(result.get(key), dict):
             result[key] = _deep_merge(result[key], val)
         else:
@@ -310,6 +653,7 @@ def _deep_merge(base: dict, child: dict) -> dict:
 
 def _apply_inheritance() -> None:
     """后处理：对标记了 inherited_from 的域，从祖先域合并规则。"""
+    import copy as _copy
     for domain, tpl in list(_RULE_CACHE.items()):
         ancestors = tpl.get("inherited_from", [])
         if not ancestors and tpl.get("extends"):
@@ -320,7 +664,9 @@ def _apply_inheritance() -> None:
         for ancestor in ancestors:
             base = _RULE_CACHE.get(ancestor)
             if base:
-                merged = _deep_merge(merged, base)
+                # deepcopy 切断与祖先缓存的嵌套对象别名（双保险：即使
+                # _deep_merge 某分支意外共享引用，也不会回写污染祖先缓存）
+                merged = _deep_merge(merged, _copy.deepcopy(base))
         if merged:
             # 子域自身配置最后合并，覆盖祖先
             _RULE_CACHE[domain] = _deep_merge(merged, tpl)

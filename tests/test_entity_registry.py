@@ -4,6 +4,13 @@
 """
 import sys, os, asyncio, time, uuid, shutil, argparse
 
+# 手动 E2E 脚本：需要 LM Studio + 本地素材，且模块级会改环境变量/全局
+# registry 配置（污染同会话其他测试，P0-6）。直接 `python tests/...` 运行；
+# pytest 收集时模块级跳过。
+if __name__ != "__main__":
+    import pytest as _pytest
+    _pytest.skip("手动 E2E 脚本：请用 python 直接运行", allow_module_level=True)
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"

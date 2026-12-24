@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import numpy as np
@@ -72,6 +73,11 @@ def build_pipeline(rule_engine: Any) -> PipelineEngine:
     for name in order:
         cls = _MODULE_CLASSES.get(name)
         if cls is None:
+            # 未知模块名不再静默跳过（旧版配置拼写错误时整段配置无声失效）
+            logger.warning(
+                "[ModuleUtils] pipeline order 中未知模块名 '%s'，已跳过"
+                "（检查 rules.json modules.pipeline.order 拼写；已注册: %s）",
+                name, sorted(_MODULE_CLASSES))
             continue
         cfg = dict(pack_modules.get(name, {}))
 
@@ -86,16 +92,152 @@ def build_pipeline(rule_engine: Any) -> PipelineEngine:
                     logger.debug("[ModuleUtils] metric '%s' 无 ODE preset，导数=0", metric)
             cfg["equations"] = final_eqs
 
+        # physics_engine：合并 physics_params.explosion_sources（提取器兜底面）到静态源。
+        # 静态源只经 configure() → _params 这一条路径消费（build_context 不再重复注入
+        # trigger_explosion，见该函数内注释），避免同一源每轮双重施加。
+        if name == "physics_engine":
+            phys_extracted = (pack.get("physics_params") or {}).get("explosion_sources")
+            if phys_extracted:
+                cfg["explosion_sources"] = list(cfg.get("explosion_sources", [])) + list(phys_extracted)
+
+        # metric_ownership 过滤：规则包用 modules.metric_ownership 声明各指标的连续
+        # 演化归属（如 info_war: {"public_trust": "ode"}）。归属 ode 的指标不得同时
+        # 是 opinion HK 演化的 target——否则每轮先被 HK 模型猛拉再被 ODE 演化，
+        # 违反规则包自己的 ownership 声明（双重演化）。
+        if name == "opinion_dynamics":
+            ownership = pack_modules.get("metric_ownership", {}) or {}
+            ode_owned = {
+                m for m, owner in ownership.items()
+                if isinstance(m, str) and not m.startswith("_")
+                and isinstance(owner, str) and owner == "ode"
+            }
+            tm = list(cfg.get("target_metrics", []))
+            dropped = [m for m in tm if m in ode_owned]
+            if dropped:
+                logger.warning(
+                    "[ModuleUtils] opinion_dynamics target_metrics %s 被 metric_ownership "
+                    "声明为 ode 所有，已过滤（避免与 ODE 双重演化）", dropped)
+                cfg["target_metrics"] = [m for m in tm if m not in ode_owned]
+
         module = cls()
         module.configure(cfg)
 
         # FSM config validation: fail-fast on invalid condition metrics
         if name == "finite_state_machine":
             _validate_fsm_config(cfg, metrics)
+            _warn_fsm_initial_satisfaction(cfg, pack)
+            _warn_fsm_virtual_threshold_reachability(cfg, pack)
 
         engine.register(module)
 
     return engine
+
+
+_VIRTUAL_FSM_METRICS = frozenset({
+    "distance_to_enemy", "distance_to_ally", "distance_to_nearest_entity", "streak",
+})
+
+# 由空间坐标实时计算的虚拟距离指标（可达性校验用）
+_VIRTUAL_DISTANCE_METRICS = frozenset({
+    "distance_to_enemy", "distance_to_ally", "distance_to_nearest_entity",
+})
+
+
+def _pack_box_size(pack: dict) -> float:
+    """读取规则包空间盒尺度（modules.physics_engine.box_size，未配置/非法 → 默认 100.0）。
+
+    与 build_context 的散布逻辑同源；不静默修改默认盒大小。"""
+    phys_cfg = (pack.get("modules", {}) or {}).get("physics_engine", {}) or {}
+    try:
+        return float(phys_cfg.get("box_size", 100.0))
+    except (TypeError, ValueError):
+        return 100.0
+
+
+def _warn_fsm_virtual_threshold_reachability(cfg: dict, pack: dict) -> None:
+    """启动期检查：FSM 虚拟距离条件阈值 vs 空间盒对角线的可达性。
+
+    distance_to_enemy/ally 等是空间盒内随机散布实体间的真实欧氏距离，任意两实体
+    距离至多为盒对角线 sqrt(3)*box_size。若 "<"/"<=" 阈值大于对角线，该条件恒真
+    ——如默认 box_size=100（对角线 ≈173.2）时 geo_strategy 的 distance_to_enemy<200：
+    第 1 轮全员即满足 engage，observe 阶段形同虚设。阈值本身不修改，只告警。
+    """
+    box_size = _pack_box_size(pack)
+    if box_size <= 0:
+        return
+    diag = math.sqrt(3.0) * box_size
+    for rule in cfg.get("transition_rules", []):
+        condition = rule.get("condition", {}) or {}
+        for metric, op_thr in condition.items():
+            if metric not in _VIRTUAL_DISTANCE_METRICS:
+                continue
+            if not isinstance(op_thr, (list, tuple)) or len(op_thr) != 2:
+                continue
+            op, thr = op_thr
+            try:
+                thr_f = float(thr)
+            except (TypeError, ValueError):
+                continue
+            if op in ("<", "<=") and thr_f > diag:
+                logger.warning(
+                    "[FSM] 域 '%s' 规则 %s → %s：虚拟距离条件 %s %s %s 的阈值超过空间盒"
+                    "对角线 %.1f（box_size=%s）——散布距离不可能超过阈值，条件恒真"
+                    "（该转移第 1 轮即触发；请调大 modules.physics_engine.box_size "
+                    "或调低阈值）",
+                    pack.get("domain", "?"), rule.get("from", "?"), rule.get("to", "?"),
+                    metric, op, thr, diag, box_size,
+                )
+
+
+def _warn_fsm_initial_satisfaction(cfg: dict, pack: dict) -> None:
+    """启动期检查：默认状态的出边转移若在 initial_metrics 下已满足，告警"开局即转移"。
+
+    这类规则使 FSM 首轮就切到 command/目标状态，确定性动作设计形同虚设，
+    且阈值与初始值越接近，行为对种子指标噪声越敏感。
+    """
+    fsm_cfg = cfg
+    default_state = str(fsm_cfg.get("default_state", "idle"))
+    initial = pack.get("initial_metrics", {}) or {}
+    if not initial:
+        return
+    for rule in fsm_cfg.get("transition_rules", []):
+        if rule.get("from", "") != default_state:
+            continue
+        condition = rule.get("condition", {}) or {}
+        real = {m: ot for m, ot in condition.items() if m not in _VIRTUAL_FSM_METRICS}
+        if not real:
+            continue
+        try:
+            satisfied = all(
+                _cmp(float(initial.get(m, 0.0)), op, float(thr))
+                for m, (op, thr) in real.items() if m in initial
+            )
+        except (TypeError, ValueError):
+            continue
+        if satisfied:
+            logger.warning(
+                "[FSM] 域 '%s' 转移 %s → %s 的条件在 initial_metrics 下已满足，"
+                "开局即会转移（FSM 确定性阶段可能形同虚设）",
+                pack.get("domain", "?"), default_state, rule.get("to", "?"),
+            )
+
+
+def _cmp(val: float, op: str, thr: float) -> bool:
+    if op == "<":
+        return val < thr
+    if op == ">":
+        return val > thr
+    if op == "<=":
+        return val <= thr
+    if op == ">=":
+        return val >= thr
+    if op == "==":
+        return abs(val - thr) < 1e-9
+    return False
+
+
+# FSM 条件比较符白名单（与 module_utils._cmp / fsm._match_condition 口径一致）
+_VALID_CMPOPS = ("<", ">", "<=", ">=", "==")
 
 
 def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
@@ -114,6 +256,48 @@ def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
                     f"FSM transition '{rule.get('from','?')} → {rule.get('to','?')}' "
                     f"references metric '{metric}' which is not in the rule pack metrics "
                     f"{metrics}. Check rules.json transition_rules."
+                )
+        # 比较符/阈值校验（fail-fast）：未知比较符运行时曾被静默判 True（恒真），
+        # 非数值阈值会在 _match_condition 内抛异常——都应在启动期暴露。
+        # 空条件是合法语义（无条件转移 / 仅 {"streak": N} 停留计数），不拦截。
+        for metric, op_thr in condition.items():
+            if metric == "streak":
+                continue
+            if not isinstance(op_thr, (list, tuple)) or len(op_thr) != 2:
+                raise ConfigValidationError(
+                    f"FSM transition '{rule.get('from','?')} → {rule.get('to','?')}' "
+                    f"condition '{metric}' 应为 [比较符, 阈值] 二元组，实际 {op_thr!r}"
+                )
+            op, thr = op_thr
+            if op not in _VALID_CMPOPS:
+                raise ConfigValidationError(
+                    f"FSM transition '{rule.get('from','?')} → {rule.get('to','?')}' "
+                    f"condition '{metric}' 未知比较符 {op!r}（支持: {sorted(_VALID_CMPOPS)}）"
+                )
+            try:
+                float(thr)
+            except (TypeError, ValueError):
+                raise ConfigValidationError(
+                    f"FSM transition '{rule.get('from','?')} → {rule.get('to','?')}' "
+                    f"condition '{metric}' 阈值 {thr!r} 非数值"
+                )
+    # observe_llm_guard 同样走 _match_condition，一并校验（函数级，独立于
+    # transition_rules——guard 可单独配置而无转移规则）
+    for g in cfg.get("observe_llm_guard", []):
+        if not isinstance(g, dict):
+            continue
+        op = g.get("op")
+        if op is not None and op not in _VALID_CMPOPS:
+            raise ConfigValidationError(
+                f"observe_llm_guard 未知比较符 {op!r}（支持: {sorted(_VALID_CMPOPS)}）"
+            )
+        thr = g.get("threshold")
+        if thr is not None:
+            try:
+                float(thr)
+            except (TypeError, ValueError):
+                raise ConfigValidationError(
+                    f"observe_llm_guard 阈值 {thr!r} 非数值"
                 )
 
 
@@ -138,12 +322,14 @@ def build_context(
     round_number: int,
     prev_spatial: Any = None,
     prev_fsm_state: Any = None,
+    spatial_seed: int | None = None,
 ) -> ModuleContext:
     """Build a ModuleContext from current EntityState dicts and rule pack config.
 
     If prev_spatial is provided, spatial state (positions/velocities/forces)
     carries over from the previous round instead of re-initializing.
     If prev_fsm_state is provided (entity_id-keyed dict), seed FSM 跨轮状态.
+    spatial_seed: 空间初始散布的 RNG 种子（None=不可复现的随机散布）。
     """
     pack: dict[str, Any] = getattr(rule_engine, "pack", {})
     metric_names: list[str] = pack.get("metrics", [])
@@ -155,7 +341,7 @@ def build_context(
     phys_cfg = pack.get("modules", {}).get("physics_engine", {})
     ctx.diffusion_fields = list(phys_cfg.get("diffusion_fields", []))
 
-    # Spatial initialization: carry over from previous round if available
+    # ── 空间初始化：上一轮有状态则沿用 ──
     if prev_spatial is not None:
         ctx.spatial = prev_spatial
     else:
@@ -163,7 +349,12 @@ def build_context(
         init_vel = pack.get("initial_velocities")
         init_mass = pack.get("initial_masses")
         init_radius = pack.get("initial_radii")
-        ctx.spatial.init_from_dict(entity_ids, init_pos, init_vel, init_mass, init_radius)
+        # box_size：从规则包 physics 配置读取（modules.physics_engine.box_size），
+        # 未配置保持默认 100.0（不静默改默认盒大小——盒尺度决定初始散布范围，
+        # 直接影响 FSM 虚拟距离条件的可达性，见 _warn_fsm_virtual_threshold_reachability）。
+        box_size = _pack_box_size(pack)
+        ctx.spatial.init_from_dict(entity_ids, init_pos, init_vel, init_mass, init_radius,
+                                   box_size=box_size, seed=spatial_seed)
 
     # ── Inject ODE params from rules.json (modules.ode_engine.params) + extractor fallback ──
     ode_cfg = pack.get("modules", {}).get("ode_engine", {})
@@ -172,26 +363,50 @@ def build_context(
     if isinstance(extracted, dict) and "params" in extracted:
         ode_params.update(extracted["params"])
     if ode_params:
-        ctx.metadata.setdefault("ode_params", {})
+        # 修复（P1-E8）：旧版把各 metric 的 params 扁平合并进单一 dict，
+        # _carrying_capacity/_logistic_rate 等同名键跨指标 last-wins 互相覆盖
+        # → 除 military 外所有域的演化速率/承载上限静默偏离 rules.json 显式配置
+        # （如 ecology population 配置 K=1000 被 biodiversity 的 100 覆盖）。
+        # 现按指标命名空间化：by_metric 存每指标专属参数（ode_module 按指标
+        # 构建视图时覆盖全局值）；扁平 ode_params 只保留"跨指标取值一致"的
+        # 键作为全局默认，冲突键丢弃并告警。
+        by_metric: dict[str, dict[str, float]] = {}
+        flat_seen: dict[str, dict[float, int]] = {}
         for metric, param_dict in ode_params.items():
-            if isinstance(param_dict, dict):
-                for key, val in param_dict.items():
-                    ctx_key = key if key.startswith("_") else f"_{key}"
-                    ctx.metadata["ode_params"][ctx_key] = float(val)
+            if not isinstance(param_dict, dict):
+                continue
+            m_flat: dict[str, float] = {}
+            for key, val in param_dict.items():
+                ctx_key = key if key.startswith("_") else f"_{key}"
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    logger.warning("[ModuleUtils] ode param %s.%s=%r 非数值，已忽略",
+                                   metric, key, val)
+                    continue
+                m_flat[ctx_key] = fv
+                flat_seen.setdefault(ctx_key, {}).setdefault(fv, 0)
+                flat_seen[ctx_key][fv] += 1
+            by_metric[metric] = m_flat
+        ctx.metadata["ode_params_by_metric"] = by_metric
+        flat: dict[str, float] = {}
+        for ctx_key, val_counts in flat_seen.items():
+            if len(val_counts) == 1:
+                flat[ctx_key] = next(iter(val_counts))
+            else:
+                logger.warning(
+                    "[ModuleUtils] ode param %s 跨指标取值不一致 %s — 不作为全局默认注入"
+                    "（各指标的专属值仍通过 ode_params_by_metric 生效）",
+                    ctx_key, sorted(val_counts))
+        ctx.metadata.setdefault("ode_params", {})
+        ctx.metadata["ode_params"].update(flat)
 
-    # Inject physics explosion sources from rules.json + extractor fallback
-    phys_cfg = pack.get("modules", {}).get("physics_engine", {})
-    phys_extracted = pack.get("physics_params", {})
-    all_sources = list(phys_cfg.get("explosion_sources", []))
-    all_sources.extend(phys_extracted.get("explosion_sources", []))
-    if all_sources:
-        ctx.metadata.setdefault("trigger_explosion", [])
-        for src in all_sources:
-            ctx.metadata["trigger_explosion"].append({
-                "center": src.get("center", [0, 0, 0]),
-                "power": float(src.get("power", 100.0)),
-                "radius": float(src.get("radius", 50.0)),
-            })
+    # 爆炸源注入说明（P1 修复）：静态源（modules.physics_engine.explosion_sources 与
+    # physics_params.explosion_sources）已由 build_pipeline → configure() 存入
+    # PhysicsModule._params["explosion_sources"]，_apply_explosions 会消费该路径。
+    # 旧版此处又把同一批静态源注入 ctx.metadata["trigger_explosion"] → 静态源每轮
+    # 被双重施加（2× 力）。现 trigger_explosion 只留给动态触发源（行动效果/延迟
+    # 爆炸等由其他模块按轮写入），静态源不再在此注入。
 
     # ── Inject ODE competition groups (modules.ode_engine.params.competition_groups) ──
     competition_groups = (pack.get("modules", {}).get("ode_engine", {}).get("params", {})
@@ -214,6 +429,7 @@ def build_context(
         states_map = prev_fsm_state.get("states", {}) or {}
         streaks_map = prev_fsm_state.get("streaks", {}) or {}
         obs_map = prev_fsm_state.get("observe_streak", {}) or {}
+        stale_map = prev_fsm_state.get("stale_counters", {}) or {}
         ctx.metadata["fsm.state_blob"] = {
             "agent_states": [states_map.get(eid, default_state) for eid in entity_ids],
             "streaks": {
@@ -221,6 +437,7 @@ def build_context(
                 for rf, m in streaks_map.items() if isinstance(m, dict)
             },
             "observe_streak": [obs_map.get(eid, 0) for eid in entity_ids],
+            "stale_counters": [stale_map.get(eid, 0) for eid in entity_ids],
         }
 
     return ctx
@@ -260,19 +477,23 @@ def _resolve_competition_groups(
 def rekey_fsm_blob(blob: Any, entity_ids: list[str]) -> dict[str, Any]:
     """把 FSM 模块输出的 index-aligned state_blob 转成 entity_id-keyed，便于跨轮回注。
 
-    返回 {"states": {eid: state}, "streaks": {rf: {eid: int}}, "observe_streak": {eid: int}}。
+    返回 {"states": {eid: state}, "streaks": {rf: {eid: int}},
+          "observe_streak": {eid: int}, "stale_counters": {eid: int}}。
     """
-    out: dict[str, Any] = {"states": {}, "streaks": {}, "observe_streak": {}}
+    out: dict[str, Any] = {"states": {}, "streaks": {}, "observe_streak": {}, "stale_counters": {}}
     if not isinstance(blob, dict):
         return out
     states = blob.get("agent_states", [])
     obs = blob.get("observe_streak", [])
+    stale = blob.get("stale_counters", [])
     streaks = blob.get("streaks", {}) or {}
     for i, eid in enumerate(entity_ids):
         if i < len(states):
             out["states"][eid] = states[i]
         if i < len(obs):
             out["observe_streak"][eid] = obs[i]
+        if i < len(stale):
+            out["stale_counters"][eid] = stale[i]
     for rf, arr in streaks.items():
         d: dict[str, int] = {}
         if isinstance(arr, (list, tuple)):

@@ -90,36 +90,35 @@ geo_strategy 全域模块通过 `inherited_from` 从子域（military/business/p
 ```
 Kuzu 图谱  ──→  build_registry(graph, ontology, domain)
       │              │
-      │         _classify_one() × N  ← 纯 Python 代码规则
-      │              │
-      │         LLM Review (可选)    ← 审核边缘实体
+      │         L1 归一化 → L2 tier 判定 → L3 交叉裁决   ← LLM 三层流水线
+      │         （无 LLM 时回退 _fallback_classify 纯规则分类）
       │              │
       ▼              ▼
-   注册表 {name → RegisteredEntity(decision=KEEP|DISCARD, reason=..., parent=...)}
+   注册表 {name → RegisteredEntity(tier=1|2|3, decision=KEEP|DISCARD, parent=...)}
 
-     ├──  agent_factory  ← get_kept() → persona 生成
+     ├──  agent_factory  ← get_tier1() → persona 生成（仅 tier1 生成智能体）
      ├──  reporter       ← 实体统计
      └──  optimizer      ← 量化实体池
 ```
 
-### 分类规则矩阵（按优先级）
+### 分类流水线
 
-1. 类型排除：Location/Document/Event/Concept 等 → DISCARD
-2. 二元关系词：俄乌/中美/A与B/中美关系 → DISCARD
-3. 领域保留词（`extra_keep_words`）：政党/议会/集团等 → KEEP（覆盖后续规则）
-4. 职务头衔：总统/总理/司令等 → DISCARD
-5. 军队编制：X舰队/X战区/X军 → DISCARD
-6. 政府部门：国防部/财政部/央行等 → DISCARD
-7. 集合概念：阵营/群体/板块等 → DISCARD
-8. 领域排除词（`extra_discard_words`）：公报/阵地等 → DISCARD
-9. 自适应阈值：Person ≥ total/domain_factor, Org ≥ total/domain_factor×2
+**LLM 路径**（默认，`FORGE_LLM_REVIEW=1`）：
+
+1. **Layer1 归一化**：别名合并 / 类型统一（`l1_entities` schema）
+2. **Layer2 tier 判定**：tier1=核心博弈者（生成智能体）/ tier2=次级参与者（保留不生成智能体）/ tier3=职能部门或非决策实体（DISCARD）；域感知提示 `l2_entity_rules`/`l2_tier_table`
+3. **Layer3 交叉裁决**：冗余降级与合并（`l3_decisions` schema；`l3_redundancy_rules`/`l3_downgrade_rules`）
+4. **`_force_keep` 白名单**（`entity_alias.json`）：强制 tier1，防重大博弈实体被误杀
+
+**兜底路径**（无 LLM）：`_fallback_classify` 纯规则——国家 → tier1；职能部门后缀（部/委/局/署/厅/办公室/委员会，"司"特殊处理排除"公司"）→ DISCARD；纯头衔人物 → tier2；其余按频次阈值。
+
+**智能体契约**：仅 `get_tier1()`（tier1 且 KEEP）的实体进入 agent_factory 生成博弈智能体；职能部门无论走哪条路径都不得成为 tier1（回归测试 `tests/test_classification_regression.py`）。
 
 ### 领域配置（domain_prompts.json）
 
-每个领域可配置 `registry_tweak`：
-- `threshold_factor`：阈值因子（military=25, politics=30, ecology=60）
-- `extra_keep_words`：强制保留词
-- `extra_discard_words`：强制排除词
+每个领域可配置：
+- `l2_entity_rules` / `l2_tier_table`：Layer2 tier 判定域规则
+- `l3_redundancy_rules` / `l3_downgrade_rules`：Layer3 冗余检测/降级域规则
 - `agent_domain_role`：注入 persona 生成
 - `strategic_context`：注入量化推演决策
 
@@ -131,7 +130,7 @@ Kuzu 图谱  ──→  build_registry(graph, ontology, domain)
 Phase 1: 本体生成    → LLM 提取实体/关系类型定义（SHA256 缓存）
 Phase 1.5: 量化      → 领域检测 / 规则包加载 / 种子指标 LLM 提取
 Phase 2: GraphRAG    → jieba 分词 + 语义分块 + LanceDB 索引 + sorter(别名/层级)
-Phase 2.5: EntityRegistry → 代码规则分类 + LLM 审核（可选）
+Phase 2.5: EntityRegistry → LLM 三层分类（L1归一化/L2 tier判定/L3交叉裁决）+ 无 LLM 规则兜底
 Phase 3: 智能体工厂   → 从注册表读取 KEPT 实体 → LLM 生成 persona
 Phase 4: 并行模拟    → 每轮：FSM 分流 → 并发 LLM → resolve_round → ODE+Physics
                       每 N 轮：目标收敛裁判 + 人格反思（事件驱动）
@@ -374,7 +373,7 @@ Copy-Item "apps\strategy-forge\src-tauri\target\release\bundle\nsis\StrategyForg
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `FORGE_PROVIDER` | `lmstudio` | LLM 提供商标识 |
+| `FORGE_PROVIDER` | — | LLM 提供商标识（本地推荐 `lmstudio`；未设置时走设置界面持久化值） |
 | `FORGE_LLM_BASE` | `http://127.0.0.1:1234/v1` | LLM API 地址 |
 | `FORGE_LLM_MODEL` | — | LLM 模型名称 |
 | `FORGE_EMBED_MODEL` | `text-embedding-embeddinggemma-300m-qat` | Embedding 模型 |

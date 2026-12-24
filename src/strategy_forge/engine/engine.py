@@ -15,7 +15,7 @@ from strategy_forge.core.config import config
 from strategy_forge.storage.graph_store import DeductionGraphStore
 from strategy_forge.storage.session_store import SessionStore
 
-from .models import DeductionSession, SessionStatus
+from .models import DeductionPhase, DeductionSession, SessionStatus
 from .orchestrator import DeductionOrchestrator
 
 logger = logging.getLogger(__name__)
@@ -191,12 +191,16 @@ class DeductionEngine:
 
         graph = self.get_graph(session_id)
 
-        is_resume = session.status == SessionStatus.PAUSED
+        # 修复（第二轮审计）：failed 会话也允许断点恢复——推演中途的瞬时
+        # 故障（LLM 断连）旧版只能从头重跑；异常处理器已保存进度快照，
+        # 用户修复 LLM 服务后点「继续推演」即可从断点续推。
+        is_resume = session.status in (SessionStatus.PAUSED, SessionStatus.FAILED)
         resume_start_round = 0
         if is_resume:
             resume_start_round = max(session.current_round, 0)
+            _src = "失败" if session.status == SessionStatus.FAILED else "暂停"
             self.log(session_id, "orchestrator",
-                      f"检测到暂停记录 (第 {resume_start_round} 轮), 从断点继续推演")
+                     f"检测到{_src}记录 (第 {resume_start_round} 轮), 从断点继续推演")
 
         orchestrator = DeductionOrchestrator(
             session=session,
@@ -231,11 +235,19 @@ class DeductionEngine:
     @staticmethod
     def _row_to_session(data: dict[str, Any]) -> DeductionSession:
         config = data.get("config_json", {}) or {}
+        # 修复（第二轮审计 P2-14）：phase 旧版不映射 → 详情端点 GET /session/{id}
+        # 的 phase 恒为默认 ONTOLOGY，而 /sessions 列表（list_all 直读 DB 列）
+        # 返回真实值——两端点对同一字段契约不一致。
+        try:
+            phase = DeductionPhase(data.get("phase", "ontology"))
+        except ValueError:
+            phase = DeductionPhase.ONTOLOGY
         return DeductionSession(
             id=data["id"],
             title=data.get("title", ""),
             source_material=data.get("source_material", ""),
             status=SessionStatus(data.get("status", "created")),
+            phase=phase,
             entity_count=data.get("entity_count", 0),
             relation_count=data.get("relation_count", 0),
             agent_count=data.get("agent_count", 0),

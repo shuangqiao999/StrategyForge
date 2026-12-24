@@ -28,7 +28,7 @@ _REPORT_PROMPT = """你是一位高级战略分析专家。你面前的资料，
 6. **多方平衡视角**：避免单向"某方全面胜出/衰落"的叙事。各方均有优势与制约，必须给出对手视角。
 7. **区分事实与推测**：只有推演数据/因果归因支持的才作为判断陈述；不确定的用"可能/或将/存在风险"表述，不要写成既成事实。
 8. **避免极端断言**：禁止出现"完全孤立""社会崩溃""彻底失败"等表述——此类只能作为风险情景谨慎提及，不作为结论。
-9. **区分"自述意图"与"实际结算"（硬性规则）**：关键事件序列中，每条事件的前半段是参与者**自述的意图/rationale**，结尾括号内的数值变化（如 `（strength -3.0，morale +1.0）`）才是**本轮实际结算的结果**。叙述与因果判断必须以括号内实际结算为准——若某方宣称"军事打击/技术封锁"但括号内没有对应指标变化，只能表述为"试图施压/表态/未能达成"，严禁把未结算的意图写成既成事实。
+9. **区分"自述意图"与"实际结算"（硬性规则）**：关键事件序列中，每条事件的前半段是参与者**自述的意图/rationale**，结尾括号内的数值变化（如 `（军力 -3.0，士气 +1.0）`）才是**本轮实际结算的结果**；**结尾没有括号的事件表示该行动本轮未产生任何实际数值结算**。叙述与因果判断必须以括号内实际结算为准——若某方宣称"军事打击/技术封锁"但事件没有结算括号、或括号内没有对应指标变化，只能表述为"试图施压/表态/未能达成"，严禁把未结算的意图写成既成事实。
 10. **指标时序一致性（硬性规则）**：全局态势数据中每个实体标注了「首值→末值（最低值）」。若某实体关键指标已从高位跌至低位（如军力 18→0），严禁在叙述中称其"占据主动/保持优势/稳占上风"，必须如实反映其衰落/逼近淘汰线；结论必须与数值时序严格一致。
 
 ## 推演基础信息
@@ -49,6 +49,9 @@ $action_timeline
 
 ## 全局态势数据（每实体各指标的定性档位与趋势，及淘汰线参考）
 $quantified_context
+
+## 客观裁决（规则引擎确定性判定——胜负事实的唯一权威）
+$objective_verdict
 
 ## 确定性因果归因（源→目标 的影响方向与强度）
 $causal_attribution
@@ -167,6 +170,126 @@ _TREND_KW = (
     "谈判", "协商", "提议", "建议", "申请", "批准", "授权", "签署",
 )
 
+# 指标英文名→中文名映射（与 simulator._METRIC_NAME 一致）。提升到模块级，
+# 供量化摘要/结算括号/因果归因/转折事件共用，保证 prompt 各段口径一致。
+_METRIC_NAME_CN: dict[str, str] = {
+    "strength": "军力", "morale": "士气", "supply": "补给", "fatigue": "疲劳度",
+    "leadership": "领导力", "market_share": "市场份额", "cash_flow": "现金流",
+    "brand": "品牌", "rnd": "研发", "supply_chain": "供应链",
+    "support_rate": "支持率", "economy": "经济", "unity": "团结度",
+    "intl_relations": "国际关系", "legislative_power": "立法权",
+    "population": "人口", "resources": "资源", "pollution": "污染",
+    "biodiversity": "生物多样性", "stability": "稳定性",
+    "employment": "就业", "infrastructure": "基础设施", "finance": "财政",
+    "satisfaction": "满意度", "tech_lead": "技术领先", "chip_stock": "芯片储备",
+    "talent_pool": "人才池", "patent_barrier": "专利壁垒",
+    "commercialization": "商业化", "narrative_dominance": "舆情主导",
+    "public_trust": "公信力", "polarization": "极化度", "media_reach": "媒体触达",
+}
+
+# 量化摘要每实体注入的关键指标上限（逼近淘汰线 ∪ 胜利条件指标，去重后封顶）
+_QUANT_METRIC_CAP = 8
+
+# JSON 解析失败且疑似截断时，追加到 prompt 的强化指令
+_TRUNCATION_HINT = (
+    "\n\n【重要】上一次输出因长度超限被截断，JSON 不完整无法解析。本次必须："
+    "1) 输出紧凑完整的 JSON——所有括号必须闭合，前后不得有任何解释文字；"
+    "2) 控制正文长度、不要发散，确保一次性输出完整可解析的 JSON。")
+
+# 客观裁决一致性后置校验用：胜出断言关键词 + 否定前缀（命中否定则不算断言）
+_WIN_CLAIM_KW = ("胜出", "获胜", "胜利", "达成目标")
+_WIN_NEG_PREFIX = ("未能", "没有", "无从", "难以", "不得", "绝不", "未", "没")
+
+
+def _metric_cn(metric: str) -> str:
+    """指标英文键→中文名（无映射时原样返回）。"""
+    return _METRIC_NAME_CN.get(metric, metric)
+
+
+def _settlement_suffix(deltas: Any) -> str:
+    """由 action.metadata["deltas"] 构造本轮实际结算括号，如 `（军力 -3.0，士气 +1.0）`。
+
+    硬性规则9要求 LLM 以"结尾括号内的数值变化"为实际结算结果——此前 key_events
+    行只有 rationale 文本，规则不可执行，LLM 会把未结算的意图写成既成事实。
+    无 deltas（或全为 0/内部标记）时返回空串，事件行不加括号。
+    """
+    if not isinstance(deltas, dict) or not deltas:
+        return ""
+    parts: list[str] = []
+    for k, v in deltas.items():
+        ks = str(k)
+        if ks.startswith("_"):  # 内部标记（如 _intel_exposed），非真实指标
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if abs(fv) < 1e-9:
+            continue
+        parts.append(f"{_metric_cn(ks)} {fv:+.1f}")
+    return f"（{'，'.join(parts)}）" if parts else ""
+
+
+def _causal_dir_label(amt: float, metric: str, negative_metrics: set[str] | None) -> str:
+    """因果方向标签（含量级）。
+
+    修复（P1）：CAUSED 边存的是原始 delta，旧版仅按 amt>0 判"助益/削弱"，
+    不看指标极性——负向指标（越高越坏，如 fatigue/polarization）的"极化度 +12"
+    会被标成"助益"，把加害写成助益。现对负向指标翻转语义：
+    delta>0 → 累积·削弱（恶化），delta<0 → 回落·助益（缓解）。
+    """
+    mag = "大幅" if abs(amt) >= 10 else ("中度" if abs(amt) >= 3 else "小幅")
+    if abs(amt) < 1e-9:
+        return f"持平({mag})"
+    if metric in (negative_metrics or set()):
+        return f"累积·削弱({mag})" if amt > 0 else f"回落·助益({mag})"
+    return ("助益" if amt > 0 else "削弱") + f"({mag})"
+
+
+def _looks_truncated(content: Any) -> bool:
+    """启发式判断 LLM 输出是否疑似被 max_tokens 截断（JSON 不完整/括号未闭合）。
+
+    解析失败的最主流因是截断——此时减半 max_tokens 只会截得更碎。调用方据此
+    区分重试策略：疑似截断→保持预算并强化"紧凑完整"指令；否则才考虑减半。
+    """
+    s = content if isinstance(content, str) else str(content or "")
+    s = s.strip()
+    if not s:
+        return True  # 空输出按截断/调用异常处理，保持预算重试
+    return (s.count("{") > s.count("}")
+            or s.count("[") > s.count("]")
+            or s.count('"') % 2 == 1)
+
+
+def _claims_victory(text: str) -> bool:
+    """扫描文本是否出现"胜出断言"（客观裁决矛盾后置校验用）。
+
+    保守处理：否定前缀（未能/没有/未…）命中的不算断言，避免"未能达成目标"误报。
+    """
+    if not text:
+        return False
+    for kw in _WIN_CLAIM_KW:
+        for m in re.finditer(re.escape(kw), text):
+            pre = text[max(0, m.start() - 4):m.start()]
+            if not any(neg in pre for neg in _WIN_NEG_PREFIX):
+                return True
+    return False
+
+
+def _load_rule_pack(domain: str) -> dict[str, Any]:
+    """按域读取规则包（negative_metrics/initial_metrics/win_targets 的兜底来源）。
+
+    generate_report 的 rule_engine 为可选参数（调用方未必传入）；未传入时从
+    规则模板缓存直接读取。读取失败返回空 dict，调用方兜底空集合/保持现状。
+    """
+    if not domain:
+        return {}
+    try:
+        from strategy_forge.core.rule_templates import get_template
+        return get_template(domain) or {}
+    except Exception:
+        return {}
+
 
 def _sample_arc_events(events: list[str], head_n: int = 5,
                        conflict_n: int = 15, tail_n: int = 15) -> list[str]:
@@ -239,6 +362,73 @@ def _sample_arc_events(events: list[str], head_n: int = 5,
     return out
 
 
+def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[str, Any] | None:
+    """修复（E6）：用规则包结构化胜利条件对终局状态做客观裁决。
+
+    judge() 此前唯一调用方是优化器（用于方案评分），主报告链路完全不接
+    裁决——LLM 报告的"胜负结论"与客观阈值判定可能互相矛盾且无机制纠正。
+    本函数对每个存活/终局实体跑 rule_engine.judge()，产出确定性裁决供
+    报告 prompt 注入与 payload 落盘（叙事结论必须与之一致）。
+
+    无规则引擎/无状态/无胜利条件时返回 None（叙事模式不裁决）。
+    """
+    if rule_engine is None or not states:
+        return None
+    win_target = getattr(rule_engine, "pack", {}).get("win_targets") or {}
+    targets = win_target.get("metrics") or {}
+    if not targets:
+        return None  # 无结构化胜利条件 → 不做客观裁决（避免退化为全指标平均的误导结论）
+
+    logic = win_target.get("threshold_logic", "all")
+    entities: list[dict[str, Any]] = []
+    for eid, st in states.items():
+        try:
+            j = rule_engine.judge(st, win_target)
+        except Exception as e:
+            logger.debug("[Reporter] judge(%s) 失败: %s", eid, e)
+            continue
+        entities.append({
+            "entity_id": eid,
+            "name": getattr(st, "name", "") or eid[:8],
+            "success": bool(j.get("success")),
+            "win_score": j.get("win_score", 0.0),
+            "cost": j.get("cost", 0.0),
+            "alive": bool(j.get("alive")),
+        })
+    if not entities:
+        return None
+
+    winners = [e["name"] for e in entities if e["success"]]
+    # 修复（P2）：summary 分列"已淘汰方/未达标方"——旧版把已淘汰实体混入
+    # "未达标方"，掩盖了"仍在局中但未达标"与"已被淘汰"的本质差异。
+    eliminated = [e["name"] for e in entities if not e["success"] and not e["alive"]]
+    not_met = [e["name"] for e in entities if not e["success"] and e["alive"]]
+    losers = [e["name"] for e in entities if not e["success"]]  # 兼容旧键：含已淘汰
+    thr_desc = "、".join(f"{m}≥{t}" for m, t in targets.items())
+    # 修复（P2）：未知 logic 值旧版硬编码"加权得分≥0.5"失实——现如实标注
+    # "自定义判定逻辑"（weighted_score 显式列出）。
+    logic_desc = {"all": "全部满足", "any": "任一满足",
+                  "weighted_score": "加权得分≥0.5"}.get(logic, f"自定义判定逻辑（{logic}）")
+    summary_parts = [f"客观裁决（胜利条件：{thr_desc}，{logic_desc}）：",
+                     f"达标方：{'、'.join(winners)}" if winners else "无实体达标"]
+    if eliminated:
+        summary_parts.append(f"已淘汰方：{'、'.join(eliminated)}")
+    if not_met:
+        summary_parts.append(f"未达标方：{'、'.join(not_met)}")
+    return {
+        "logic": logic,
+        "logic_desc": logic_desc,
+        "targets": targets,
+        "threshold_desc": thr_desc,
+        "winners": winners,
+        "losers": losers,
+        "eliminated": eliminated,
+        "not_met": not_met,
+        "entities": entities,
+        "summary": "；".join(summary_parts),
+    }
+
+
 def _level_label(v: float) -> str:
     """将指标值映射为定性档位（不输出具体数值，避免过度戏剧化极端值）。"""
     if v >= 70:
@@ -267,32 +457,24 @@ def _build_quantified_summary(
     rounds: list[SimulationRound],
     states: dict[str, Any] | None,
     thresholds: dict[str, float] | None = None,
+    win_metrics: set[str] | None = None,
+    initial_metrics: dict[str, float] | None = None,
 ) -> str:
     """Build a structured qualitative trajectory summary for the report prompt.
 
     每个实体输出其关键指标的快照：档位·趋势·累计变化·淘汰线参考。
     数值仅注入 prompt 供 LLM 理解方向性——LLM 仍以叙事输出趋势，不复制数字。
+
+    win_metrics: 胜利条件指标集合——必须与"逼近淘汰线指标"一起注入，否则
+      win_targets 指标健康时完全不出现，LLM 拿不到裁决相关数值。
+    initial_metrics: 规则包初值——history 截断（500 条上限）时"首值"失真的修正源。
     """
     if not states:
         return "（叙事模式，无量化指标数据）"
 
-    # 辅助：指标中文化（与 simulator._METRIC_NAME 一致）
-    _MN: dict[str, str] = {
-        "strength": "军力", "morale": "士气", "supply": "补给", "fatigue": "疲劳度",
-        "leadership": "领导力", "market_share": "市场份额", "cash_flow": "现金流",
-        "brand": "品牌", "rnd": "研发", "supply_chain": "供应链",
-        "support_rate": "支持率", "economy": "经济", "unity": "团结度",
-        "intl_relations": "国际关系", "legislative_power": "立法权",
-        "population": "人口", "resources": "资源", "pollution": "污染",
-        "biodiversity": "生物多样性", "stability": "稳定性",
-        "employment": "就业", "infrastructure": "基础设施", "finance": "财政",
-        "satisfaction": "满意度", "tech_lead": "技术领先", "chip_stock": "芯片储备",
-        "talent_pool": "人才池", "patent_barrier": "专利壁垒",
-        "commercialization": "商业化", "narrative_dominance": "舆情主导",
-        "public_trust": "公信力", "polarization": "极化度", "media_reach": "媒体触达",
-    }
-    _mn = _MN.get
+    _mn = _metric_cn
     thresholds = thresholds or {}
+    initial_metrics = initial_metrics or {}
 
     parts: list[str] = []
     for eid, st in states.items():
@@ -316,17 +498,36 @@ def _build_quantified_summary(
                 first_by_metric[m] = float(h.get("old", nv))
             min_by_metric[m] = min(min_by_metric.get(m, nv), nv)
 
-        # 选取最关键的指标（按与淘汰线的逼近程度排序）
+        # 选取关键指标（修复）：逼近淘汰线指标 ∪ 胜利条件指标（去重，上限8）——
+        # 旧版仅按逼近度取前5，win_targets 指标健康时完全不出现，LLM 拿不到
+        # 裁决相关数值；现先收逼近淘汰线的，再收胜利条件的，最后按逼近度补齐。
         scored = []
         for k, v in metrics.items():
             th = thresholds.get(k, 0)
             proximity = float(v) / max(float(th), 1.0) if th > 0 else 10.0
             scored.append((proximity, k, v, th))
         scored.sort()
+        wm = win_metrics or set()
+        selected: list[tuple[float, str, float, float]] = []
+        _seen: set[str] = set()
+        for proximity, k, v, th in scored:  # 1) 逼近淘汰线
+            if th > 0 and v <= th * 1.3 and k not in _seen:
+                selected.append((proximity, k, v, th))
+                _seen.add(k)
+        for proximity, k, v, th in scored:  # 2) 胜利条件指标（裁决相关，必须出现）
+            if k in wm and k not in _seen:
+                selected.append((proximity, k, v, th))
+                _seen.add(k)
+        for proximity, k, v, th in scored:  # 3) 按逼近度补齐到上限
+            if len(selected) >= _QUANT_METRIC_CAP:
+                break
+            if k not in _seen:
+                selected.append((proximity, k, v, th))
+                _seen.add(k)
 
         segs: list[str] = []
-        for proximity, k, v, th in scored[:5]:
-            label = _mn(k, k)
+        for proximity, k, v, th in selected:
+            label = _mn(k)
             level = _level_label(v)
             trend = _trend_label(deltas_by_metric.get(k, 0.0))
             cum_delta = deltas_by_metric.get(k, 0.0)
@@ -339,9 +540,16 @@ def _build_quantified_summary(
                 ms_d = deltas_by_metric.get("market_share", 0)
                 if rnd_d > 3 or ms_d > 3:
                     qualifier = "（战略性投入，非危机）"
-            # 指标时序：首值→末值（最低值），供 LLM 判断真实走势，避免"指标归零仍称占据主动"
+            # 指标时序：首值→末值（最低值），供 LLM 判断真实走势，避免"指标归零仍称占据主动"。
+            # 首值优先取规则包 initial_metrics——history 有 500 条截断上限
+            # （EntityState.apply_delta），超长推演下首条 old 并非真开局值；
+            # 规则包不可达时回退 history 首条 old（现状）。
             timeline = ""
-            if k in first_by_metric:
+            if initial_metrics and k in initial_metrics:
+                fv = float(initial_metrics[k])
+                mn = min(min_by_metric.get(k, v), fv)
+                timeline = f" 首{fv:.0f}→末{v:.0f}(最低{mn:.0f})"
+            elif k in first_by_metric:
                 fv = first_by_metric[k]
                 mn = min_by_metric.get(k, v)
                 timeline = f" 首{fv:.0f}→末{v:.0f}(最低{mn:.0f})"
@@ -363,6 +571,8 @@ async def generate_report(
     goal_resolution: str = "",
     personality_log: list[dict[str, Any]] | None = None,
     entity_registry: Any = None,
+    verdict: dict[str, Any] | None = None,
+    rule_engine: Any = None,
 ) -> DeductionReport:
     from strategy_forge.core.config import config
     from strategy_forge.core.providers import registry as _reg
@@ -375,23 +585,69 @@ async def generate_report(
     # Track per-round deltas for turning point detection
     all_deltas: list[tuple[int, str, str, float]] = []  # (round, agent, metric, delta)
 
+    # 修复（P1）：叙事模式 states 为空时，_agent_name 旧版回退 aid[:8]（uuid 片段），
+    # prompt 证据序列变成 "[轮3] 4f2a9c1e: post — …"，LLM 无法把行动归属到人物。
+    # 现先从图谱 Agent 节点建 id→name 映射兜底（graph 可能为 None/查询失败，
+    # 均兜底截断 ID）。
+    _agent_names: dict[str, str] = {}
+    if graph is not None:
+        try:
+            _arows = graph.query(f"MATCH (a:{graph.AGENT_TABLE}) RETURN a.id, a.name") or []
+            for r in _arows:
+                if r and r[0]:
+                    _agent_names[str(r[0])] = str(r[1]) if r[1] else str(r[0])[:8]
+        except Exception as e:
+            logger.debug("[Reporter] Agent id→name 映射查询失败: %s", e)
+
     def _agent_name(aid: str) -> str:
         if states and aid in states:
-            st = states[aid]
-            return getattr(st, "name", "") or aid[:8]
+            nm = getattr(states[aid], "name", "")
+            if nm:
+                return nm
+        if aid in _agent_names:
+            return _agent_names[aid]
         return aid[:8]
+
+    # 修复（P1/P2）：指标极性与初值解析——因果归因/转折措辞/量化摘要"首值"都要用。
+    # rule_engine 为可选参数（调用方当前未传入）；未传入时按域从规则包直接读取，
+    # 两者均不可得时兜底空集合（保持现状行为）。
+    _pack: dict[str, Any] = {}
+    if rule_engine is not None:
+        _pack = getattr(rule_engine, "pack", None) or {}
+    negative_metrics: set[str] = set(_pack.get("negative_metrics") or [])
+    _domain = ""
+    if states:
+        try:
+            _domain = getattr(next(iter(states.values())), "domain", "") or ""
+        except (StopIteration, AttributeError):
+            _domain = ""
+    if not _pack and _domain:
+        _pack = _load_rule_pack(_domain)
+        negative_metrics = set(_pack.get("negative_metrics") or [])
+    initial_metrics: dict[str, float] = {}
+    for _k, _v in (_pack.get("initial_metrics") or {}).items():
+        try:
+            initial_metrics[str(_k)] = float(_v)
+        except (TypeError, ValueError):
+            continue
 
     for rnd in rounds:
         for action in rnd.actions:
             brief = action.content[:60].split("，")[0]
-            key_events.append(f"[轮{rnd.round_number}] "
-                               f"{_agent_name(action.agent_id)}: "
-                               f"{action.action_type} — {brief}")
+            # 修复（P1）：拼接本轮实际结算括号（action.metadata["deltas"]，指标名中文化）
+            # ——硬性规则9要求以"结尾括号内数值变化"为实际结算，旧版行内只有
+            # rationale 文本，规则不可执行；无 deltas 的行动不加括号。
+            _meta = getattr(action, "metadata", None)
+            _deltas = _meta.get("deltas") if isinstance(_meta, dict) else None
+            key_events.append(
+                f"[轮{rnd.round_number}] {_agent_name(action.agent_id)}: "
+                f"{action.action_type} — {brief}{_settlement_suffix(_deltas)}")
             agent_trajectories.setdefault(action.agent_id, []).append(action.content[:60])
             if hasattr(action, "metadata") and isinstance(action.metadata, dict):
                 for m, v in action.metadata.get("deltas", {}).items():
                     if abs(float(v)) > 3:
-                        all_deltas.append((rnd.round_number, action.agent_id[:8], m, float(v)))
+                        # 修复（P2）：转折事件用真名（旧版 aid[:8] 不透明）
+                        all_deltas.append((rnd.round_number, _agent_name(action.agent_id), m, float(v)))
 
     # 跨轮语义召回：从 LanceDB events 表按场景主题召回最相关事件，补足"只看最近5轮"的盲区
     if preprocessor is not None:
@@ -447,17 +703,24 @@ async def generate_report(
 
     # 确定性因果归因：从 Kuzu CAUSED 边汇总"源→目标 影响方向"，并附加轮次和变化量级
     causal_attribution = "（无确定性因果数据）"
+    # 修复（P2）：同一份图谱因果数据确定性落入返回结构的 causal_summary 键——
+    # 旧版该键依赖 LLM 输出（report_data.get），但 prompt/schema 从不要求，
+    # 前端消费恒为空（死链路）。
+    causal_summary_lines: list[str] = []
     if graph is not None:
         try:
             summary = graph.get_causal_summary(limit=15)
-
-            def _causal_dir(amt: float) -> str:
-                mag = "大幅" if abs(amt) >= 10 else ("中度" if abs(amt) >= 3 else "小幅")
-                return ("助益" if amt > 0 else "削弱") + f"({mag})"
-
-            clines = [f"- {s['source']} → {s['target']}: {s['metric']} {_causal_dir(float(s['amount']))}"
-                       f"（{s['amount']:+.0f}）"
-                       for s in summary if s.get("metric")]
+            clines = []
+            for s in summary:
+                if not s.get("metric"):
+                    continue
+                amt = float(s["amount"])
+                m_cn = _metric_cn(s["metric"])
+                direction = _causal_dir_label(amt, s["metric"], negative_metrics)
+                clines.append(f"- {s['source']} → {s['target']}: {m_cn} {direction}"
+                              f"（{amt:+.0f}）")
+                causal_summary_lines.append(
+                    f"{s['source']} → {s['target']}: {m_cn} {amt:+.0f} → {direction}")
             if clines:
                 causal_attribution = "\n".join(clines)
                 log_fn("report", f"Kuzu 确定性因果归因 {len(clines)} 条注入报告")
@@ -468,8 +731,16 @@ async def generate_report(
     turning_points = "（无显著转折事件）"
     if all_deltas:
         top_3 = sorted(all_deltas, key=lambda x: abs(x[3]), reverse=True)[:3]
-        tp_lines = [f"- [R{r}] {agent} → {metric}: {'激增' if delta > 0 else '骤降'}{abs(delta):.0f}"
-                     for r, agent, metric, delta in top_3]
+        tp_lines = []
+        for r, agent, metric, delta in top_3:
+            # 修复（P2）：行为体真名（all_deltas 构造处已改用 _agent_name）+
+            # 指标中文名（与 quantified_context 口径一致）；负向指标用
+            # "恶化/缓解"措辞（旧版"激增"会把 fatigue 上涨误读为好事）。
+            if metric in negative_metrics:
+                word = "恶化（累积）" if delta > 0 else "缓解（回落）"
+            else:
+                word = "激增" if delta > 0 else "骤降"
+            tp_lines.append(f"- [R{r}] {agent} → {_metric_cn(metric)}: {word}{abs(delta):.0f}")
         if tp_lines:
             turning_points = "\n".join(tp_lines)
 
@@ -484,12 +755,17 @@ async def generate_report(
         except (StopIteration, AttributeError):
             pass
     agent_overview = "（无智能体数据）"
-    # 注册中心优先：用实体注册表做概览统计
+    # 修复（P2）：注册中心分支与图谱分支旧版互相覆盖——图谱查询成功即无条件
+    # 覆盖注册中心统计（freq/保留理由丢失），注册中心未传参时分支形同虚设。
+    # 现改为合并：注册中心信息（频次/保留理由）为主，图谱人格为辅——同名条目
+    # 追加人格摘要，图谱独有条目补入。
+    _ov_lines: dict[str, str] = {}
+    _ov_order: list[str] = []
     if entity_registry is not None:
         kept = entity_registry.get_kept()
-        agent_overview = "\n".join(
-            f"- {e.name} [{e.type}, freq={e.freq}] → {e.reason}"
-            for e in kept[:30])
+        for e in kept[:30]:
+            _ov_lines[e.name] = f"- {e.name} [{e.type}, freq={e.freq}] → {e.reason}"
+            _ov_order.append(e.name)
         log_fn("report", f"注册中心 {entity_registry.kept}/{entity_registry.total} 实体注入报告概览")
     if graph is not None:
         try:
@@ -498,15 +774,36 @@ async def generate_report(
             if agents:
                 # 智能体概览上限随总数自适应：长篇推演 50+ 智能体时扩容
                 agent_limit = min(len(agents), max(12, session.agent_count // 2))
-                agent_overview = "\n".join(
-                    f"- {r[0]}: {r[1][:60]}" for r in agents[:agent_limit] if r[0])
-                log_fn("report", f"智能体总览 {len(agents)} 个注入报告")
+                for r in agents[:agent_limit]:
+                    if not r or not r[0]:
+                        continue
+                    persona = (r[1] or "")[:60]
+                    if r[0] in _ov_lines:
+                        # 注册中心已有：图谱人格作补充，不覆盖主信息
+                        if persona:
+                            _ov_lines[r[0]] += f"｜画像: {persona}"
+                        continue
+                    if len(_ov_order) >= 40:  # 合并总量上限，防 prompt 膨胀
+                        continue
+                    _ov_lines[r[0]] = f"- {r[0]}: {persona}" if persona else f"- {r[0]}"
+                    _ov_order.append(r[0])
         except Exception:
             pass
+    if _ov_order:
+        agent_overview = "\n".join(_ov_lines[n] for n in _ov_order)
+        log_fn("report", f"智能体总览（注册中心+图谱合并）{len(_ov_order)} 个注入报告")
 
     client = LLMClient()
     _thresholds: dict[str, float] = thresholds or {}
-    quantified_context = _build_quantified_summary(rounds, states, _thresholds)
+    # 修复（P2）：胜利条件指标（verdict.targets ∪ 规则包 win_targets）必须随
+    # 量化摘要注入——旧版只展示"最逼近淘汰线"前5指标，win_targets 指标健康时
+    # 完全不出现，LLM 拿不到裁决相关数值。"首值"优先取规则包 initial_metrics
+    # （history 有 500 条截断，首条 old 失真）。
+    _win_metrics = set(((verdict or {}).get("targets") or {}).keys())
+    _win_metrics |= set(((_pack.get("win_targets") or {}).get("metrics") or {}).keys())
+    quantified_context = _build_quantified_summary(
+        rounds, states, _thresholds,
+        win_metrics=_win_metrics, initial_metrics=initial_metrics)
     immutable_goals = "；".join(pre_goals) if pre_goals else "（无）"
     if goal_resolution:
         immutable_goals += f"（收敛判定：{goal_resolution}）"
@@ -519,6 +816,14 @@ async def generate_report(
         fallback = [key_events[i] for i in range(0, len(key_events), step)][:5]
         arc_events = list(dict.fromkeys(arc_events + fallback))
     is_narrative = states is None or len(states) == 0
+    # 修复（P2）：量化配置已注入（rule_engine/thresholds）但 states 为空时，
+    # 旧版静默降级为故事叙事模式，用户误以为在看量化报告。现 log warning
+    # 并在报告 summary 开头明示降级（见 return 处 summary 前缀）。
+    _quant_config_present = rule_engine is not None or thresholds is not None
+    _quant_anomaly = _quant_config_present and is_narrative
+    if _quant_anomaly:
+        logger.warning("[Reporter] 量化配置存在但 states 为空，报告降级为叙事模式")
+        log_fn("report", "⚠ 量化数据缺失：已注入量化配置但无实体状态，报告降级为叙事模式")
     if is_narrative:
         # 叙事模式：故事化报告，temperature 更高鼓励创造性
         agent_count = session.agent_count
@@ -554,6 +859,24 @@ async def generate_report(
         # 量化模式也使用弧线采样（与叙事模式一致），避免报告只引用尾轮事件
         arc_events = _sample_arc_events(key_events)
         numbered = [f"[事件{i+1}] {e}" for i, e in enumerate(arc_events)]
+        # 修复（E6）：客观裁决注入——胜负事实以规则引擎确定性判定为唯一权威，
+        # 叙事结论不得与之矛盾（杜绝"报告称A胜出、阈值判定A未达标"的无机制冲突）
+        verdict_text = "（本次报告未注入客观裁决；胜负表述须严格依据态势数据，不得虚构达标/胜出结论）"
+        if verdict:
+            vlines = [f"- {verdict.get('summary', '')}"]
+            for e in verdict.get("entities", []):
+                if e.get("success"):
+                    mark = "✔ 达标"
+                elif not e.get("alive"):
+                    mark = "✘ 已淘汰"
+                else:
+                    mark = "✘ 未达标"
+                vlines.append(f"  - {e.get('name', '?')}: {mark}"
+                              f"（win_score={e.get('win_score', 0):.2f}, cost={e.get('cost', 0):.2f}）")
+            vlines.append("**硬性规则**：narrative 与 conclusion 的胜负表述必须与上述裁决一致——"
+                          "裁决显示无实体达标时，严禁出现\"某方胜出/ victory 已定/达成最终目标\"等结论，"
+                          "只能写\"相对优势与决定最终胜负的临界变量\"；裁决显示达标方时，不得将其写成败方。")
+            verdict_text = "\n".join(vlines)
         prompt_str = Template(_REPORT_PROMPT).substitute(
             title=session.title or "推演会话",
             domain=domain_text,
@@ -565,6 +888,7 @@ async def generate_report(
             key_events="\n".join(numbered),
             action_timeline=action_timeline,
             quantified_context=quantified_context,
+            objective_verdict=verdict_text,
             causal_attribution=causal_attribution,
             turning_points=turning_points,
         )
@@ -590,25 +914,38 @@ async def generate_report(
     )
 
     # ── 报告生成：统一用 json_schema + 指数退避重试 ──
+    # 修复（P1）：旧版解析失败一律 max_tokens 减半——解析失败最主流因是输出被
+    # max_tokens 截断，减半预算只会截得更碎，三连败落"报告生成失败"占位。
+    # 现按失败模式区分：疑似截断（括号未闭合/JSON 不完整）→ 保持预算并追加
+    # "紧凑完整"强化指令；仅输出明显发散（括号闭合仍解析失败）时才减半。
     report_data: dict[str, Any] = {}
     max_retries = 3
     last_error: str = ""
+    _last_truncated = False
     for attempt in range(1, max_retries + 1):
-        _current_max = report_max_tokens // (2 ** (attempt - 1))
-        _current_max = max(1500, _current_max)
+        _current_max = (report_max_tokens if (attempt == 1 or _last_truncated)
+                        else max(1500, report_max_tokens // 2))
+        _msgs = messages
+        if attempt > 1 and _last_truncated:
+            _msgs = [Message(role="user", content=prompt_str + _TRUNCATION_HINT)]
         try:
             response = await client.chat_json(
-                messages, system=system,
+                _msgs, system=system,
                 schema_name="report_quantified",
                 temperature=report_temp, max_tokens=_current_max)
             content = extract_text(response)
             report_data = _parse_report_json(content)
-            if isinstance(report_data, dict) and report_data:
-                break  # 解析成功
-            # 解析失败——记录原因后重试
+            # 修复（P2）：dict 非空但缺 narrative 键（两种 schema 均要求）也视为
+            # 解析失败进重试——旧版放行后 summary 落"报告生成失败"占位与风险
+            # 区块并存，自相矛盾。
+            if isinstance(report_data, dict) and report_data.get("narrative"):
+                break  # 解析成功且含正文
+            _last_truncated = _looks_truncated(content)
             raw_preview = (content or "")[:200].replace("\n", "\\n")
-            last_error = f"parse_fail(attempt={attempt}, preview='{raw_preview}')"
-            log_fn("report", f"报告 JSON 解析失败(第{attempt}次)，降 max_tokens 重试")
+            last_error = (f"parse_fail(attempt={attempt}, truncated={_last_truncated}, "
+                          f"preview='{raw_preview}')")
+            log_fn("report", f"报告 JSON 解析失败(第{attempt}次, 疑似截断={_last_truncated})，"
+                             f"{'保持预算并强化紧凑完整指令' if _last_truncated else '降 max_tokens'}重试")
         except Exception as e:
             last_error = f"llm_fail(attempt={attempt}, err={e})"
             log_fn("report", f"报告 LLM 调用失败(第{attempt}次)：{type(e).__name__}")
@@ -616,7 +953,9 @@ async def generate_report(
                 import asyncio
                 await asyncio.sleep(1.0 * attempt)
 
-    if not report_data:
+    # 修复（P2）：守卫同步收紧——三次尝试后 report_data 仍缺 narrative（解析出
+    # 非空 dict 但无正文键）也按失败处理，杜绝"部分区块 + 失败占位"并存。
+    if not report_data or not report_data.get("narrative"):
         logger.warning("[Deduction] 报告生成全部重试失败: %s", last_error)
         log_fn("report", f"报告生成失败(已重试{max_retries}次)，使用默认摘要")
         return default_report
@@ -628,14 +967,20 @@ async def generate_report(
     normalized_risks: list[str] = []
     for item in raw_risks:
         if isinstance(item, str):
-            normalized_risks.append(item)
+            if item.strip():
+                normalized_risks.append(item.strip())
         elif isinstance(item, dict):
-            title = item.get("风险标题") or item.get("risk_title") or item.get("标题", "")
-            path = item.get("具体触发机制/路径") or item.get("trigger_path") or item.get("触发路径", "")
-            target = item.get("受影响方") or item.get("affected_entity") or item.get("受方", "")
+            title = str(item.get("风险标题") or item.get("risk_title") or item.get("标题", "") or "").strip()
+            path = str(item.get("具体触发机制/路径") or item.get("trigger_path") or item.get("触发路径", "") or "").strip()
+            target = str(item.get("受影响方") or item.get("affected_entity") or item.get("受方", "") or "").strip()
+            # 修复（P2）：全字段为空的条目过滤——旧版产出 " |  | " 空管道串
+            if not (title or path or target):
+                continue
             normalized_risks.append(f"{title} | {path} | {target}")
         else:
-            normalized_risks.append(str(item))
+            s = str(item).strip()
+            if s:
+                normalized_risks.append(s)
 
     raw_recs = report_data.get("recommendations", [])
     normalized_recs: list[str] = []
@@ -656,16 +1001,30 @@ async def generate_report(
     narrative = str(narrative_raw) if not isinstance(narrative_raw, str) else narrative_raw
     conclusion = str(conclusion_raw) if not isinstance(conclusion_raw, str) else conclusion_raw
 
+    # 修复（P1）：客观裁决与叙事矛盾的轻量后置校验——payload 已带 verdict（E6），
+    # 但 LLM 违反硬性规则（裁决"无实体达标"却写"X胜出"）时无任何检测。现扫描
+    # narrative/conclusion 的胜出断言关键词，命中则在报告末尾追加一行标注
+    # （只标注不改写，保守处理）。verdict 有胜者但叙事未提及的情况不标注，
+    # 避免过度干预。
+    if verdict and not verdict.get("winners") and _claims_victory(narrative + "\n" + conclusion):
+        narrative += ("\n\n⚠ 注意：客观裁决显示无实体达标，以上叙事结论与裁决不一致，"
+                      "请以裁决为准。")
+        log_fn("report", "检测到叙事胜出断言与客观裁决矛盾，已追加一致性标注")
+
     return DeductionReport(
         session_id=session.id,
-        summary=narrative,
+        # 修复（P2）：量化配置异常降级时明示（与上方 _quant_anomaly 检测对应）
+        summary=("（量化数据缺失，以下为叙事模式报告）" + narrative) if _quant_anomaly else narrative,
         key_events=[{"description": e} for e in arc_events],
         agent_trajectories=default_report.agent_trajectories,
         risk_alerts=normalized_risks,
         recommendations=normalized_recs,
-        causal_summary=report_data.get("causal_summary", []),
+        # 修复（P2）：causal_summary 由图谱 CAUSED 边确定性生成（含负向指标
+        # 极性修正），不再依赖 LLM 输出（prompt/schema 从不要求 → 恒空死链路）
+        causal_summary=causal_summary_lines,
         stage_narratives=report_data.get("stage_narratives", []) or report_data.get("character_arcs", []),
-        deviation_analysis=report_data.get("deviation_analysis", []),
+        # 修复（P2）：deviation_analysis 确无生产方（prompt/schema 从不要求），
+        # 从返回链路移除——前端死区块由他人清理。
         conclusion=conclusion,
         raw_graph_stats={"entities": session.entity_count, "relations": session.relation_count},
     )

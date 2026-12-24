@@ -115,7 +115,7 @@ async def main():
     checks.append(("conclusion 非空", len(conclusion) > 30, f"{len(conclusion)}字"))
 
     # 6. 无 X 占位符
-    has_x = bool(_re.search(r"(?<![a-zA-Z])X(?![a-zA-Z])", summary.replace("X方", "").replace("某方", "")))
+    has_x = bool(re.search(r"(?<![a-zA-Z])X(?![a-zA-Z])", summary.replace("X方", "").replace("某方", "")))
     checks.append(("无'X'占位符", not has_x, ""))
 
     # 输出

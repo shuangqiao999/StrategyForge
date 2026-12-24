@@ -1,6 +1,9 @@
 """测试 LM Studio 是否支持 response_format (JSON Schema / grammar sampling)。
 
-用法: python test_json_schema.py
+手动探测脚本（非 pytest 用例）：原位于 tests/test_json_schema.py，因模块级
+httpx.get + exit(1) 会中断 pytest 收集（P0-6），移至 scripts/。
+
+用法: python scripts/probe_lmstudio_json_schema.py
 """
 import json
 import httpx

@@ -111,10 +111,16 @@ def _parse_ontology(raw: str) -> Ontology:
 
 
 def _inject_mandatory_types(ontology: Ontology) -> None:
-    """向 ontology 注入拒收类型（若尚未包含），确保 graph_builder 有正确类型桶。"""
+    """向 ontology 注入拒收类型（若尚未包含），确保 graph_builder 有正确类型桶。
+
+    P2-19: 旧版条件 `len(ontology.entities) < 10` 在 LLM 恰好产出 10 种
+    类型（prompt 上限）时跳过注入 → 下游失去"地理区域/经济指标"等拒收
+    类型桶，"非洲"之类非决策主体被硬套进博弈类型。改为"缺则补"：无论
+    现有类型数量，强制类型缺失即注入。
+    """
     existing = {e.name for e in ontology.entities}
     for mt in _MANDATORY_DISCARD_TYPES:
-        if mt.name not in existing and len(ontology.entities) < 10:
+        if mt.name not in existing:
             ontology.entities.append(mt)
             existing.add(mt.name)
             logger.info("[Ontology] 注入强制类型: %s", mt.name)

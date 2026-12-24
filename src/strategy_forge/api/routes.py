@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,13 @@ _ALLOWED_EXT = {
 }
 
 
+# 提取上限（字符）：防止超大 PDF/DOCX 提取撑爆内存；注入推演的截断在
+# 路由层完成并向上游报告 truncated 标志（静默截断会让推演基于不完整
+# 材料进行且用户无从察觉）。
+_EXTRACT_CAP = 1_000_000
+_MATERIAL_CAP = 100_000
+
+
 def _extract_text_from_file(file_path: str, suffix: str) -> str:
     path = Path(file_path)
     text_exts = {
@@ -36,23 +44,23 @@ def _extract_text_from_file(file_path: str, suffix: str) -> str:
     }
     if suffix in text_exts:
         try:
-            return path.read_text(encoding="utf-8", errors="replace")[:100_000]
+            return path.read_text(encoding="utf-8", errors="replace")[:_EXTRACT_CAP]
         except Exception:
-            return path.read_text(encoding="gbk", errors="replace")[:100_000]
+            return path.read_text(encoding="gbk", errors="replace")[:_EXTRACT_CAP]
     if suffix == ".pdf":
         try:
             from PyPDF2 import PdfReader
             reader = PdfReader(file_path)
-            return "\n".join(p.extract_text() or "" for p in reader.pages)[:100_000]
+            return "\n".join(p.extract_text() or "" for p in reader.pages)[:_EXTRACT_CAP]
         except ImportError:
-            raise HTTPException(501, "PDF parsing requires PyPDF2 (pip install PyPDF2)")
+            raise HTTPException(501, "PDF 解析依赖 PyPDF2 缺失（请检查安装完整性）")
     if suffix == ".docx":
         try:
             from docx import Document
             doc = Document(file_path)
-            return "\n".join(p.text for p in doc.paragraphs)[:100_000]
+            return "\n".join(p.text for p in doc.paragraphs)[:_EXTRACT_CAP]
         except ImportError:
-            raise HTTPException(501, "DOCX parsing requires python-docx (pip install python-docx)")
+            raise HTTPException(501, "DOCX 解析依赖 python-docx 缺失（请检查安装完整性）")
     raise HTTPException(400, f"Unsupported file type: {suffix}")
 
 
@@ -86,11 +94,14 @@ class PreGoalRequest(BaseModel):
 
 @router.post("/upload")
 async def upload_source_file(file: UploadFile = File(...)):
-    suffix = Path(file.filename or "").suffix.lower()
+    # 校验顺序：先空文件名再后缀（旧版先查后缀，空文件名后缀为 ""
+    # 先命中"不支持的文件类型"分支，"文件名为空"提示不可达）
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(400, "文件名为空")
+    suffix = Path(filename).suffix.lower()
     if suffix not in _ALLOWED_EXT:
         raise HTTPException(400, f"不支持的文件类型: {suffix}")
-    if not file.filename:
-        raise HTTPException(400, "文件名为空")
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
         total = 0
@@ -101,11 +112,13 @@ async def upload_source_file(file: UploadFile = File(...)):
             total += len(chunk)
             if total > _MAX_UPLOAD:
                 raise HTTPException(400, "文件超过 20MB 限制")
-            os.write(fd, chunk)
+            written = os.write(fd, chunk)
+            if written != len(chunk):
+                raise HTTPException(500, "临时文件写入不完整（短写）")
     finally:
         os.close(fd)
     try:
-        text = _extract_text_from_file(tmp_path, suffix)
+        full_text = _extract_text_from_file(tmp_path, suffix)
     except HTTPException:
         raise
     except Exception as e:
@@ -115,9 +128,13 @@ async def upload_source_file(file: UploadFile = File(...)):
             os.unlink(tmp_path)
         except OSError:
             pass
+    # 截断必须显式上报：推演材料不完整时前端要能告知用户
+    truncated = len(full_text) > _MATERIAL_CAP
+    text = full_text[:_MATERIAL_CAP]
     return {
-        "status": "ok", "filename": file.filename,
+        "status": "ok", "filename": filename,
         "size": total, "text_content": text,
+        "truncated": truncated, "original_size": len(full_text),
     }
 
 
@@ -171,16 +188,53 @@ async def delete_session(session_id: str, request: Request):
 @router.delete("/session/{session_id}/force")
 async def force_delete_session(session_id: str, request: Request):
     engine = _get_engine(request)
+    # 修复（第二轮审计 P2-15）：force 删除旧版不停运行中任务——任务在
+    # 会话行/Kuzu 目录/LanceDB 表被删后继续运行（孤儿日志 INSERT、LLM
+    # token 继续燃烧、对已删目录操作报错），也不清理 token accumulator。
+    # 先置两套取消事件（主推演 + 优化器），再删除。
+    cancels, _ = _ded_state(request.app)
+    ev = cancels.get(session_id)
+    if ev is not None:
+        ev.set()
+    _, opt_cancels, _ = _opt_state(request.app)
+    opt_ev = opt_cancels.get(session_id)
+    if opt_ev is not None:
+        opt_ev.set()
     engine.delete_session(session_id, force=True)
+    from strategy_forge.core.token_counter import accumulator
+    accumulator.remove_session(session_id)
     return {"deleted": session_id}
 
 
 # ── Pipeline control ──
 
-def _ded_cancel_state(app):
+def _ded_state(app):
+    """主推演任务的取消事件与任务句柄注册表（sid → Event / Task）。
+
+    修复（第二轮审计 P1-1）：旧版守卫只看 cancel Event 的 is_set()——
+    暂停 set() 后、任务尚未退出的窗口内，新 /start 可通过守卫造成双
+    orchestrator 并发；且旧任务 finally 无条件 pop 会窃取新任务的
+    Event，使其永远无法取消。现以 Task 存活状态为准。"""
     if not hasattr(app.state, "ded_cancels"):
         app.state.ded_cancels = {}
-    return app.state.ded_cancels
+    if not hasattr(app.state, "ded_tasks"):
+        app.state.ded_tasks = {}
+    return app.state.ded_cancels, app.state.ded_tasks
+
+
+def _spawn_bg_task(app, coro):
+    """后台任务统一入口：持有强引用。
+
+    事件循环仅弱引用任务（官方文档明示的 GC 风险模式）——旧版
+    `asyncio.create_task(...)` 返回值被丢弃，任务可能在完成前被回收。"""
+    tasks = getattr(app.state, "bg_tasks", None)
+    if tasks is None:
+        tasks = set()
+        app.state.bg_tasks = tasks
+    t = asyncio.create_task(coro)
+    tasks.add(t)
+    t.add_done_callback(tasks.discard)
+    return t
 
 
 @router.post("/session/{session_id}/start")
@@ -189,18 +243,29 @@ async def start_deduction(session_id: str, request: Request):
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
-    cancels = _ded_cancel_state(request.app)
-    if session_id in cancels and not cancels[session_id].is_set():
+    # 修复（P1-6/P2-6）：已处于运行态（含 optimizing）直接拒绝——
+    # 旧版放行后 engine.start 对 SIMULATING/REPORTING 静默早退，却仍返回
+    # "started" 骗前端；也不拦"优化器运行中并发主推演"（两者并发竞写
+    # Kuzu/LanceDB/SQLite）。僵尸会话由启动对账（lifespan）置 failed 后可重跑。
+    if session.status.value in _RUNNING_STATUSES:
+        raise HTTPException(409, f"无法启动：当前状态为 {session.status.value}"
+                                 "（若为崩溃残留，请强制删除会话后重建）")
+    cancels, ded_tasks = _ded_state(request.app)
+    existing = ded_tasks.get(session_id)
+    if existing is not None and not existing.done():
         raise HTTPException(409, "该会话的推演任务正在运行中")
     cancel_event = asyncio.Event()
     cancels[session_id] = cancel_event
     try:
         # 后台异步执行推演，立即返回——前端通过轮询状态感知"推演中"并显示取消按钮
-        asyncio.create_task(_run_deduction(engine, session_id, cancel_event, cancels))
+        task = _spawn_bg_task(request.app,
+                              _run_deduction(engine, session_id, cancel_event, cancels))
+        ded_tasks[session_id] = task
         return {"session_id": session_id, "status": "started"}
     except Exception as e:
         logger.exception("[StrategyForge] start failed")
-        cancels.pop(session_id, None)
+        if cancels.get(session_id) is cancel_event:
+            cancels.pop(session_id, None)
         raise HTTPException(500, str(e))
 
 
@@ -210,12 +275,15 @@ async def _run_deduction(engine, session_id: str, cancel_event, cancels: dict):
     except Exception:
         logger.exception("[StrategyForge] background deduction failed")
     finally:
-        cancels.pop(session_id, None)
+        # 只清理自己的事件：暂停 set() 后任务收尾期间，新任务可能已
+        # 注册新 Event，无条件 pop 会把它偷走（新任务从此无法取消）
+        if cancels.get(session_id) is cancel_event:
+            cancels.pop(session_id, None)
 
 
 @router.post("/session/{session_id}/start/cancel")
 async def cancel_deduction(session_id: str, request: Request):
-    cancels = _ded_cancel_state(request.app)
+    cancels, _ = _ded_state(request.app)
     ev = cancels.get(session_id)
     if ev is not None:
         ev.set()
@@ -232,30 +300,57 @@ async def pause_deduction(session_id: str, request: Request):
         raise HTTPException(404, "Session not found")
     if session.status.value not in _RUNNING_STATUSES:
         raise HTTPException(409, f"无法暂停：当前状态为 {session.status.value}")
-    cancels = _ded_cancel_state(request.app)
+    cancels, ded_tasks = _ded_state(request.app)
+    task = ded_tasks.get(session_id)
     ev = cancels.get(session_id)
-    if ev is not None:
+    if ev is not None and (task is None or not task.done()):
         ev.set()
         engine.log(session_id, "control", "用户暂停推演")
         return {"session_id": session_id, "status": "pausing"}
-    return {"session_id": session_id, "status": "idle"}
+    # 优化器任务也响应暂停（旧版只查主推演注册表——优化期间点"停止
+    # 推演"静默 no-op 返回 200，用户无从停止优化任务）
+    opt_tasks, opt_cancels, _ = _opt_state(request.app)
+    opt_task = opt_tasks.get(session_id)
+    if opt_task is not None and not opt_task.done():
+        opt_ev = opt_cancels.get(session_id)
+        if opt_ev is not None:
+            opt_ev.set()
+        engine.log(session_id, "control", "用户暂停优化任务")
+        return {"session_id": session_id, "status": "pausing", "target": "optimize"}
+    raise HTTPException(409, "没有正在运行的推演/优化任务（状态可能已变化，请刷新后重试）")
 
 
 @router.post("/session/{session_id}/resume")
 async def resume_deduction(session_id: str, request: Request):
-    """继续推演：从 paused 断点恢复。"""
+    """继续推演：从 paused/failed 断点恢复。"""
+    # 延迟导入：避免 routes 模块加载即拉起整个引擎依赖链（与 _get_engine 一致）
+    from strategy_forge.engine.models import SessionStatus
     engine = _get_engine(request)
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
-    if session.status != SessionStatus.PAUSED:
+    # 修复（第二轮审计）：failed 会话也允许恢复——异常路径已保存进度快照
+    # （见 orchestrator.run 的失败处理器），用户修复 LLM 后可断点续推，
+    # 无需从头重跑。complete 会话仍走 /start（重新推演语义）。
+    if session.status not in (SessionStatus.PAUSED, SessionStatus.FAILED):
         raise HTTPException(409, f"无法继续：当前状态为 {session.status.value}")
+    # 修复（P1-A1/P2-6）：
+    # 1) SessionStatus 此前全文件未导入 → 任何 resume 请求必 NameError 500；
+    # 2) 补与 /start 相同的运行中守卫：两个快速 resume 请求在任务改状态前
+    #    都可通过单点检查 → 双 orchestrator 并发写同一会话/Kuzu，且第一个
+    #    的 cancel Event 被覆盖后再也无法取消。
+    # 第二轮审计：守卫改以 Task 存活为准（Event.is_set 在暂停收尾窗口
+    # 为 True，会被绕过）。
+    cancels, ded_tasks = _ded_state(request.app)
+    existing = ded_tasks.get(session_id)
+    if existing is not None and not existing.done():
+        raise HTTPException(409, "该会话的推演任务正在运行中")
     engine.log(session_id, "control", "用户继续推演")
-    # Re-use /start logic which handles paused→resume
     cancel_event = asyncio.Event()
-    cancels = _ded_cancel_state(request.app)
     cancels[session_id] = cancel_event
-    asyncio.create_task(_run_deduction(engine, session_id, cancel_event, cancels))
+    task = _spawn_bg_task(request.app,
+                          _run_deduction(engine, session_id, cancel_event, cancels))
+    ded_tasks[session_id] = task
     return {"session_id": session_id, "status": "resuming"}
 
 
@@ -297,8 +392,13 @@ async def run_optimization(session_id: str, body: OptimizeRequest, request: Requ
     existing = tasks.get(session_id)
     if existing is not None and not existing.done():
         raise HTTPException(409, "该会话的优化任务正在运行中")
-    if session.status.value in ("simulating", "reporting", "optimizing"):
+    # 修复（第二轮审计 P2-5）：守卫状态集弱于 /start（ontology_running 等
+    # 不拦、paused 不拦——对 paused 会话启动优化会把它推进到 complete，
+    # 丢失暂停恢复点）。统一用 _RUNNING_STATUSES 全集并显式拒绝 paused。
+    if session.status.value in _RUNNING_STATUSES:
         raise HTTPException(409, "推演/优化进行中，请等待完成")
+    if session.status.value == "paused":
+        raise HTTPException(409, "会话处于暂停状态：请先继续或放弃推演，再启动优化")
 
     # 方案校验（至少 1 个；允许无指令的默认基线策略）
     scenarios: list[dict] = []
@@ -346,7 +446,6 @@ async def run_optimization(session_id: str, body: OptimizeRequest, request: Requ
         }
 
     async def _task():
-        engine.session_store.update(session_id, status="optimizing")
         try:
             report = await optimizer.run_monte_carlo(
                 session_id=session_id, scenarios=scenarios, win_condition=win_condition,
@@ -364,8 +463,14 @@ async def run_optimization(session_id: str, body: OptimizeRequest, request: Requ
             engine.session_store.update(session_id, status="failed", error=str(e)[:500])
             engine.log(session_id, "optimize", f"优化失败：{e}")
         finally:
-            cancels.pop(session_id, None)
+            # 只清理自己的事件（同 _run_deduction：避免窃取新任务的 Event）
+            if cancels.get(session_id) is cancel_event:
+                cancels.pop(session_id, None)
 
+    # 修复（P2-5）：状态在守卫通过后、任务创建前置为 optimizing，消除
+    # "守卫检查 → 任务首行才写状态"之间的竞态窗口（并发 /start 会看到旧
+    # 状态而放行，导致主推演与优化器并发写同一会话）。
+    engine.session_store.update(session_id, status="optimizing")
     tasks[session_id] = asyncio.create_task(_task())
     return {"status": "started", "total_runs": len(scenarios) * iterations}
 
@@ -406,6 +511,18 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
+    # 修复（第二轮审计 P2-19）：scope 字段旧版被完全忽略——一律按 during
+    # 注入事件，scope:"pre" 的调用方得到语义错误的注入。pre = 推演前
+    # 目标（写入 pre_goals，供不可变目标注入与优化器胜利条件回退消费）。
+    if (req.scope or "during").strip().lower() == "pre":
+        def _mutate(cfg: dict) -> dict:
+            goals = list(cfg.get("pre_goals", []) or [])
+            goals.append(req.content)
+            cfg["pre_goals"] = goals
+            return cfg
+        engine.session_store.mutate_config(session_id, _mutate)
+        engine.log(session_id, "intervene", f"用户推演前目标: {req.content}")
+        return {"session_id": session_id, "injected": "pre_goal", "scope": "pre"}
     round_num = req.round_number or (session.current_round + 1)
     try:
         from strategy_forge.engine.preprocessor import DeductionPreprocessor
@@ -453,16 +570,15 @@ async def set_pre_goal(session_id: str, req: PreGoalRequest, request: Request):
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
-    data = engine.session_store.get(session_id)
-    config = (data or {}).get("config_json", {}) or {}
-    if isinstance(config, str):
-        config = json.loads(config)
-    pre_goals = config.get("pre_goals", [])
-    pre_goals.append(req.content)
-    config["pre_goals"] = pre_goals
-    engine.session_store.update(session_id, config_json=json.dumps(config, ensure_ascii=False))
+    # mutate_config：config_json 读-改-写原子化（避免与暂停快照保存交错丢更新）
+    def _mutate(cfg: dict) -> dict:
+        pre_goals = list(cfg.get("pre_goals", []) or [])
+        pre_goals.append(req.content)
+        cfg["pre_goals"] = pre_goals
+        return cfg
+    data = engine.session_store.mutate_config(session_id, _mutate)
     engine.log(session_id, "pre-goal", f"推演前目标: {req.content}")
-    return {"session_id": session_id, "pre_goals": pre_goals}
+    return {"session_id": session_id, "pre_goals": (data or {}).get("config_json", {}).get("pre_goals", [])}
 
 
 @router.post("/session/{session_id}/settings")
@@ -472,17 +588,28 @@ async def update_settings(session_id: str, req: SettingsRequest, request: Reques
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
-    data = engine.session_store.get(session_id)
-    config = (data or {}).get("config_json", {}) or {}
-    if isinstance(config, str):
-        config = json.loads(config)
-    config["enable_multi_action"] = bool(req.enable_multi_action)
-    config["max_actions"] = max(1, int(req.max_actions or 3))
-    config["weather"] = (req.weather or "").strip()
-    config["terrain"] = (req.terrain or "").strip()
-    engine.session_store.update(session_id, config_json=json.dumps(config, ensure_ascii=False))
-    return {"session_id": session_id, "enable_multi_action": config["enable_multi_action"],
-            "max_actions": config["max_actions"], "weather": config["weather"], "terrain": config["terrain"]}
+    # exclude_unset：只合并请求显式携带的字段。旧版全量覆写——前端
+    # persistSettings 只发多动作两项，weather/terrain 每次启停都被
+    # pydantic 默认空串静默清空（它们是真实引擎输入：prompt 注入/
+    # 规则修正/优化器环境）。
+    updates = req.model_dump(exclude_unset=True)
+
+    def _mutate(cfg: dict) -> dict:
+        if "enable_multi_action" in updates:
+            cfg["enable_multi_action"] = bool(updates["enable_multi_action"])
+        if "max_actions" in updates:
+            cfg["max_actions"] = max(1, int(updates["max_actions"] or 3))
+        if "weather" in updates:
+            cfg["weather"] = (updates["weather"] or "").strip()
+        if "terrain" in updates:
+            cfg["terrain"] = (updates["terrain"] or "").strip()
+        return cfg
+    data = engine.session_store.mutate_config(session_id, _mutate)
+    cfg = (data or {}).get("config_json", {}) or {}
+    return {"session_id": session_id,
+            "enable_multi_action": bool(cfg.get("enable_multi_action", False)),
+            "max_actions": int(cfg.get("max_actions", 3)),
+            "weather": cfg.get("weather", ""), "terrain": cfg.get("terrain", "")}
 
 
 @router.get("/domains")
@@ -497,12 +624,32 @@ class RulesUpload(BaseModel):
     content: str  # JSON 文本（前端 readAsText 或直接传字符串）
 
 
+# 修复（A2）：domain 直接参与文件名拼接。旧版无任何校验——
+# "../../evil" / "a\\b" 等可写出 custom 目录之外的任意路径（路径遍历）。
+# 仅允许字母/数字/下划线/连字符/中文（\w 在 Python re 下含 CJK），≤64 字符。
+_SAFE_DOMAIN_RE = re.compile(r"^[\w-]{1,64}$")
+# Windows 保留设备名（本软件主战场为 Windows，防 CON.json 之类写入失败/怪癖）
+_WIN_RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _sanitize_domain(dom: str) -> str:
+    if not dom:
+        raise HTTPException(400, "domain 不能为空")
+    if not _SAFE_DOMAIN_RE.match(dom):
+        raise HTTPException(400, "domain 仅允许字母/数字/下划线/连字符/中文（≤64字符）")
+    if dom.upper() in _WIN_RESERVED:
+        raise HTTPException(400, "domain 为系统保留名")
+    return dom
+
+
 @router.post("/rules/upload")
 async def upload_rules(body: RulesUpload, request: Request):
     """上传/覆盖自定义规则包 JSON。保存到 data/rule/custom/{domain}.json 并重载缓存。"""
-    dom = (body.domain or "").strip()
-    if not dom:
-        raise HTTPException(400, "domain 不能为空")
+    dom = _sanitize_domain((body.domain or "").strip())
     try:
         rule = json.loads(body.content)
     except json.JSONDecodeError:
@@ -513,7 +660,11 @@ async def upload_rules(body: RulesUpload, request: Request):
     from strategy_forge.core.rule_templates import reload_rules
     out_dir = Path(config.deduction_data_dir) / "rule" / "custom"
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / f"{dom}.json").write_text(json.dumps(rule, indent=2, ensure_ascii=False), encoding="utf-8")
+    out_path = out_dir / f"{dom}.json"
+    # 双保险：解析后必须仍位于 custom 目录内（防 symlink/大小写怪癖逃逸）
+    if not out_path.resolve().is_relative_to(out_dir.resolve()):
+        raise HTTPException(400, "domain 非法")
+    out_path.write_text(json.dumps(rule, indent=2, ensure_ascii=False), encoding="utf-8")
     reload_rules()
     return {"status": "ok", "domain": dom}
 
@@ -622,6 +773,17 @@ async def stream_deduction(session_id: str, request: Request):
         last_round = 0
         last_status = ""
 
+        # 修复（F2）：支持 SSE Last-Event-ID 续传。浏览器在自动重连时会带上
+        # 最后收到的事件 id，服务端据此只推增量日志，避免每次重连全量重推
+        # （配合前端按 id 去重，双重保险杜绝日志爆炸）。
+        resume_id = 0
+        _lei = request.headers.get("last-event-id")
+        if _lei:
+            try:
+                resume_id = int(_lei)
+            except (TypeError, ValueError):
+                resume_id = 0
+
         session = engine.get_session(session_id)
         if session is None:
             yield f"data: {json.dumps({'type': 'error', 'message': 'session not found'}, ensure_ascii=False)}\n\n"
@@ -632,10 +794,14 @@ async def stream_deduction(session_id: str, request: Request):
             return
 
         # Push existing logs on connect so the frontend can catch up
+        # （Last-Event-ID 续传：跳过已推送过的日志，仅补增量）
         existing = engine.get_logs(session_id, limit=0)
         for log_entry in existing:
-            last_log_id = max(last_log_id, log_entry.get("id", 0))
-            yield f"data: {json.dumps(log_entry, ensure_ascii=False)}\n\n"
+            lid = log_entry.get("id", 0)
+            last_log_id = max(last_log_id, lid)
+            if lid <= resume_id:
+                continue
+            yield f"id: {lid}\ndata: {json.dumps(log_entry, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0)  # 防止大批量推送时浏览器缓冲区溢出
 
         # Push initial status so frontend syncs immediately
@@ -653,12 +819,20 @@ async def stream_deduction(session_id: str, request: Request):
                 pass
             ev.clear()
 
+            # 修复（P2）：会话在推演中被删除时立即退出——旧版 `if session and ...`
+            # 会跳过状态/终态检查，导致每 5s 轮询一个已删除会话直到客户端断开。
+            session = engine.get_session(session_id)
+            if session is None:
+                yield "data: [DONE]\n\n"
+                return
+
             # ── push new log entries ──
             logs = engine.get_logs(session_id, limit=0)
             new_logs = [l for l in logs if l.get("id", 0) > last_log_id]
             for log_entry in new_logs:
-                last_log_id = max(last_log_id, log_entry.get("id", 0))
-                yield f"data: {json.dumps(log_entry, ensure_ascii=False)}\n\n"
+                lid = log_entry.get("id", 0)
+                last_log_id = max(last_log_id, lid)
+                yield f"id: {lid}\ndata: {json.dumps(log_entry, ensure_ascii=False)}\n\n"
 
             # ── push round-complete event (triggers graph/timeline/dashboard refresh) ──
             rd = engine.get_round_data(session_id)
@@ -672,13 +846,12 @@ async def stream_deduction(session_id: str, request: Request):
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
             # ── push status changes (every transition, not just terminal) ──
-            session = engine.get_session(session_id)
-            if session and session.status.value != last_status:
+            if session.status.value != last_status:
                 last_status = session.status.value
                 yield f"data: {json.dumps({'type': 'status', 'status': last_status}, ensure_ascii=False)}\n\n"
 
             # ── check terminal status ──
-            if session and session.status.value in _TERMINAL_STATUSES:
+            if session.status.value in _TERMINAL_STATUSES:
                 yield "data: [DONE]\n\n"
                 engine.cleanup_events(session_id)
                 return
@@ -692,10 +865,51 @@ async def stream_deduction(session_id: str, request: Request):
 
 def _get_engine(request: Request):
     """Lazy-init the DeductionEngine on the FastAPI app state."""
-    engine = getattr(request.app.state, "forge_engine", None)
+    return _get_engine_from_app(request.app)
+
+
+def _get_engine_from_app(app):
+    """与 _get_engine 相同的懒初始化，但面向无 Request 的启动场景。"""
+    engine = getattr(app.state, "forge_engine", None)
     if engine is None:
         from strategy_forge.core.config import config
         from strategy_forge.engine.engine import DeductionEngine
         engine = DeductionEngine(config.project_root)
-        request.app.state.forge_engine = engine
+        app.state.forge_engine = engine
     return engine
+
+
+def reconcile_zombie_sessions(app) -> int:
+    """启动时对账僵尸会话：上次进程崩溃/重启遗留的 running 状态 → 置 failed。
+
+    修复（A6/P2-14）：后端被杀死或崩溃后，内存中的 asyncio 推演任务随进程
+    消失，但 SQLite 中会话状态停留在 simulating/ontology_running 等——前端
+    永远显示"推演中"，/start 又被运行守卫 409 拦截，用户只能强制删除会话。
+    启动时统一将这些孤儿状态置为 failed 并写明原因，用户可直接重新开始。
+    （DeductionEngine.__init__ 轻量：仅建目录 + 打开 SQLite，Kuzu 图懒加载。）
+    """
+    engine = _get_engine_from_app(app)
+    fixed = 0
+    try:
+        sessions = engine.session_store.list_all(limit=500)
+    except Exception:
+        logger.exception("[StrategyForge] 启动对账：读取会话列表失败")
+        return 0
+    for s in sessions:
+        st = (s.get("status") or "").strip()
+        if st in _RUNNING_STATUSES:
+            try:
+                engine.session_store.update(
+                    s["id"],
+                    status="failed",
+                    error="推演因后端进程重启而中断（僵尸会话已自动对账）。"
+                          "可强制删除会话后重建，或直接重新开始。",
+                )
+                engine.log(s["id"], "control",
+                           "启动对账：进程重启遗留的运行中状态已置为 failed")
+                fixed += 1
+            except Exception:
+                logger.exception("[StrategyForge] 启动对账：会话 %s 处理失败", s.get("id"))
+    if fixed:
+        logger.warning("[StrategyForge] 启动对账：%d 个僵尸会话已置为 failed", fixed)
+    return fixed

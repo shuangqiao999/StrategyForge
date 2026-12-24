@@ -35,7 +35,7 @@ $entity_types
 ## 关系类型（仅使用以下类型）
 $relation_types
 
-## 候选实体白名单（抽取的实体名必须是以下标准名之一）
+## 候选实体清单（命名是否强制以「重要约束」为准）
 $candidate_entities
 
 ## 重要约束
@@ -51,10 +51,10 @@ $alias_map
 }
 
 ## 规则
-1. entity 字段的值必须来自候选实体白名单
+1. entity 字段的命名必须满足「重要约束」的要求（白名单模式下禁止新增白名单外实体；无限制模式下可自由命名但鼓励复用候选名）
 2. 若发现别名，映射为标准名后再写入
 3. 每个三元组需要 evidence（原文证据）
-4. 仅提取本文本片段中实际出现的实体和关系——不要输出白名单中在本文本内未出现的实体名
+4. 仅提取本文本片段中实际出现的实体和关系——不要输出候选清单中在本文本内未出现的实体名
 5. 如果以上实体类型无一匹配该实体的本质特征，type 字段请填 "_UNKNOWN"
 6. relation 字段优先用体现「盟友/对手」极性的动词（结盟/同盟/安全承诺/合作/援助/支持 = 盟友向；对抗/制裁/封锁/遏制/战争/威胁/冲突 = 对手向），避免只写「签署协议」「影响」等无法判断敌友的中性词
 
@@ -78,7 +78,15 @@ async def build_graph(
     ontology: Ontology | None,
     log_fn: Callable[[str, str], None],
     preprocessor: DeductionPreprocessor | None = None,
+    entity_aliases: dict[str, Any] | None = None,
 ) -> None:
+    """构建知识图谱。
+
+    P1-3: 新增可选 entity_aliases（标准名 → 别名集合，来自预处理器的
+    高频实体聚合），传入后抽取阶段会做别名归一（写库前经反向索引归一到
+    标准名，保证同一实体不会因别名分裂成两个 ID），且 prompt 会注入真实
+    的候选清单/别名映射而非"(无限制)"/"{}"。
+    """
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
     from strategy_forge.core.config import config
@@ -89,15 +97,14 @@ async def build_graph(
     entity_type_names = [e.name for e in ontology.entities] if ontology else [
         "Person", "Organization", "Event", "Concept", "Location"
     ]
-    # 确保 _UNKNOWN 在所有类型列表中（graph_builder prompt 中的安全阀）
-    if "_UNKNOWN" not in entity_type_names and len(entity_type_names) < 10:
+    # P2-19: 确保 _UNKNOWN 在所有类型列表中（graph_builder prompt 中的安全阀）。
+    # 旧版条件 `len(...) < 10` 在类型数 ≥10 时不注入 → LLM 被迫给无法归类
+    # 的实体硬套类型。改为"缺则补"：有无本体都应保留安全阀。
+    if "_UNKNOWN" not in entity_type_names:
         entity_type_names.append("_UNKNOWN")
     relation_type_names = [r.name for r in ontology.relations] if ontology else [
         "works_for", "involved_in", "located_in", "opposes", "supports"
     ]
-
-    total_entities = 0
-    total_relations = 0
 
     if preprocessor and preprocessor.result:
         result = preprocessor.result
@@ -105,29 +112,51 @@ async def build_graph(
         await _extract_from_chunks(
             client=client, chunks=result.chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
+            entity_aliases=entity_aliases,
         )
     else:
         # ── 回退模式: 全量语义分块 (无预处理器时) ──
         from strategy_forge.core.chunker import TextChunker
-        from strategy_forge.core.config import config as _cfg
-        _cs = max(256, _cfg.deduction_chunk_size)
+        from strategy_forge.core.providers import registry as _reg
+        _cs = max(256, _reg.chunk_size)
         chunker = TextChunker(strategy="paragraph", max_chunk_size=_cs)
         chunks = [c.content for c in chunker.chunk(source)]
         log_fn("graph", f"回退模式: {len(chunks)} 个语义块")
         await _extract_from_chunks(
             client=client, chunks=chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
+            entity_aliases=entity_aliases,
         )
 
 
 async def _extract_from_chunks(
     client, chunks, graph, log_fn,
     entity_types, relation_types,
+    entity_aliases: dict[str, Any] | None = None,
 ) -> None:
     from strategy_forge.core.config import config
     from strategy_forge.core.providers import registry as _reg
     from strategy_forge.core.llm_client import Message
-    system = "你是知识图谱构建专家。严格从候选白名单中抽取实体和关系三元组——禁止新增任何不在白名单中的实体名。只输出 JSON。"
+
+    # P1-3: 反向别名词典（别名 → 标准名）驱动系统提示与写库前归一。
+    # 旧版 system prompt 声称"禁止新增白名单外实体"但 candidate_entities
+    # 实际渲染为"(无限制)"、alias_map 渲染为"{}"——prompt 自相矛盾。
+    rev_alias: dict[str, str] = {}
+    if entity_aliases:
+        rev_alias = _build_reverse_alias(entity_aliases)
+        system = ("你是知识图谱构建专家。严格从候选实体清单中抽取实体和关系三元组——"
+                  "禁止新增候选清单之外的实体名；发现别名时按别名映射表归一为标准名。只输出 JSON。")
+        _candidate = ", ".join(sorted(rev_alias.keys()))
+        _alias_map = json.dumps(
+            {std: sorted(v) for std, v in entity_aliases.items() if v},
+            ensure_ascii=False)
+        _constraint = "提取实体时只能使用候选清单中的标准名；发现清单内实体的别名时，按别名映射表归一后写入标准名。"
+    else:
+        system = ("你是知识图谱构建专家。从文本中抽取实体和关系三元组，实体命名尽量复用"
+                  "候选清单中的标准名。只输出 JSON。")
+        _candidate = "(无限制)"
+        _alias_map = "{}"
+        _constraint = "提取实体时优先使用上述清单中的标准名；若清单为空或无匹配，可根据文本语义自行命名实体。"
 
     total_entities = 0
     total_relations = 0
@@ -142,9 +171,9 @@ async def _extract_from_chunks(
         text_overview=_overview,
         entity_types=", ".join(entity_types),
         relation_types=", ".join(relation_types),
-        candidate_entities="(无限制)",
-        entity_constraint="提取实体时优先使用上述白名单中的标准名；若白名单为空，可根据文本语义自行命名实体。",
-        alias_map="{}",
+        candidate_entities=_candidate,
+        entity_constraint=_constraint,
+        alias_map=_alias_map,
     )
 
     # 并发抽取（上限由全局 Semaphore 控制），随后按原顺序写库
@@ -175,15 +204,21 @@ async def _extract_from_chunks(
             logger.warning("[Graph] Chunk %d parse failed: %s", i, e)
             continue
         for ent in entities:
-            ent_id = _make_id(ent.get("entity", ""), "")
-            graph.upsert_entity(ent_id, ent.get("entity", ""), ent.get("type", ""),
-                               ent.get("description", ""))
+            # P1-3: 写库前别名归一——同一实体的不同写法（如"华府"/"美国"）
+            # 经反向索引归一到标准名，避免分裂成两个实体 ID。
+            name = rev_alias.get(ent.get("entity", ""), ent.get("entity", ""))
+            ent_id = _make_id(name, "")
+            graph.upsert_entity(ent_id, name, ent.get("type", ""),
+                                ent.get("description", ""))
             total_entities += 1
         for rel in relations:
-            sid = _make_id(rel.get("source", ""), "")
-            tid = _make_id(rel.get("target", ""), "")
+            # 关系端点同样归一，防止"华府→美国"与"美国→华盛顿"端点分裂
+            sname = rev_alias.get(rel.get("source", ""), rel.get("source", ""))
+            tname = rev_alias.get(rel.get("target", ""), rel.get("target", ""))
+            sid = _make_id(sname, "")
+            tid = _make_id(tname, "")
             graph.upsert_relation(sid, tid, rel.get("relation", ""),
-                                 evidence=rel.get("evidence", ""))
+                                  evidence=rel.get("evidence", ""))
             total_relations += 1
         _report = f"  块 {i+1}/{len(chunks)}: {len(entities)} 实体, {len(relations)} 关系"
         if relations:

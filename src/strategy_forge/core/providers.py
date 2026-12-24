@@ -32,8 +32,11 @@ class ProviderDef:
 PROVIDER_CATALOG: dict[str, ProviderDef] = {
     "openai": ProviderDef("openai", "OpenAI", "openai",
                           "https://api.openai.com/v1", "", "", ""),
-    "anthropic": ProviderDef("anthropic", "Anthropic (Claude)", "anthropic",
-                             "https://api.anthropic.com"),
+    # 修复（第二轮审计 P2-4）：移除 anthropic 条目——api_type 无任何消费方，
+    # list_models/test_connection/LLM 调用全链路只走 OpenAI 风格（Bearer +
+    # /models），Anthropic 需要 x-api-key 头与不同路径/消息格式。目录广告
+    # 一个架构上不可用的服务商 = 用户选择后测试恒失败、推演全场 404。
+    # 如未来实现 anthropic 适配器（含 test/list 头部与路径分支），再恢复。
     "dashscope": ProviderDef("dashscope", "阿里云 DashScope", "openai",
                              "https://dashscope.aliyuncs.com/compatible-mode/v1"),
     "dashscope-intl": ProviderDef("dashscope-intl", "DashScope (International)", "openai",
@@ -140,8 +143,11 @@ class ProviderRegistry:
 
     def save(self) -> None:
         self._config_file.parent.mkdir(parents=True, exist_ok=True)
-        self._config_file.write_text(
+        # 原子写：temp + rename，避免写入中途崩溃导致 forge_config.json 截断损坏
+        tmp = self._config_file.with_suffix(".json.tmp")
+        tmp.write_text(
             json.dumps(self._data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self._config_file)
 
     def reload(self) -> None:
         self._load()
@@ -164,29 +170,25 @@ class ProviderRegistry:
 
     def _resolve(self, prefix: str, provider_slug: str) -> dict[str, str]:
         pd = PROVIDER_CATALOG.get(provider_slug)
-        # Explicit None/empty check: allow UI to clear fields by storing ""
-        # even when env vars have old values ("" or chain would skip to env).
+        # 修复（第二轮审计 P2-3）：区分 None 与 ""。
+        #   None = 未设置 → 回退 env / 目录默认；
+        #   ""   = 用户显式清空 → 直接使用空值，不再回退 env。
+        # 旧版 `base or env` 把显式空串与未设置混为一谈：用户切到 custom
+        # 服务商想留空 URL 时，请求打到 env 里的旧地址；"清空保存成功但
+        # 重新打开又是旧值"。
         base = self._data.get(f"{prefix}_base_url")
         if base is None:
             base = os.getenv(f"FORGE_{prefix.upper()}_BASE", "") or (pd.default_llm_base_url if pd else "")
-        else:
-            base = base or os.getenv(f"FORGE_{prefix.upper()}_BASE", "") or (pd.default_llm_base_url if pd else "")
         key = self._data.get(f"{prefix}_api_key")
         if key is None:
             key = os.getenv(f"FORGE_{prefix.upper()}_KEY", "")
-        else:
-            key = key or os.getenv(f"FORGE_{prefix.upper()}_KEY", "")
         model = self._data.get(f"{prefix}_model")
         if prefix == "llm":
             if model is None:
                 model = os.getenv("FORGE_LLM_MODEL", "") or (pd.default_llm_model if pd else "")
-            else:
-                model = model or os.getenv("FORGE_LLM_MODEL", "") or (pd.default_llm_model if pd else "")
         else:
             if model is None:
                 model = self._data.get("embedding_model_name", "") or os.getenv("FORGE_EMBED_MODEL", "") or (pd.default_embed_model if pd else "")
-            else:
-                model = model or self._data.get("embedding_model_name", "") or os.getenv("FORGE_EMBED_MODEL", "") or (pd.default_embed_model if pd else "")
         return {"api_base": base.rstrip("/") if base else "", "api_key": key, "model": model}
 
     def resolve_for_llm_client(self) -> dict[str, str]:
@@ -233,17 +235,28 @@ class ProviderRegistry:
     @embedding_model_name.setter
     def embedding_model_name(self, v: str) -> None: self._data["embedding_model_name"] = v
 
+    @staticmethod
+    def _num(raw, default, cast):
+        """读取 UI 存储的数值：仅 None/空串/非法值回退默认，合法的 0 正常保留。
+        （旧写法 `x or default` 会把用户显式设置的 0 当作未设置。）"""
+        if raw is None or raw == "":
+            return cast(default)
+        try:
+            return cast(raw)
+        except (TypeError, ValueError):
+            return cast(default)
+
     @property
     def llm_temperature(self) -> float:
         from .config import config
-        return float(self._data.get("llm_temperature", "") or config.deduction_llm_temperature)
+        return self._num(self._data.get("llm_temperature"), config.deduction_llm_temperature, float)
     @llm_temperature.setter
     def llm_temperature(self, v: float) -> None: self._data["llm_temperature"] = v
 
     @property
     def max_concurrent(self) -> int:
         from .config import config
-        return int(self._data.get("max_concurrent", "") or config.deduction_max_concurrent)
+        return self._num(self._data.get("max_concurrent"), config.deduction_max_concurrent, int)
 
     # ── Engine config bridge properties (UI → forge_config.json → runtime) ──
     # Each reads from registry._data first (UI setting), falls back to config.* (env/default).
@@ -251,27 +264,27 @@ class ProviderRegistry:
     @property
     def default_rounds(self) -> int:
         from .config import config
-        return int(self._data.get("default_rounds", "") or config.deduction_default_rounds)
+        return self._num(self._data.get("default_rounds"), config.deduction_default_rounds, int)
 
     @property
     def max_agents(self) -> int:
         from .config import config
-        return int(self._data.get("max_agents", "") or config.deduction_max_agents)
+        return self._num(self._data.get("max_agents"), config.deduction_max_agents, int)
 
     @property
     def candidate_count(self) -> int:
         from .config import config
-        return int(self._data.get("candidate_count", "") or config.deduction_candidate_count)
+        return self._num(self._data.get("candidate_count"), config.deduction_candidate_count, int)
 
     @property
     def retrieve_top_k(self) -> int:
         from .config import config
-        return int(self._data.get("retrieve_top_k", "") or config.deduction_retrieve_top_k)
+        return self._num(self._data.get("retrieve_top_k"), config.deduction_retrieve_top_k, int)
 
     @property
     def similarity_threshold(self) -> float:
         from .config import config
-        return float(self._data.get("similarity_threshold", "") or config.deduction_similarity_threshold)
+        return self._num(self._data.get("similarity_threshold"), config.deduction_similarity_threshold, float)
 
     @property
     def recall_rel_boost(self) -> bool:
@@ -282,13 +295,6 @@ class ProviderRegistry:
         return config.deduction_recall_rel_boost
 
     @property
-    def intel_safety_net(self) -> bool:
-        val = self._data.get("intel_safety_net")
-        if val is not None:
-            return bool(int(val))
-        return str(os.getenv("FORGE_INTEL_SAFETY_NET", "1")) == "1"
-
-    @property
     def event_hybrid(self) -> bool:
         from .config import config
         val = self._data.get("event_hybrid")
@@ -297,33 +303,67 @@ class ProviderRegistry:
         return config.deduction_event_hybrid
 
     @property
+    def chunk_size(self) -> int:
+        """语义切块大小（graph_builder/preprocessor 消费）。UI 可覆盖，默认走 config/env。"""
+        from .config import config
+        return self._num(self._data.get("chunk_size"), config.deduction_chunk_size, int)
+
+    @property
     def llm_timeout(self) -> float:
         from .config import config
-        return float(self._data.get("llm_timeout", "") or config.deduction_llm_timeout)
+        return self._num(self._data.get("llm_timeout"), config.deduction_llm_timeout, float)
 
     @property
     def connect_timeout(self) -> float:
         from .config import config
-        return float(self._data.get("connect_timeout", "") or config.deduction_llm_connect_timeout)
+        return self._num(self._data.get("connect_timeout"), config.deduction_llm_connect_timeout, float)
 
     @property
     def generation_timeout(self) -> float:
         from .config import config
-        return float(self._data.get("generation_timeout", "") or config.deduction_llm_generation_timeout)
+        return self._num(self._data.get("generation_timeout"), config.deduction_llm_generation_timeout, float)
 
     @property
     def retry_passes(self) -> int:
         from .config import config
-        return int(self._data.get("retry_passes", "") or config.deduction_llm_retry_passes)
+        return self._num(self._data.get("retry_passes"), config.deduction_llm_retry_passes, int)
 
     @property
     def sim_fail_threshold(self) -> float:
         from .config import config
-        return float(self._data.get("sim_fail_threshold", "") or config.deduction_sim_fail_ratio)
+        return self._num(self._data.get("sim_fail_threshold"), config.deduction_sim_fail_ratio, float)
+
+    @staticmethod
+    def _guard_base_url(base_url: str) -> str | None:
+        """SSRF 基础防护：拒绝非 http(s) 协议与云 metadata 地址（169.254.0.0/16 等）。
+        本机/LAN 地址（LM Studio、vLLM 局域网部署）属合法用途，予以放行。
+        返回错误消息；None 表示通过。"""
+        from urllib.parse import urlparse
+        import ipaddress
+        try:
+            p = urlparse(base_url)
+        except ValueError:
+            return "无效的 URL"
+        if p.scheme not in ("http", "https"):
+            return "仅支持 http/https 地址"
+        host = p.hostname or ""
+        if not host:
+            return "缺少主机名"
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_link_local or ip.is_unspecified:
+                return "出于安全考虑，禁止访问链路本地/metadata 地址"
+            if ip in (ipaddress.ip_address("fd00:ec2::254"),):
+                return "出于安全考虑，禁止访问云 metadata 地址"
+        except ValueError:
+            pass  # 域名：交由 DNS 解析，无法在本层完全拦截
+        return None
 
     @staticmethod
     async def list_models(base_url: str, api_key: str) -> dict:
         if not base_url: return {"error": "未配置 API 地址", "models": []}
+        guard_err = ProviderRegistry._guard_base_url(base_url)
+        if guard_err: return {"error": guard_err, "models": []}
         headers: dict[str, str] = {}
         if api_key: headers["Authorization"] = f"Bearer {api_key}"
         try:
@@ -337,12 +377,18 @@ class ProviderRegistry:
     @staticmethod
     async def test_connection(base_url: str, api_key: str) -> dict:
         if not base_url: return {"ok": False, "status": 0, "error": "未配置 API 地址"}
+        guard_err = ProviderRegistry._guard_base_url(base_url)
+        if guard_err: return {"ok": False, "status": 0, "error": guard_err}
         headers: dict[str, str] = {}
         if api_key: headers["Authorization"] = f"Bearer {api_key}"
         try:
             async with httpx.AsyncClient(timeout=10.0) as c:
                 r = await c.get(f"{base_url.rstrip('/')}/models", headers=headers)
-                return {"ok": r.status_code < 500, "status": r.status_code}
+                code = r.status_code
+                # 401/403 = 端点可达但鉴权失败，不能报"连接成功"（旧写法 status<500 会把 401 判为 ok）
+                if code in (401, 403):
+                    return {"ok": False, "status": code, "error": "API Key 无效或未授权"}
+                return {"ok": code < 500, "status": code}
         except Exception as e:
             return {"ok": False, "status": 0, "error": str(e)}
 
@@ -360,7 +406,14 @@ def _friendly(e: Exception) -> str:
     return str(e)[:150]
 
 def _mask_key(k: str) -> str:
-    return k[:4] + "*"*(len(k)-8) + k[-4:] if k and len(k)>=8 else k
+    # 修复（第二轮审计 P2-12）：len<8 的短 Key 旧版原样返回——经
+    # GET /config/* 完整回显（明文泄露）。改为定长掩码；len==8 时
+    # 4+4 恰好全掩。
+    if not k:
+        return ""
+    if len(k) < 8:
+        return "*" * 8
+    return k[:4] + "*" * (len(k) - 8) + k[-4:]
 
 
 registry = ProviderRegistry()

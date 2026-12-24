@@ -89,6 +89,14 @@ class PhysicsModule(AlgorithmModule):
         if n == 0:
             return ctx
 
+        # forces 是"本轮净力"语义，唯一消费者是 _step_dynamics（消费后清零）。
+        # dynamics 关闭时无人消费 forces → 轮首清零，防止爆炸力跨轮无限累积
+        # （spatial 状态经 prev_spatial 跨轮缓存，旧版不清则 forces 随轮数线性增长）。
+        # dynamics 开启时不在此清零：本轮 dynamics 之后施加的爆炸力保留到下一轮
+        # 被 _step_dynamics 消费（冲击波 → 下一轮运动是既有设计语义）。
+        if not self._enabled["dynamics"]:
+            sp.forces.fill(0.0)
+
         if self._enabled["dynamics"]:
             self._step_dynamics(sp, ctx.dt)
         if self._enabled["collision"]:
@@ -104,6 +112,9 @@ class PhysicsModule(AlgorithmModule):
 
     def _step_dynamics(self, sp: Any, dt: float) -> None:
         g = self._params["gravity"]
+        # damping 语义说明：每轮做一次乘性衰减（v *= dam），未按 dt 归一化
+        # （如 dam**(dt/dt_ref)）——即"每轮一次归一化"的近似。dt 偏离参考步长
+        # 时单位时间衰减率会随 dt 漂移；暂不做归一化，改动需重新标定所有规则包。
         dam = self._params["damping"]
         max_speed = float(self._params.get("max_speed", 0))
         dt_clamped = min(dt, 0.5)
@@ -174,7 +185,11 @@ class PhysicsModule(AlgorithmModule):
             p[i] += norm * overlap * (m[j] / total_m)
             p[j] -= norm * overlap * (m[i] / total_m)
         rel_v_n = float(np.dot(v[i] - v[j], norm))
-        if rel_v_n > 0:
+        # norm = (p_i - p_j)/dist 由 j 指向 i：相向运动 ⟺ (v_i - v_j)·norm < 0。
+        # 仅在相向接近时施加冲量；已在分离时不做任何速度修正。
+        # （旧版条件写反为 rel_v_n > 0：相向碰撞无冲量 → 穿透振荡，
+        #   分离中实体反而被冲量反向吸引。）
+        if rel_v_n < 0:
             impulse = -(1.0 + e) * rel_v_n / max(total_m, 0.001)
             v[i] += impulse * m[j] * norm
             v[j] -= impulse * m[i] * norm

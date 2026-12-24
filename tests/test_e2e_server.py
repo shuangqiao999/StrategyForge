@@ -1,6 +1,13 @@
 """E2E test via run.py server + LM Studio. 10 rounds, 维东国之变."""
 import subprocess, time, requests, sys, os
 
+# 手动 E2E 脚本：需要 run.py 服务器 + LM Studio + 本地素材，不属于 pytest
+# 离线基线。直接 `python tests/test_e2e_server.py` 运行；pytest 收集时模块级
+# 跳过，避免 import 即 Popen+sleep(12) 的副作用拖垮收集（P0-6）。
+if __name__ != "__main__":
+    import pytest as _pytest
+    _pytest.skip("手动 E2E 脚本：请用 python 直接运行", allow_module_level=True)
+
 API = "http://127.0.0.1:8000/api/forge"
 TEXT = r"E:\gongxiang\软件\资本论\维东国之变.txt"
 

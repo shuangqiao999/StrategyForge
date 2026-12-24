@@ -41,7 +41,14 @@ def _ensure_jieba() -> Any:
 
 
 def _ensure_classic_dict() -> None:
-    """加载古文专用自定义词典，防止 袭人→袭/人 等误切。"""
+    """加载古文专用自定义词典，防止 袭人→袭/人 等误切。
+
+    修复（P0-7）：旧版在词典文件缺失时自动 mkdir + 写入占位文件——
+    对源码树/安装目录产生意外写副作用（冻结模式下 `__file__^4` 解析为
+    exe 同级目录，Program Files 下只读即抛异常；开发模式下污染仓库）。
+    现改为：文件缺失仅记 debug 日志并跳过（词典是可选增强，jieba 默认
+    词典已可工作）。占位文件也不再需要——加载时自动过滤 # 注释行。
+    """
     global _dict_loaded  # noqa: PLW0603
     if _dict_loaded:
         return
@@ -50,18 +57,21 @@ def _ensure_classic_dict() -> None:
     if jieba is None:
         return
     if not _CLASSIC_DICT_PATH.exists():
-        _CLASSIC_DICT_PATH.parent.mkdir(parents=True, exist_ok=True)
-        _CLASSIC_DICT_PATH.write_text(
-            "# 古文专用词典 — 每行一个词 (词频 词性)\n"
-            "# 格式: 词 频次 词性 (频次越高越优先)\n"
-            "# 若不需要词性，只写词即可\n",
-            encoding="utf-8",
-        )
-        _logger.debug("Classic dict placeholder created at %s", _CLASSIC_DICT_PATH)
+        _logger.debug("Classic dict not found at %s, skipping (optional)",
+                      _CLASSIC_DICT_PATH)
         return
     try:
-        jieba.load_userdict(str(_CLASSIC_DICT_PATH))
-        _logger.debug("Classic dictionary loaded: %s", _CLASSIC_DICT_PATH)
+        # jieba.load_userdict 只跳过空行、不跳过 # 注释行（会把注释整行
+        # 当词条加载）——手动编辑的词典常带注释，这里先过滤再喂入。
+        import io
+        raw_lines = _CLASSIC_DICT_PATH.read_text(encoding="utf-8").splitlines()
+        entries = [ln for ln in raw_lines
+                   if ln.strip() and not ln.strip().startswith("#")]
+        if not entries:
+            return
+        jieba.load_userdict(io.StringIO("\n".join(entries) + "\n"))
+        _logger.debug("Classic dictionary loaded: %s (%d entries)",
+                      _CLASSIC_DICT_PATH, len(entries))
     except Exception as e:
         _logger.debug("Failed to load classic dict: %s", e)
 
@@ -100,11 +110,14 @@ def extract_keywords(text: str, top_k: int = 5) -> list[str]:
     """从文本中提取关键词，按长度降序返回。
 
     使用 jieba 分词后取最长的 top_k 个词。
+    P2-17: 排序键补字典序 tie-break——words 是 set，等长词仅按 len 排序时
+    顺序取决于 set 迭代序（受字符串哈希随机化影响，跨进程不可复现），
+    同长关键词的取舍随之漂移。改为 (-len, 词面) 全序。
     """
     if not text or not text.strip():
         return []
     words = tokenize_words(text)
-    ranked = sorted(words, key=len, reverse=True)
+    ranked = sorted(words, key=lambda w: (-len(w), w))
     return ranked[:top_k]
 
 

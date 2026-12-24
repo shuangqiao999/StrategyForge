@@ -30,10 +30,15 @@ class SpatialState:
         init_mass: dict[str, float] | None = None,
         init_radius: dict[str, float] | None = None,
         box_size: float = 100.0,
+        seed: int | None = None,
     ) -> None:
-        """Initialize from dict maps or auto-scatter entities in a 3D box."""
+        """Initialize from dict maps or auto-scatter entities in a 3D box.
+
+        seed: 自动散布的 RNG 种子。同一 seed + 同一实体列表 → 完全相同的初始位置，
+        保证推演可复现（None 时退化为不可复现的系统随机）。
+        """
         n = len(entity_ids)
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(seed)
         self.positions = np.zeros((n, 3), dtype=np.float64)
         self.velocities = np.zeros((n, 3), dtype=np.float64)
         self.masses = np.ones(n, dtype=np.float64)
@@ -174,10 +179,15 @@ def arrays_to_states(
     entity_ids: list[str],
     metric_ranges: dict[str, tuple[float, float]] | None = None,
 ) -> None:
-    """Write ctx.arrays back into EntityState.metrics, clamping to ranges."""
+    """Write ctx.arrays back into EntityState.metrics, clamping to ranges.
+
+    默认钳制 [0, 100]（与 EntityState.apply_deltas 的默认 range 一致）——
+    旧版默认 ±1e12 等于不钳制，ODE/物理模块可把指标写出荒谬值
+    （如负人口、1e6 支持率），且与逐实体路径语义分裂。
+    """
     ranges = metric_ranges or {}
     for metric, arr in ctx.arrays.items():
-        lo, hi = ranges.get(metric, (-1e12, 1e12))
+        lo, hi = ranges.get(metric, (0.0, 100.0))
         for i, eid in enumerate(entity_ids):
             val = float(arr[i])
             if np.isnan(val):

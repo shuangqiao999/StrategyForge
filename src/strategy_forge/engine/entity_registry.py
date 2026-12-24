@@ -18,7 +18,7 @@ import hashlib
 import json as _json
 import logging
 import re as _re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -73,7 +73,8 @@ class _LRUCache:
 # ── 模块级缓存 (P0-1 + P1-3) ──
 _layer3_decision_cache = _LRUCache(64)     # Layer3 哈希缓存
 _layer1_normalize_cache = _LRUCache(16)    # Layer1 归一化结果缓存
-_layer3_variance_log: list[dict] = []      # P0-2: 方差日志
+# P2-16: 方差日志改有界 deque(maxlen=200)——旧版无界 list 长会话内存泄漏
+_layer3_variance_log: deque = deque(maxlen=200)
 _token_defaults: dict | None = None        # 统一 token 配置缓存
 
 
@@ -332,14 +333,14 @@ def _smart_sample(source: str, max_chars: int = 8000, domain: str = "") -> str:
         tail_size = max_chars // 4
     head = source[:head_size]
     tail = source[-tail_size:]
+    # 修复（P3）：中段窗口必须由 head_size/tail_size 推导（域感知：文学域 1500，
+    # 其他 2000）。旧版在此无条件用硬编码 2000 覆盖 mid_start/mid_end → 文学域
+    # 的 1500 头/尾被无视，中段窗口 [2000, n-2000] 与头尾边界错位（头尾各漏 500 字）。
     mid_start = head_size
     mid_end = n - tail_size
-    if mid_budget <= 0:
-        return head + "\n...(中段省略)...\n" + tail
-    # 均匀采样中段
-    mid_start = 2000
-    mid_end = n - 2000
     mid_len = mid_end - mid_start
+    if mid_len <= 0:
+        return head + "\n...(中段省略)...\n" + tail
     if mid_len <= mid_budget:
         return source
     step = max(1, mid_len // 4)
@@ -988,6 +989,20 @@ async def _layer2_classify_batch(
     return out
 
 
+# P1-1: "故障类" DISCARD 原因标记——LLM 连接/解析故障导致（区别于语义 tier3 弃用）。
+# 与 _layer2_classify_all 内写入的 reason 串保持一致：
+#   f"批次{i+1}重试失败" / f"批次{i+1}LLM失败" / "LLM未覆盖"
+_LLM_FAILURE_MARKERS = ("重试失败", "LLM失败", "LLM未覆盖")
+
+
+def _is_llm_failure_discard(dec: dict | None) -> bool:
+    """判定一条 Layer2 决策是否为 LLM 故障导致的弃用（而非语义判定）。"""
+    if not dec or dec.get("decision") != "DISCARD":
+        return False
+    reason = str(dec.get("reason", ""))
+    return any(mk in reason for mk in _LLM_FAILURE_MARKERS)
+
+
 async def _layer2_classify_all(
     entities: list[dict],
     source: str,
@@ -995,7 +1010,13 @@ async def _layer2_classify_all(
     log_fn: Any = None,
     domain_rules: str = "",
 ) -> dict[str, dict]:
-    """Layer 2: 分批并行判定。"""
+    """Layer 2: 分批并行判定。
+
+    P1-1 失败哨兵：批次失败经单实体重试后仍失败的实体被写入"故障类"
+    DISCARD（区别于语义 tier3 弃用）。若故障类占比 ≥50% 且占多数/全弃，
+    抛 RuntimeError 让 build_registry 走 _fallback_classify 兜底——
+    否则 LLM 大面积故障时全部实体 DISCARD → kept=0 → 零智能体空推演。
+    """
 
     batches = []
     for i in range(0, len(entities), batch_size):
@@ -1052,12 +1073,53 @@ async def _layer2_classify_all(
         if e["name"] not in decisions:
             decisions[e["name"]] = {"decision": "DISCARD", "tier": 3, "reason": "LLM未覆盖"}
 
+    # ── P1-1: LLM 大面积故障哨兵 ──
+    # 统计"故障类" DISCARD（LLM 连接/解析故障导致，非语义判定）。占比 ≥50%
+    # 且 (kept==0 或故障类占多数) 时抛异常——build_registry 的 except 分支
+    # 会改走 _fallback_classify 确定性兜底，避免零智能体空推演标 complete。
+    total_n = len(entities)
+    if total_n:
+        fail_names = [e["name"] for e in entities
+                      if _is_llm_failure_discard(decisions.get(e["name"]))]
+        fail_n = len(fail_names)
+        kept_n = sum(1 for e in entities
+                     if decisions.get(e["name"], {}).get("decision") == "KEEP")
+        if fail_n and fail_n / total_n >= 0.5 and (kept_n == 0 or fail_n > kept_n):
+            sample = ", ".join(fail_names[:10])
+            raise RuntimeError(
+                f"Layer2 LLM 大面积故障: {fail_n}/{total_n} 个实体因 LLM 故障被弃用"
+                f"（KEEP={kept_n}），示例: {sample}")
+
     return decisions
 
 
 # ────────────────────────────────────────────────────────────
 # 兜底 + 层次修正
 # ────────────────────────────────────────────────────────────
+
+_FALLBACK_DEPT_SUFFIXES = ("部", "委", "局", "署", "厅", "办公室", "委员会")
+
+
+def _is_fallback_dept_name(name: str) -> bool:
+    """是否职能部门名（_fallback_classify 兜底排除用）。
+
+    匹配明确的行政机构后缀：部/委/局/署/厅/办公室/委员会，以及"司"（但排除
+    "公司"——企业不是职能部门）。保守清单：只匹配无歧义后缀，宁可漏排不可
+    误排（无 LLM 模式本就是降级路径，误排核心实体的代价更高）。
+    注意：国家名不受影响（调用方已排除 Country 类型）；"国务院/法院"等含
+    "院"的名称不排除——它们可能代表国家本身，语义有歧义。
+    """
+    n = (name or "").strip()
+    if not n:
+        return False
+    if n.endswith("公司"):
+        return False
+    if any(n.endswith(s) for s in _FALLBACK_DEPT_SUFFIXES):
+        return True
+    if n.endswith("司"):
+        return True
+    return False
+
 
 def _fallback_classify(
     registry: EntityRegistry,
@@ -1074,6 +1136,19 @@ def _fallback_classify(
             country_group.setdefault(e.group, []).append(e.name)
 
     for e in entities:
+        # 兜底排除（P1-B2）：职能部门（国防部/外交部/发改委等）不得成为 tier1
+        # 核心智能体——其决策空间被所属国家覆盖（见本模块头部 tier 表）。旧版
+        # 对 freq>=1 的 Organization 一律 KEEP tier1 → 无 LLM 模式下"国防部"
+        # 直接变成博弈智能体。纯头衔（总统/总理）为 Person 类型，兜底路径至多
+        # tier2（不生成智能体），无需额外排除。
+        if (e.type not in ("Country", "国家")
+                and _is_fallback_dept_name(e.name)):
+            e.decision = "DISCARD"
+            e.reason = "兜底排除(职能部门)"
+            registry.discarded += 1
+            registry.discard_reasons["兜底排除(职能部门)"] = (
+                registry.discard_reasons.get("兜底排除(职能部门)", 0) + 1)
+            continue
         if e.type in ("Country", "国家", "Organization", "组织") and e.freq >= 1:
             e.decision = "KEEP"
             e.tier = 1
@@ -1113,14 +1188,20 @@ def _fallback_classify(
 #   新增: 哈希缓存 / 别名词典预合并 / 配置解耦 / merge / 权重联动 / 方差日志
 # ────────────────────────────────────────────────────────────
 
-def _layer3_cache_key(registry: EntityRegistry) -> str:
-    """Defect #4: 基于所有 KEEP 实体生成 MD5 哈希。"""
+def _layer3_cache_key(registry: EntityRegistry, domain: str = "", source: str = "") -> str:
+    """Defect #4: 基于所有 KEEP 实体生成 MD5 哈希。
+
+    P2-13: 键加入 domain 与 source 文本 sha256 前 12 位——旧版仅哈希 KEEP
+    集合，跨会话同构的 KEEP 集合会串用 L3 决策（不同材料/不同域恰好产生
+    相同实体表时误命中）。别名词典版本省略（词典变更窗口极小）。
+    """
     kept = sorted(registry.get_kept(), key=lambda e: e.name)
     parts = []
     for e in kept:
         parts.append(f"{e.name}|{e.type}|{e.freq}")
     raw = ";".join(parts)
-    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+    src_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12] if source else ""
+    return hashlib.md5(f"{domain}|{src_hash}|{raw}".encode("utf-8")).hexdigest()
 
 
 def _load_alias_dict(domain: str) -> dict[str, set[str]]:
@@ -1154,13 +1235,6 @@ def _pre_merge_aliases(
     alias_dict: dict[str, set[str]],
 ) -> int:
     """Defect #2: 代码别名词典预合并。返回合并的实体数。"""
-    # 构建反向索引: 别名 → 主名
-    rev: dict[str, str] = {}
-    for main_name, aliases in alias_dict.items():
-        rev[main_name] = main_name
-        for a in aliases:
-            rev[a] = main_name
-
     kept = registry.get_kept()
     kept_names = {e.name for e in kept}
     # 找出所有可与字典匹配的实体对
@@ -1174,6 +1248,13 @@ def _pre_merge_aliases(
             if ename == main_name:
                 continue
             if ename in aliases:
+                # P2-14②: 同一别名被两个主名认领 → 旧版 last-wins 静默覆盖，
+                # 合并结果依字典迭代序而定（不可复现）。显式告警。
+                prev = merge_map.get(ename)
+                if prev is not None and prev != main_name:
+                    logger.warning(
+                        "[Layer3 PreMerge] 别名 %r 同时被主名 %r 与 %r 认领，"
+                        "按后者合并（别名词典存在歧义）", ename, prev, main_name)
                 merge_map[ename] = main_name
 
     # 执行代码层合并
@@ -1191,6 +1272,11 @@ def _pre_merge_aliases(
             tgt_entity.rich_description += "；" + src_entity.rich_description
         if source not in tgt_entity.aliases:
             tgt_entity.aliases.append(source)
+        # P2-14③: 与新鲜 L3 合并路径（_layer3_cross_validate 3a）对齐——
+        # 转移源实体已积累的别名，否则 find()/别名检索丢失源名信息。
+        for a in src_entity.aliases:
+            if a not in tgt_entity.aliases and a != source and a != target:
+                tgt_entity.aliases.append(a)
         # 标记源为 DISCARD
         registry._mark_discard(src_entity, f"代码别名合并→{target}")
         reason_key = "代码别名合并"
@@ -1269,7 +1355,9 @@ def _log_variance(
         "downgrade_names": [d.get("name", "?") for d in downgrades if isinstance(d, dict)],
         "merge_count": len(merges),
         "merge_pairs": [
-            f"{m.get('keep','?')}←{','.join(m.get('discard',[]))}"
+            # 用归一化解析（兼容 source/target 与 keep/discard 两种 schema），
+            # 旧版只读 keep/discard → prompt schema 下恒记 "?"←"" 掩盖失效
+            (lambda k, ds, _r: f"{k}←{','.join(ds)}")(*_normalize_merge_item(m)[:2])
             for m in merges if isinstance(m, dict)
         ],
         "notes": notes,
@@ -1367,9 +1455,30 @@ async def _layer3_cross_validate(
             log_fn("agents", f"Layer3 跳过 (KEEP={total_kept}<{min_kept})")
         return
 
-    # ── 1. 哈希缓存 (Defect #4) ──
+    # 缓存键快照：必须在任何变更（别名预合并/LLM合并/降级）**之前**计算。
+    # 旧版在写缓存时（执行完 merge/downgrade 之后）才计算键 → 与读取时的
+    # "变更前键"不一致 → 凡有变更的运行下次必 miss、重复烧 LLM。
+    # P2-13: 键加入 domain + source 哈希，防跨会话同构 KEEP 集合串用决策。
+    ck_pre = _layer3_cache_key(registry, domain=domain, source=source) if cache_enabled else ""
+
+    # ── 1. 代码别名词典预合并 (Defect #2) ──
+    # P1-2: 预合并必须在缓存查询**之前**执行——缓存里的 LLM 决策是在
+    # "预合并后"的实体表上生成的；若缓存命中路径跳过预合并，同一输入依
+    # 缓存状态产生不同 registry（如"华府"以独立 KEEP 残留）。键快照已在
+    # 上方最先计算，此处变更不影响键的一致性。
+    alias_dict = _load_alias_dict(domain)
+    merged_count = 0
+    if alias_dict:
+        merged_count = _pre_merge_aliases(registry, alias_dict)
+        if merged_count and log_fn:
+            log_fn("agents", f"Layer3 代码预合并: {merged_count} 个实体 (减少LLM负担)")
+        # 重新读取 KEEP 列表 (可能已缩减)
+        kept = registry.get_kept()
+        total_kept = len(kept)
+
+    # ── 2. 哈希缓存 (Defect #4) ──
     if cache_enabled:
-        ck = _layer3_cache_key(registry)
+        ck = ck_pre
         cached = _layer3_decision_cache.get(ck)
         if cached:
             logger.info("[Layer3 Cache] 命中, 跳过LLM")
@@ -1381,17 +1490,6 @@ async def _layer3_cross_validate(
                        f" (降级 {len(cached.get('downgrades',[]))}, "
                        f"合并 {len(cached.get('merges',[]))})")
             return
-
-    # ── 2. 代码别名词典预合并 (Defect #2) ──
-    alias_dict = _load_alias_dict(domain)
-    merged_count = 0
-    if alias_dict:
-        merged_count = _pre_merge_aliases(registry, alias_dict)
-        if merged_count and log_fn:
-            log_fn("agents", f"Layer3 代码预合并: {merged_count} 个实体 (减少LLM负担)")
-        # 重新读取 KEEP 列表 (可能已缩减)
-        kept = registry.get_kept()
-        total_kept = len(kept)
 
     # ── 3. LLM 交叉裁决 (Defect #5: 新增 merge 支持) ──
     # 构建实体表格
@@ -1519,11 +1617,9 @@ async def _layer3_cross_validate(
     for m in merges:
         if not isinstance(m, dict):
             continue
-        keep_name = str(m.get("keep", "")).strip()
-        discard_names = m.get("discard", [])
-        if not isinstance(discard_names, list):
-            discard_names = []
-        reason = str(m.get("reason", "LLM合并"))[:40]
+        # 兼容 prompt schema (source/target) 与旧代码 schema (keep/discard)
+        keep_name, discard_names, reason = _normalize_merge_item(m)
+        reason = reason or "LLM合并"
         if not keep_name:
             continue
         tgt = registry.entities.get(keep_name)
@@ -1568,8 +1664,8 @@ async def _layer3_cross_validate(
 
     # ── 4. 写缓存 (Defect #4) ──
     if cache_enabled:
-        ck = _layer3_cache_key(registry)
-        _layer3_decision_cache.set(ck, {
+        # 用变更前的快照键（与读取键一致），否则有变更的运行缓存永不命中
+        _layer3_decision_cache.set(ck_pre, {
             "downgrades": downgrades,
             "merges": merges,
             "notes": notes,
@@ -1607,8 +1703,35 @@ async def _layer3_cross_validate(
     )
 
 
+def _normalize_merge_item(m: dict) -> tuple[str, list[str], str]:
+    """把 LLM 合并决策归一化为 (keep_name, discard_names, reason)。
+
+    兼容两种 schema：
+      - prompt 约定 schema：{"source": "被合并名", "target": "保留名", "reason": ...}
+      - 旧代码 schema：    {"keep": "保留名", "discard": ["被合并名", ...], "reason": ...}
+
+    修复（P1）：旧代码只读 keep/discard，而 L3 prompt 要求输出 source/target →
+    keep_name 恒为空 → `if not keep_name: continue` 跳过一切合并 →
+    LLM 合并功能从未生效过（方差日志恒记 0，掩盖了失效）。"""
+    keep_name = str(m.get("keep") or m.get("target") or "").strip()
+    raw_discard = m.get("discard", [])
+    discard_names: list[str] = []
+    if isinstance(raw_discard, list):
+        discard_names = [str(x).strip() for x in raw_discard if str(x).strip()]
+    src = str(m.get("source") or "").strip()
+    if src and src != keep_name and src not in discard_names:
+        discard_names.append(src)
+    reason = str(m.get("reason", ""))[:40]
+    return keep_name, discard_names, reason
+
+
 def _apply_layer3_result(registry: EntityRegistry, result: dict) -> None:
-    """Defect #4: 从缓存结果应用到 registry (纯代码, 无 LLM)。"""
+    """Defect #4: 从缓存结果应用到 registry (纯代码, 无 LLM)。
+
+    P2-15: 与新鲜路径（_layer3_cross_validate 3a/3b）对齐——
+    ① 合并时转移 src.aliases；② 合并/降级均递增 discard_reasons
+    （旧版缓存路径不递增 → orchestrator 排除明细漏报）。
+    """
     downgrades = result.get("downgrades", [])
     merges = result.get("merges", [])
 
@@ -1616,11 +1739,10 @@ def _apply_layer3_result(registry: EntityRegistry, result: dict) -> None:
     for m in merges:
         if not isinstance(m, dict):
             continue
-        keep_name = str(m.get("keep", "")).strip()
-        discard_names = m.get("discard", [])
-        if not isinstance(discard_names, list):
+        keep_name, discard_names, reason = _normalize_merge_item(m)
+        if not keep_name or not discard_names:
             continue
-        reason = str(m.get("reason", "缓存合并"))[:40]
+        reason = reason or "缓存合并"
         tgt = registry.entities.get(keep_name)
         if not tgt or tgt.decision != "KEEP":
             continue
@@ -1634,7 +1756,14 @@ def _apply_layer3_result(registry: EntityRegistry, result: dict) -> None:
                 tgt.rich_description += "；" + src.rich_description
             if dn not in tgt.aliases:
                 tgt.aliases.append(dn)
+            # P2-15①: 转移源实体别名（与新鲜路径 L1585-1587 一致）
+            for a in src.aliases:
+                if a not in tgt.aliases and a != keep_name:
+                    tgt.aliases.append(a)
             registry._mark_discard(src, f"L3合并→{keep_name}({reason})")
+            # P2-15②: 递增排除明细计数（与新鲜路径一致）
+            reason_key = f"L3合并({reason[:30]})"
+            registry.discard_reasons[reason_key] = registry.discard_reasons.get(reason_key, 0) + 1
 
     # 执行 downgrade
     for item in downgrades:
@@ -1645,6 +1774,9 @@ def _apply_layer3_result(registry: EntityRegistry, result: dict) -> None:
         entity = registry.entities.get(name)
         if entity and entity.decision == "KEEP":
             registry._mark_discard(entity, f"L3({reason})")
+            # P2-15②: 递增排除明细计数（与新鲜路径一致）
+            reason_key = f"L3({reason[:30]})"
+            registry.discard_reasons[reason_key] = registry.discard_reasons.get(reason_key, 0) + 1
 
 
 def _resolve_hierarchy(
@@ -1660,8 +1792,10 @@ def _resolve_hierarchy(
     kept_names = {e.name for e in kept_entities}
     to_discard: list[tuple[RegisteredEntity, str]] = []
 
-    # 读取配置的兜底规则
-    fallback = (cfg or {}).get("fallback_rules", {}) if cfg else {}
+    # 读取配置的兜底规则（防御：cfg 非 dict 时视为无配置，而非崩溃）
+    if not isinstance(cfg, dict):
+        cfg = {}
+    fallback = cfg.get("fallback_rules", {}) or {}
     org_threshold = fallback.get("org_overlap_threshold", 3)
     custom_org_map: dict = fallback.get("org_members_map", {})
     custom_person_map: dict = fallback.get("person_country_map", {})
@@ -1747,9 +1881,12 @@ def _dedup_fallback(
                 while n in merged and merged[n] != n:
                     n = merged[n]
                 return n
+            # 修复：旧条件 `_resolve(n) not in {合并目标集合}` 会把合并目标的
+            # **长名本身**也剔除（长名 resolve 后仍在集合中），导致被合并实体对
+            # 双方全部消失。正确语义：仅剔除作为合并来源的短名，保留（解析后的）长名。
             deduped = [
                 name_to_d[_resolve(n)] for n in names
-                if _resolve(n) not in {_resolve(m) for m in merged if m != _resolve(m)}
+                if n not in merged
             ]
             deduped = list({d.get("name", ""): d for d in deduped if d is not None}.values())
 
@@ -1776,13 +1913,15 @@ async def build_registry(
     """
 
     # ── 1. 从 Kuzu 读取所有实体 ──
-    result = graph._conn.execute(
+    # 修复（P3）：改用公开 query() API（含 _check_conn 连接守卫），不再穿透
+    # graph._conn 私有属性——旧版绕过连接检查，图已关闭时会 AttributeError。
+    rows = graph.query(
         f"MATCH (e:{graph.NODE_TABLE}) RETURN e.id, e.name, e.type, e.description"
     )
-    raw_fragments: list[dict] = []
-    while result.has_next():
-        r = result.get_next()
-        raw_fragments.append({"id": r[0], "name": r[1], "type": r[2], "description": r[3]})
+    raw_fragments: list[dict] = [
+        {"id": r[0], "name": r[1], "type": r[2], "description": r[3]}
+        for r in rows
+    ]
 
     if not raw_fragments:
         return EntityRegistry()
@@ -1924,13 +2063,25 @@ async def build_registry(
             continue  # 已有富描述，跳过
         nm = e["name"]
         aliases = set(e.get("aliases", [])) | {nm}
-        descs = []
+        descs: list[str] = []
+        # 修复（P3）：精确匹配优先；子串匹配仅在无精确命中时兜底，且双方须
+        # >=3 字。旧版 `fname in nm or nm in fname` 只要 >=2 字就拼描述——
+        # "美国"/"中国"/"政府" 等 2 字名与 "美国政府"/"中国美国商会" 等复合名
+        # 大量误配，把无关碎片描述拼到实体上（比缺失描述更有害）。
         for frag in raw_fragments:
             fname = frag.get("name", "")
-            if fname in aliases or (len(fname) >= 2 and fname in nm) or (len(nm) >= 2 and nm in fname):
+            if fname and fname in aliases:
                 d = (frag.get("description") or "").strip()
                 if d and d not in descs:
                     descs.append(d)
+        if not descs:
+            for frag in raw_fragments:
+                fname = frag.get("name", "")
+                if (fname and len(fname) >= 3 and len(nm) >= 3
+                        and (fname in nm or nm in fname)):
+                    d = (frag.get("description") or "").strip()
+                    if d and d not in descs:
+                        descs.append(d)
         if descs:
             e["description"] = "；".join(descs)[:300]
             enriched += 1
@@ -1954,7 +2105,10 @@ async def build_registry(
         for re in reg_entities:
             registry.entities[re.name] = re
         _fallback_classify(registry, reg_entities, log_fn)
-        _resolve_hierarchy(registry, log_fn)
+        # 修复：旧写法 `_resolve_hierarchy(registry, log_fn)` 把 log_fn 落入 cfg
+        # 形参 → `(cfg or {}).get(...)` 对函数对象调 .get → AttributeError，
+        # 无 LLM 兜底路径必崩。必须用关键字传参。
+        _resolve_hierarchy(registry, log_fn=log_fn)
         return registry
 
     # ── 7. Layer 2 ──
@@ -1986,7 +2140,7 @@ async def build_registry(
         for re in reg_entities:
             registry.entities[re.name] = re
         _fallback_classify(registry, reg_entities, log_fn)
-        _resolve_hierarchy(registry, log_fn)
+        _resolve_hierarchy(registry, log_fn=log_fn)  # 关键字传参，见上方说明
         return registry
 
     # ── 8. 应用判定 ──

@@ -108,6 +108,7 @@
     "conditional_effects": {
       "attack_morale_low": {
         "condition": "morale < 30",
+        "action": "attack",
         "self_effects": {
           "strength": -25,
           "fatigue": 5
@@ -115,6 +116,7 @@
       },
       "attack_fatigue_high": {
         "condition": "fatigue > 70",
+        "action": "attack",
         "self_effects": {
           "strength": -8,
           "morale": -5
@@ -122,6 +124,7 @@
       },
       "siege_starving": {
         "condition": "supply < 30",
+        "action": "siege",
         "self_effects": {
           "strength": -10,
           "morale": -8
@@ -129,6 +132,7 @@
       },
       "desperate_defense": {
         "condition": "strength < 30",
+        "action": "defend",
         "self_effects": {
           "morale": 8,
           "strength": -2
@@ -136,6 +140,7 @@
       },
       "blitzkrieg_fatigue": {
         "condition": "strength > 80 and fatigue < 20",
+        "action": "attack",
         "self_effects": {
           "fatigue": 5
         }
@@ -152,18 +157,6 @@
       }
     },
     "auto_effects": {
-      "fatigue_recovery": {
-        "condition": "fatigue > 20",
-        "effects": {
-          "fatigue": -4
-        }
-      },
-      "supply_drain": {
-        "condition": "strength > 50",
-        "effects": {
-          "supply": -3
-        }
-      },
       "attrition": {
         "condition": "supply < 20",
         "effects": {
@@ -191,6 +184,12 @@
         "effects": {
           "strength": -3,
           "morale": -3
+        }
+      },
+      "logistics_restock": {
+        "condition": "supply < 35 and fatigue < 50",
+        "effects": {
+          "supply": 5
         }
       }
     },
@@ -238,17 +237,18 @@
         },
         "params": {
           "fatigue": {
-            "_fatigue_rate": 0.05
+            "_fatigue_rate": 0.6
           },
           "supply": {
-            "_supply_base_rate": 0.2,
-            "_supply_strength_factor": 0.01
+            "_supply_base_rate": 0.35,
+            "_supply_strength_factor": 2.0
           }
         }
       },
       "physics_engine": {
         "collision_elasticity": 0.3,
-        "max_speed": 200
+        "max_speed": 200,
+        "gravity": 0
       },
       "opinion_dynamics": {
         "target_metrics": [
@@ -368,8 +368,8 @@
         ],
         "action_map": {
           "patrol": {
-            "action_type": "maneuver",
-            "intensity": 0.3,
+            "action_type": "invest",
+            "intensity": 0.4,
             "target": ""
           },
           "retreat": {
@@ -383,8 +383,46 @@
             "target": ""
           },
           "combat": null
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "strength",
+            "op": "<",
+            "threshold": 40
+          },
+          {
+            "metric": "supply",
+            "op": "<",
+            "threshold": 25
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "elimination": {
+      "mode": "weighted_score",
+      "weights": {
+        "strength": 0.4,
+        "morale": 0.25,
+        "supply": 0.2,
+        "leadership": 0.15
+      },
+      "threshold_score": 20.0,
+      "hard_core": {
+        "strength": 8,
+        "morale": 10
+      }
+    },
+    "negative_metrics": [
+      "fatigue"
+    ],
+    "win_targets": {
+      "metrics": {
+        "strength": 65,
+        "morale": 50,
+        "supply": 55
+      },
+      "threshold_logic": "all"
     }
   },
   "business": {
@@ -523,6 +561,7 @@
     "conditional_effects": {
       "price_war_diminishing": {
         "condition": "market_share > 40",
+        "action": "price_war",
         "self_effects": {
           "market_share": 3,
           "cash_flow": -3
@@ -530,12 +569,14 @@
       },
       "price_war_capped": {
         "condition": "market_share > 60",
+        "action": "price_war",
         "self_effects": {
           "market_share": 1
         }
       },
       "expand_cautious": {
         "condition": "cash_flow < 30",
+        "action": "expand",
         "self_effects": {
           "morale": -6,
           "cash_flow": -3
@@ -543,18 +584,21 @@
       },
       "rnd_diminishing": {
         "condition": "rnd > 70",
+        "action": "invest_rnd",
         "self_effects": {
           "rnd": 3
         }
       },
       "rnd_capped": {
         "condition": "rnd > 85",
+        "action": "invest_rnd",
         "self_effects": {
           "rnd": 1
         }
       },
       "partner_synergy": {
         "condition": "cash_flow < 25",
+        "action": "partner",
         "self_effects": {
           "cash_flow": 3,
           "morale": 2
@@ -562,6 +606,7 @@
       },
       "distress_protection": {
         "condition": "cash_flow < 12 and market_share > 25",
+        "action": "partner",
         "self_effects": {
           "cash_flow": 3,
           "morale": -4
@@ -569,6 +614,7 @@
       },
       "bankruptcy_protection": {
         "condition": "cash_flow < 8 and brand > 60",
+        "action": "*",
         "self_effects": {
           "cash_flow": 2,
           "brand": -2
@@ -683,7 +729,8 @@
         }
       },
       "physics_engine": {
-        "diffusion_rate": 0.03
+        "diffusion_rate": 0.03,
+        "gravity": 0
       },
       "opinion_dynamics": {
         "target_metrics": [
@@ -760,8 +807,8 @@
         ],
         "action_map": {
           "retrench": {
-            "action_type": "observe",
-            "intensity": 0.4,
+            "action_type": "partner",
+            "intensity": 0.5,
             "target": ""
           },
           "defensive": {
@@ -770,8 +817,45 @@
             "target": ""
           },
           "active": null
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "cash_flow",
+            "op": "<",
+            "threshold": 20
+          },
+          {
+            "metric": "market_share",
+            "op": "<",
+            "threshold": 10
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "elimination": {
+      "mode": "weighted_score",
+      "weights": {
+        "market_share": 0.3,
+        "cash_flow": 0.3,
+        "brand": 0.15,
+        "supply_chain": 0.15,
+        "morale": 0.05,
+        "rnd": 0.05
+      },
+      "threshold_score": 20.0,
+      "hard_core": {
+        "cash_flow": 3,
+        "supply_chain": 5
+      }
+    },
+    "negative_metrics": [],
+    "win_targets": {
+      "metrics": {
+        "market_share": 25,
+        "cash_flow": 45
+      },
+      "threshold_logic": "all"
     }
   },
   "politics": {
@@ -879,18 +963,21 @@
     "conditional_effects": {
       "campaign_boom": {
         "condition": "economy > 70",
+        "action": "campaign",
         "self_effects": {
           "support_rate": 4
         }
       },
       "campaign_slump": {
         "condition": "economy < 30",
+        "action": "campaign",
         "self_effects": {
           "support_rate": -8
         }
       },
       "reform_unity_crisis": {
         "condition": "unity < 40",
+        "action": "reform",
         "self_effects": {
           "unity": -5,
           "support_rate": -5
@@ -898,18 +985,21 @@
       },
       "attack_justified": {
         "condition": "intl_relations < 30 or support_rate > 70",
+        "action": "attack_opponent",
         "self_effects": {
           "support_rate": 6
         }
       },
       "attack_unjustified": {
         "condition": "intl_relations > 70 and support_rate < 40",
+        "action": "attack_opponent",
         "self_effects": {
           "support_rate": -4
         }
       },
       "diplomacy_overreach": {
         "condition": "intl_relations > 80",
+        "action": "diplomacy",
         "self_effects": {
           "support_rate": -3,
           "unity": -2
@@ -1116,8 +1206,29 @@
             "intensity": 0.6,
             "target": ""
           }
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "support_rate",
+            "op": "<",
+            "threshold": 25
+          },
+          {
+            "metric": "unity",
+            "op": "<",
+            "threshold": 20
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "negative_metrics": [],
+    "win_targets": {
+      "metrics": {
+        "support_rate": 60,
+        "unity": 60
+      },
+      "threshold_logic": "all"
     }
   },
   "ecology": {
@@ -1206,6 +1317,7 @@
     "conditional_effects": {
       "exploit_desperate": {
         "condition": "resources < 30",
+        "action": "exploit",
         "self_effects": {
           "pollution": 8,
           "biodiversity": -5
@@ -1213,6 +1325,7 @@
       },
       "conservation_emergency": {
         "condition": "biodiversity < 30",
+        "action": "conserve",
         "self_effects": {
           "resources": -5,
           "stability": 3
@@ -1306,7 +1419,8 @@
           "pollution"
         ],
         "diffusion_rate": 0.08,
-        "diffusion_boundary": "reflect"
+        "diffusion_boundary": "reflect",
+        "gravity": 0
       },
       "pipeline": {
         "order": [
@@ -1379,8 +1493,31 @@
             "intensity": 0.5,
             "target": ""
           }
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "population",
+            "op": "<",
+            "threshold": 25
+          },
+          {
+            "metric": "resources",
+            "op": "<",
+            "threshold": 15
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "negative_metrics": [
+      "pollution"
+    ],
+    "win_targets": {
+      "metrics": {
+        "population": 50,
+        "biodiversity": 55
+      },
+      "threshold_logic": "all"
     }
   },
   "urban": {
@@ -1462,6 +1599,7 @@
     "conditional_effects": {
       "build_infra_strained": {
         "condition": "finance < 30",
+        "action": "build_infra",
         "self_effects": {
           "satisfaction": -5,
           "infrastructure": 5
@@ -1469,6 +1607,7 @@
       },
       "talent_shortage": {
         "condition": "employment > 80",
+        "action": "attract_talent",
         "self_effects": {
           "satisfaction": -4,
           "finance": -5
@@ -1577,7 +1716,7 @@
       },
       "physics_engine": {
         "diffusion_rate": 0.1,
-        "gravity": 0.0
+        "gravity": 0
       },
       "opinion_dynamics": {
         "target_metrics": [
@@ -1652,8 +1791,29 @@
             "intensity": 0.6,
             "target": ""
           }
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "finance",
+            "op": "<",
+            "threshold": 20
+          },
+          {
+            "metric": "satisfaction",
+            "op": "<",
+            "threshold": 20
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "negative_metrics": [],
+    "win_targets": {
+      "metrics": {
+        "satisfaction": 55,
+        "finance": 50
+      },
+      "threshold_logic": "all"
     }
   },
   "tech": {
@@ -1736,12 +1896,14 @@
     "conditional_effects": {
       "invest_rd_catchup": {
         "condition": "tech_lead < 30",
+        "action": "invest_rd",
         "self_effects": {
           "tech_lead": 8
         }
       },
       "forced_innovation": {
         "condition": "tech_lead < 20 and chip_stock < 20",
+        "action": "invest_rd",
         "self_effects": {
           "tech_lead": 5,
           "talent_pool": 3
@@ -1800,6 +1962,12 @@
         "condition": "tech_lead > 70",
         "effects": {
           "tech_lead": -1
+        }
+      },
+      "chip_resupply": {
+        "condition": "chip_stock < 30",
+        "effects": {
+          "chip_stock": 4
         }
       }
     },
@@ -1885,8 +2053,44 @@
             "target": ""
           },
           "launch": null
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "tech_lead",
+            "op": "<",
+            "threshold": 25
+          },
+          {
+            "metric": "chip_stock",
+            "op": "<",
+            "threshold": 20
+          }
+        ],
+        "handoff_stale_rounds": 5
       }
+    },
+    "elimination": {
+      "mode": "weighted_score",
+      "weights": {
+        "tech_lead": 0.3,
+        "chip_stock": 0.2,
+        "talent_pool": 0.2,
+        "patent_barrier": 0.15,
+        "commercialization": 0.15
+      },
+      "threshold_score": 20.0,
+      "hard_core": {
+        "chip_stock": 5,
+        "talent_pool": 5
+      }
+    },
+    "negative_metrics": [],
+    "win_targets": {
+      "metrics": {
+        "tech_lead": 60,
+        "commercialization": 50
+      },
+      "threshold_logic": "all"
     }
   },
   "info_war": {
@@ -1966,6 +2170,7 @@
     "conditional_effects": {
       "propaganda_backfire": {
         "condition": "public_trust < 30",
+        "action": "propaganda",
         "self_effects": {
           "narrative_dominance": -10,
           "public_trust": -10
@@ -1973,12 +2178,14 @@
       },
       "fact_check_boost": {
         "condition": "polarization > 60",
+        "action": "fact_check",
         "self_effects": {
           "public_trust": 5
         }
       },
       "echo_chamber": {
         "condition": "polarization > 75",
+        "action": "propaganda",
         "self_effects": {
           "public_trust": -3,
           "polarization": 2
@@ -2122,8 +2329,26 @@
             "intensity": 0.7,
             "target": ""
           }
-        }
+        },
+        "observe_llm_guard": [
+          {
+            "metric": "public_trust",
+            "op": "<",
+            "threshold": 25
+          }
+        ],
+        "handoff_stale_rounds": 4
       }
+    },
+    "negative_metrics": [
+      "polarization"
+    ],
+    "win_targets": {
+      "metrics": {
+        "public_trust": 60,
+        "narrative_dominance": 55
+      },
+      "threshold_logic": "all"
     }
   },
   "geo_strategy": {
@@ -2344,6 +2569,7 @@
     "conditional_effects": {
       "tech_catchup_bonus": {
         "condition": "tech_lead < 50",
+        "action": "tech_investment",
         "self_effects": {
           "tech_lead": 6,
           "strength": 2
@@ -2351,6 +2577,7 @@
       },
       "tech_overreach_penalty": {
         "condition": "tech_lead > 85",
+        "action": "tech_investment",
         "self_effects": {
           "polarization": 4,
           "public_trust": -3
@@ -2358,6 +2585,7 @@
       },
       "economic_resilience": {
         "condition": "cash_flow < 15 and supply_chain > 70",
+        "action": "economic_mobilization",
         "self_effects": {
           "cash_flow": 4,
           "support_rate": 2
@@ -2365,6 +2593,7 @@
       },
       "offensive_weariness": {
         "condition": "fatigue > 65",
+        "action": "military_offensive",
         "self_effects": {
           "morale": -5,
           "support_rate": -4
@@ -2372,6 +2601,7 @@
       },
       "war_economy_boom": {
         "condition": "support_rate > 70 and cash_flow > 60",
+        "action": "economic_mobilization",
         "self_effects": {
           "supply_chain": 5,
           "morale": 3
@@ -2379,6 +2609,7 @@
       },
       "propaganda_backfire": {
         "condition": "public_trust < 30",
+        "action": "domestic_propaganda",
         "self_effects": {
           "support_rate": -8,
           "polarization": 5
@@ -2386,6 +2617,7 @@
       },
       "diplomatic_isolation": {
         "condition": "intl_relations < 25",
+        "action": "diplomatic_engagement",
         "self_effects": {
           "cash_flow": -6,
           "supply_chain": -8,
@@ -2394,6 +2626,7 @@
       },
       "rally_around_flag": {
         "condition": "strength < 30 and support_rate > 50",
+        "action": "defensive_buildup",
         "self_effects": {
           "morale": 10,
           "unity": 5,
@@ -2403,21 +2636,27 @@
     },
     "delay_effects": {
       "military_offensive": {
-        "supply_chain": -5,
-        "fatigue": 8,
-        "global_reputation": -5,
-        "delay_rounds": 2
+        "delay": 2,
+        "effects": {
+          "supply_chain": -5,
+          "fatigue": 8,
+          "global_reputation": -5
+        }
       },
       "trade_warfare": {
-        "cash_flow": -8,
-        "intl_relations": -5,
-        "supply_chain": -4,
-        "delay_rounds": 3
+        "delay": 3,
+        "effects": {
+          "cash_flow": -8,
+          "intl_relations": -5,
+          "supply_chain": -4
+        }
       },
       "economic_mobilization": {
-        "global_reputation": -3,
-        "alliance_trust": -2,
-        "delay_rounds": 2
+        "delay": 2,
+        "effects": {
+          "global_reputation": -3,
+          "alliance_trust": -2
+        }
       }
     },
     "auto_effects": {
@@ -2494,6 +2733,12 @@
         "effects": {
           "cash_flow": 2
         }
+      },
+      "logistics_restock": {
+        "condition": "supply < 35 and fatigue < 50",
+        "effects": {
+          "supply": 5
+        }
       }
     },
     "modules": {
@@ -2512,7 +2757,9 @@
           "supply": "supply_consumption",
           "cash_flow": "cash_flow_dynamics",
           "supply_chain": "supply_consumption",
-          "tech_lead": "competitive_logistic"
+          "tech_lead": "competitive_logistic",
+          "energy_resource": "resource_depletion",
+          "grain_resource": "logistic"
         },
         "params": {
           "strength": {
@@ -2520,7 +2767,7 @@
             "_logistic_rate": 0.04
           },
           "fatigue": {
-            "_fatigue_rate": 0.04
+            "_fatigue_rate": 0.6
           },
           "supply": {
             "_supply_base_rate": 0.15
@@ -2539,13 +2786,18 @@
             "_global_mean": 50,
             "_diffusion_rate": 0.015,
             "_competition_factor": 0.5
+          },
+          "grain_resource": {
+            "_carrying_capacity": 100,
+            "_logistic_rate": 0.03
           }
         }
       },
       "physics_engine": {
         "subsystems": [],
         "collision_elasticity": 0.3,
-        "diffusion_rate": 0.04
+        "diffusion_rate": 0.04,
+        "gravity": 0
       },
       "opinion_dynamics": {
         "target_metrics": [
@@ -2580,6 +2832,11 @@
             "metric": "strength",
             "op": "<",
             "threshold": 40
+          },
+          {
+            "metric": "support_rate",
+            "op": "<",
+            "threshold": 30
           }
         ],
         "observe_stale_rounds": 3,
@@ -2701,12 +2958,16 @@
       "tech",
       "info_war"
     ],
-    "ode_engine": {
-      "equations": {
-        "energy_resource": "resource_depletion",
-        "grain_resource": "logistic"
+    "negative_metrics": [
+      "fatigue"
+    ],
+    "win_targets": {
+      "metrics": {
+        "strength": 60,
+        "support_rate": 60,
+        "unity": 60
       },
-      "params": {}
+      "threshold_logic": "all"
     }
   }
 }

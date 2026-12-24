@@ -1,0 +1,60 @@
+name: CI (pytest + ruff)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  lint:
+    name: Ruff（bug 类门禁）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: 安装 ruff
+        run: pip install "ruff>=0.9.0"
+      - name: ruff check
+        # 仓库存量风格债务（E402 函数内延迟导入 / I001 / F401 等 700+ 项）
+        # 不在 CI 门禁范围——完整风格规则集见 pyproject.toml [tool.ruff.lint]，
+        # 供编辑器增量提示。CI 只门禁高信号 bug 类规则：
+        #   E9/F63/F7/F82  语法错误
+        #   F821/F822/F823 未定义名称
+        #   F811           重复定义（遮蔽）
+        #   B006           可变默认参数
+        #   B023           循环变量晚绑定
+        #   E711/E712/E714 与 None/True/False 的错误比较
+        #   F632/F634      重复键 / 无效 f-string
+        #   B002/B003      无效一元运算
+        run: >-
+          ruff check src tests scripts
+          --select
+          E9,F63,F7,F82,F821,F822,F823,F811,B006,B023,E711,E712,E714,F632,F634,B002,B003
+
+  test:
+    name: Pytest（${{ matrix.python-version }} · Windows）
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: 安装依赖（含 dev：pytest/ruff）
+        run: pip install -e ".[dev]"
+      - name: Pytest（离线基线，排除 llm marker）
+        # 手动 E2E 脚本（test_entity_registry / test_arch_refactor 等）自带
+        # 模块级 pytest.skip；tests/functional 打 llm marker 由此处排除。
+        # 规则包目录由 tests/conftest.py 指向仓库内 data/rule，无需拷贝。
+        run: python -m pytest tests -q -m "not llm"
+        env:
+          FORGE_RULE_DIR: data/rule

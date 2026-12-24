@@ -20,8 +20,60 @@ from .preprocessor import DeductionPreprocessor
 
 logger = logging.getLogger(__name__)
 
-_POSITIVE_KW = frozenset({"support", "help", "cooperate", "praise", "agree"})
-_NEGATIVE_KW = frozenset({"oppose", "attack", "betray", "insult", "threaten", "block"})
+# 情感关键词：推演事件内容以中文为主，旧版仅英文关键词 → 信任矩阵
+# 永远无法从交互内容更新（record_interaction 的情感检测形同虚设）。
+_POSITIVE_KW = frozenset({
+    "support", "help", "cooperate", "praise", "agree",
+    "支持", "帮助", "合作", "赞扬", "赞同", "援助", "声援", "结盟", "友好", "感谢信",
+})
+_NEGATIVE_KW = frozenset({
+    "oppose", "attack", "betray", "insult", "threaten", "block",
+    "反对", "攻击", "背叛", "侮辱", "威胁", "封锁", "宣战", "制裁", "谴责", "断交",
+})
+
+
+# 关键词停用词：功能词/情态动词几乎出现在所有候选里，无区分度——若干预关键词
+# 被功能词占满，加分就失去引导意义。仅过滤明确的功能词，宁多勿漏。
+_KW_STOPWORDS = frozenset({
+    # 中文功能词
+    "必须", "应当", "应该", "需要", "可以", "能够", "可能", "进行", "予以", "给予",
+    "确保", "切实", "认真", "积极", "大力", "全面", "深入", "抓紧", "尽快", "立即",
+    "有关", "相关", "各项", "一定", "特别", "尤其", "以及", "并且", "但是", "如果",
+    "工作", "问题", "情况", "方面", "要求", "原则", "重要", "主要", "加强", "推进",
+    # 英文功能词
+    "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+    "are", "was", "were", "not", "but", "all", "any", "can", "will", "you",
+    "your", "their", "its",
+})
+
+
+def _match_keywords(text: str, top_k: int = 20) -> list[str]:
+    """提取 ≥2 字关键词（小写），用于干预/目标对齐的中文关键词匹配。
+
+    旧版 `text[:40].split()` 对中文（无空格）只产出单个长串，`kw in content`
+    命中趋零 → 干预引导加分实际失效，启发式重排只由 risk_level 主导。
+    现统一走项目分词模块（jieba cut_for_search）：子词粒度（粮食安全→粮食/安全）
+    对子串匹配召回更高；过滤功能词停用词；分词不可用时回退正则。
+    """
+    if not text or not text.strip():
+        return []
+    try:
+        from strategy_forge.core.tokenizer import tokenize_words
+        words = tokenize_words(text)
+    except Exception:  # 分词模块不可用时兜底
+        words = set()
+    kws = [w for w in words if w and w not in _KW_STOPWORDS]
+    if not kws:
+        # 兜底：CJK 连续字块 + 英文词
+        kws = re.findall(r"[\u4e00-\u9fff]{2,6}|[A-Za-z]{3,}", text)
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in sorted(kws, key=len, reverse=True):
+        kl = str(k).strip().lower()
+        if len(kl) >= 2 and kl not in seen and kl not in _KW_STOPWORDS:
+            seen.add(kl)
+            out.append(kl)
+    return out[:top_k]
 
 
 _CANDIDATE_PROMPT = """你是一个战略顾问。为 $agent_name 生成 $candidate_count 个不同的行动策略。
@@ -93,11 +145,14 @@ class StrategicReasoner:
       3. Select best candidate or fall back to LLM tiebreak
     """
 
-    def __init__(self, candidate_count: int = 3, preprocessor: DeductionPreprocessor | None = None, chat_fn: Any = None, immutable_goals: list[str] | None = None, temperature: float = 0.6, enable_multi_action: bool = False, max_actions: int = 3):
+    def __init__(self, candidate_count: int = 3, preprocessor: DeductionPreprocessor | None = None, chat_fn: Any = None, immutable_goals: list[str] | None = None, temperature: float = 0.6, enable_multi_action: bool = False, max_actions: int = 3, per_agent_goals: dict[str, list[str]] | None = None):
         self.candidate_count = candidate_count
         self._preprocessor = preprocessor
         self._chat_fn = chat_fn
         self._immutable_goals: list[str] = list(immutable_goals or [])
+        # 实体级不可变目标覆盖 {entity_id: [goals]}：优化器场景 directive 只注入
+        # "己方"实体（win_target.entity_ref），对手不回退泄漏策略
+        self._per_agent_goals: dict[str, list[str]] = dict(per_agent_goals or {})
         self._temperature = temperature
         self._enable_multi_action = enable_multi_action
         self._max_actions = max(1, int(max_actions))
@@ -109,6 +164,11 @@ class StrategicReasoner:
         self._recent_actions: dict[str, list[str]] = defaultdict(list)
         # 量化模式行动去重：每 agent 最近若干轮已选 action_type
         self._recent_action_types: dict[str, list[str]] = defaultdict(list)
+
+    def _effective_goals(self, agent: DeductionAgentProfile) -> list[str]:
+        """实体级不可变目标解析：该 agent 在 per_agent_goals 中则用其覆盖，
+        否则回退全局 immutable_goals。优化器据此把方案 directive 只注入己方实体。"""
+        return self._per_agent_goals.get(agent.entity_id, self._immutable_goals)
 
     def _cached_intervention(self, round_number: int) -> str:
         """Fetch latest intervention, cached per round."""
@@ -273,15 +333,17 @@ class StrategicReasoner:
         return base
 
     def _trust_summary_for(self, agent_id: str) -> str:
+        # 全中文输出：固定回退串夹带英文（trusts/distrusts/neutral to 等）会
+        # 污染全中文 prompt，可能诱导候选/叙述输出英文。
         relations = self._trust_matrix.get(agent_id, {})
         if not relations:
-            return "No prior trust history"
+            return "（无既往信任记录）"
         top = heapq.nlargest(5, relations.items(), key=lambda x: abs(x[1]))
         lines = []
         for other, score in top:
-            label = "trusts" if score > 0 else "distrusts" if score < 0 else "neutral to"
-            lines.append(f"  {label} {other[:12]} (score={score:+.1f})")
-        return "\n".join(lines) if lines else "No significant trust relations"
+            label = "信任" if score > 0 else "敌视" if score < 0 else "中立"
+            lines.append(f"  {label}：{other[:12]}（信任分 {score:+.1f}）")
+        return "\n".join(lines) if lines else "（信任关系不显著）"
 
     async def reason(
         self, agent: DeductionAgentProfile, world_state: dict, round_number: int,
@@ -289,9 +351,11 @@ class StrategicReasoner:
     ) -> dict[str, Any]:
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
         from strategy_forge.core.llm_client import Message
+        from strategy_forge.core.llm_client import LLMConnectionError
 
         # 1. Check for user intervention (cached per round)
-        user_cmd = "No external directive — act autonomously based on your profile."
+        # 回退串中文化：英文固定串夹带在全中文 prompt 中会诱导输出英文
+        user_cmd = "（无外部指令——依据你的档案自主行动）"
         intervention_text = self._cached_intervention(round_number)
         if intervention_text:
             user_cmd = intervention_text
@@ -300,16 +364,17 @@ class StrategicReasoner:
         trust = self._trust_summary_for(agent.entity_id)
 
         # 2.5 全局目标块：附加"推动收敛"指令，避免 agent 无方向即兴表演
-        if self._immutable_goals:
-            goals_block = "\n".join(f"- {g}" for g in self._immutable_goals) + (
+        _agent_goals = self._effective_goals(agent)
+        if _agent_goals:
+            goals_block = "\n".join(f"- {g}" for g in _agent_goals) + (
                 "\n注意：上述目标是本次推演要回答的核心问题。每个候选策略都应实质性推动局势向"
                 "\"该问题可被明确判定\"的方向演进——扩大或削弱关键方的控制力、迫使摊牌、打破僵局。"
                 "避免与核心问题无关的原地观望或重复性表态。")
         else:
-            goals_block = "No immutable goals — act freely based on your profile."
+            goals_block = "（无固定目标——可依据人格自主行动）"
 
         # 3. Generate candidates via LLM
-        recent = world_state.get("recent_events", "None")
+        recent = world_state.get("recent_events", "（无）")
         recent_own = self._recent_actions.get(agent.entity_id, [])
         recent_own_text = ("\n".join(f"- {a}" for a in recent_own)
                            if recent_own else "（无——这是你的首轮行动）")
@@ -322,7 +387,7 @@ class StrategicReasoner:
             user_intervention=user_cmd,
             persona=self._persona_with_evolution(agent),
             background=agent.background,
-            goals=", ".join(agent.goals) if agent.goals else "act naturally",
+            goals=", ".join(agent.goals) if agent.goals else "依据人格自主行动",
             recent_own_actions=recent_own_text,
             round_number=round_number,
             recent_events=str(recent)[:500],
@@ -339,6 +404,11 @@ class StrategicReasoner:
                 response = await llm.chat_json(messages, system=system, schema_name="strategy_candidates", temperature=self._temperature, max_tokens=2000)
                 content = extract_text(response)
             candidates = _parse_candidates(content)
+        except LLMConnectionError:
+            # 连接类异常必须重抛：调用方（simulator）依赖它做指数退避重试与
+            # 失败汇总。旧版吞掉一切异常 → simulator 的重试/内联兜底全部沦为
+            # 死代码，LLM 瞬断时全场静默 observe 且无任何告警。
+            raise
         except Exception as e:
             logger.warning("[Reasoner] LLM candidate generation failed: %s", e)
 
@@ -351,6 +421,9 @@ class StrategicReasoner:
             }
 
         # 5. Heuristic scoring
+        # 干预/目标关键词分词每轮只提取一次（jieba 有缓存，仍避免逐候选重复调用）
+        intervention_kws = _match_keywords(intervention_text) if intervention_text else []
+        goal_kws = _match_keywords(" ".join(agent.goals)) if agent.goals else []
         for c in candidates:
             score = 0.0
             # Risk penalty
@@ -359,20 +432,19 @@ class StrategicReasoner:
                 score -= 0.3
             elif risk == "low":
                 score += 0.1
-            # User intervention bonus: match actual intervention keywords
-            if intervention_text:
-                keywords = [w for w in intervention_text[:40].split() if len(w) >= 2]
-                if any(kw in c.get("content", "") or kw in c.get("rationale", "")
-                       for kw in keywords):
-                    score += 0.5
-            # Goal alignment bonus
-            if agent.goals and any(g[:4] in c.get("content", "") or g[:4] in c.get("rationale", "")
-                                  for g in agent.goals):
+            cand_text = (c.get("content", "") + c.get("rationale", "")).lower()
+            # User intervention bonus: 分词提取干预关键词（中文无空格，旧版
+            # split() 产出单个长串 → 命中趋零，干预引导形同虚设）
+            if intervention_kws and any(kw in cand_text for kw in intervention_kws):
+                score += 0.5
+            # Goal alignment bonus: 目标分词后任一词命中即加分
+            # （旧版 g[:4] 贪婪切块横跨词边界，要求前 4 字逐字出现）
+            if goal_kws and any(kw in cand_text for kw in goal_kws):
                 score += 0.2
             # Global immutable-goal alignment bonus: reward candidates whose
             # rationale engages with the core deduction question's keywords
-            if self._immutable_goals:
-                imm_kws = {w for g in self._immutable_goals
+            if _agent_goals:
+                imm_kws = {w for g in _agent_goals
                            for w in re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z]{3,}", g)}
                 text = c.get("content", "") + c.get("rationale", "")
                 hits = sum(1 for kw in imm_kws if kw in text)
@@ -381,7 +453,7 @@ class StrategicReasoner:
                 elif hits == 1:
                     score += 0.2
             # Penalize passive observation when a core question awaits resolution
-            if self._immutable_goals and c.get("action") == "observe":
+            if _agent_goals and c.get("action") == "observe":
                 score -= 0.2
             # Trust awareness: prefer interacting with trusted agents
             target = c.get("target", "")
@@ -435,13 +507,15 @@ class StrategicReasoner:
         from ._utils import extract_text, extract_json
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
         from strategy_forge.core.llm_client import Message
+        from strategy_forge.core.llm_client import LLMConnectionError
 
         actions = rule_engine.actions()
         lookup = rule_engine.action_lookup()
         user_cmd = self._cached_intervention(round_number)
 
         goals = ", ".join(agent.goals) if agent.goals else "依据人格自主行动"
-        imm = "；".join(self._immutable_goals) if self._immutable_goals else "无"
+        _agent_goals = self._effective_goals(agent)
+        imm = "；".join(_agent_goals) if _agent_goals else "无"
         recent_types = self._recent_action_types.get(agent.entity_id, [])
         recent_types_text = "、".join(recent_types[-4:]) if recent_types else "（无）"
         select_hint = ("从可选行动中分配资源给一个或多个动作"
@@ -559,6 +633,10 @@ class StrategicReasoner:
             data = extract_json(content)
             if not isinstance(data, dict):
                 data = {}
+        except LLMConnectionError:
+            # 连接类异常必须重抛：调用方 decide() 的指数退避重试与失败汇总
+            # 依赖它。旧版吞掉 → 重试机制沦为死代码，LLM 瞬断即全场静默 observe。
+            raise
         except Exception as e:
             logger.warning("[Reasoner] 量化决策失败，回退 observe: %s", e)
             data = {}
@@ -659,18 +737,40 @@ class StrategicReasoner:
 
 
 def _parse_candidates(raw: str) -> list[dict[str, Any]]:
+    """解析候选策略 JSON 数组。
+
+    兼容 "action"/"action_type" 双键：量化 schema 用 action_type，模型受
+    上下文污染输出 action_type 时，旧版只认 "action" → 全部候选被静默丢弃，
+    回退 observe 并作为真实事件进报告。现双键均接受，并在 action_type 候选上
+    补齐 "action" 键（下游打分/归一化统一读 "action"）；全部候选被弃时
+    logger.warning 记录原始输出前 200 字，不再零容忍静默。
+    """
     raw = raw.strip()
     cleaned = re.sub(r'```(?:json)?\s*\n?', '', raw)
     cleaned = re.sub(r'\n?```', '', cleaned).strip()
+
+    def _accept(c: dict) -> bool:
+        return "action" in c or "action_type" in c
+
+    def _normalize(c: dict) -> dict:
+        if "action" not in c and "action_type" in c:
+            c["action"] = c["action_type"]
+        return c
+
     for pat in (r'\[[\s\S]*\]', r'\{[\s\S]*\}'):
         m = re.search(pat, cleaned)
         if m:
             try:
                 data = json.loads(m.group(0))
-                if isinstance(data, list):
-                    return [c for c in data if isinstance(c, dict) and "action" in c]
-                if isinstance(data, dict) and "action" in data:
-                    return [data]
             except (json.JSONDecodeError, ValueError):
                 continue
+            if isinstance(data, list):
+                cands = [_normalize(c) for c in data if isinstance(c, dict) and _accept(c)]
+                if not cands and data:
+                    logger.warning(
+                        "[Reasoner] 候选解析：%d 个对象均无 action/action_type 键，全部丢弃。原始输出前200字: %s",
+                        len(data), raw[:200])
+                return cands
+            if isinstance(data, dict) and _accept(data):
+                return [_normalize(data)]
     return []

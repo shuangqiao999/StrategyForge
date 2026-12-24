@@ -96,6 +96,31 @@ class OpinionDynamicsModule(AlgorithmModule):
                 adj[i] = (dist < threshold).astype(np.float64)
             np.fill_diagonal(adj, 0.0)
 
+        # weighted=true 依赖 ctx.metadata["relation_weights"]（n×n 邻接权重）。
+        # 当前代码库无任何写入方 → 规则包配置 weighted=true 时会静默退化为无权平均
+        # （geo_strategy 即如此）。现显式校验：缺失/形状不符/非数值 → warning + 退化
+        # 无权平均，使配置失效可见。
+        weights_matrix: np.ndarray | None = None
+        if self._weighted:
+            raw_w = ctx.metadata.get("relation_weights")
+            w_arr: np.ndarray | None = None
+            if raw_w is not None:
+                try:
+                    w_arr = np.asarray(raw_w, dtype=np.float64)
+                except (TypeError, ValueError):
+                    w_arr = None
+            if raw_w is None:
+                logger.warning(
+                    "[OpinionDynamics] weighted=true 但未提供 relation_weights，"
+                    "退化为无权平均（检查规则包 opinion_dynamics 配置与上游写入方）")
+            elif w_arr is None or w_arr.shape != (n, n):
+                logger.warning(
+                    "[OpinionDynamics] relation_weights 形状 %s 与实体数 (%d×%d) 不匹配"
+                    "或非法，退化为无权平均",
+                    getattr(w_arr, "shape", None), n, n)
+            else:
+                weights_matrix = w_arr
+
         updated_metrics: list[str] = []
         for metric in self._target_metrics:
             if metric not in ctx.arrays:
@@ -123,8 +148,8 @@ class OpinionDynamicsModule(AlgorithmModule):
                 mask = (diff <= self._epsilon) & (adj[i] > 0)
                 mask[i] = False  # exclude self
                 if np.any(mask):
-                    if self._weighted and "relation_weights" in ctx.metadata:
-                        w = np.array(ctx.metadata["relation_weights"])[i][mask]
+                    if weights_matrix is not None:
+                        w = weights_matrix[i][mask]
                         w_sum = w.sum()
                         if w_sum > 0:
                             w = w / w_sum

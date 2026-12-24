@@ -24,6 +24,10 @@ LMSTUDIO_BASE = "http://127.0.0.1:1234/v1"
 CHAT_MODEL = os.environ.get("TEST_CHAT_MODEL", "qwen/qwen3.5-9b")
 EMBED_MODEL = os.environ.get("TEST_EMBED_MODEL", "text-embedding-embeddinggemma-300m-qat")
 
+# 需要外部 LLM 服务（LM Studio）+ 运行中的后端：CI 默认以 `-m "not llm"` 排除。
+# 无服务时 session fixture 也会自行 skip（双保险）。
+pytestmark = pytest.mark.llm
+
 TEST_SOURCE = """
 2026年6月，中国科技公司星辰科技（StarTech）宣布成功研发新一代量子计算芯片"天枢"。
 公司CEO李明在发布会上表示，该芯片将大幅提升AI训练速度，预计2027年量产。

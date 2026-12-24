@@ -48,6 +48,8 @@ class FiniteStateMachineModule(AlgorithmModule):
         self._command_states: set[str] = {"combat"}
         self._observe_llm_guard: list[dict[str, Any]] = []
         self._observe_stale_rounds: int = 0
+        # 非 command 态（含 observe 之外的确定性态）滞留 N 轮后交还 LLM；0=禁用
+        self._handoff_stale_rounds: int = 0
 
     def configure(self, params: dict[str, Any]) -> None:
         self._rules = list(params.get("transition_rules", []))
@@ -60,6 +62,10 @@ class FiniteStateMachineModule(AlgorithmModule):
             self._observe_stale_rounds = int(params.get("observe_stale_rounds", 0))
         except (TypeError, ValueError):
             self._observe_stale_rounds = 0
+        try:
+            self._handoff_stale_rounds = int(params.get("handoff_stale_rounds", 0))
+        except (TypeError, ValueError):
+            self._handoff_stale_rounds = 0
 
     @property
     def name(self) -> str:
@@ -74,14 +80,17 @@ class FiniteStateMachineModule(AlgorithmModule):
         if n == 0:
             return ctx
 
-        # 从上一轮持久化的状态 blob 恢复（跨轮 streak / observe 计数）
+        # 从上一轮持久化的状态 blob 恢复（跨轮 streak / observe 计数 / 滞留计数）
         blob = ctx.metadata.get("fsm.state_blob")
+        has_blob = isinstance(blob, dict)
         prev_streaks: dict[str, list[int]] = {}
         observe_streak: list[int] = [0] * n
-        if isinstance(blob, dict):
+        prev_stale: list[int] = [0] * n
+        if has_blob:
             prev_states = blob.get("agent_states", [self._default_state] * n)
             prev_streaks = blob.get("streaks") or {}
             observe_streak = _normalize_counters(blob.get("observe_streak"), n)
+            prev_stale = _normalize_counters(blob.get("stale_counters"), n)
         else:
             prev_states = ctx.metadata.get("fsm.agent_states", [self._default_state] * n)
 
@@ -91,6 +100,11 @@ class FiniteStateMachineModule(AlgorithmModule):
             prev_states = [self._default_state] * n
 
         new_states = list(prev_states)
+        # 两阶段转移（P2 修复）：所有规则基于 prev_states 快照判定，转移意图先收集、
+        # 循环结束后统一应用。旧版直接改 new_states 并以其判定后续规则 → 同轮后面的
+        # 规则能看到前面规则刚写入的新状态，一轮可链式多跳（idle→alert→attack），
+        # 结果依赖规则书写顺序。
+        pending_transition: dict[int, str] = {}
 
         # Maintain per-entity streak counters for historical conditions
         streak_counters: dict[str, list[int]] = {}
@@ -114,16 +128,24 @@ class FiniteStateMachineModule(AlgorithmModule):
                 streak_keys.append(rule_fprint)
             counters = streak_counters[rule_fprint]
             for i in range(n):
-                if new_states[i] != from_state:
+                if i in pending_transition or prev_states[i] != from_state:
+                    # 快照判定：实体不在 from_state，或本轮已被更早规则决定转移
+                    # （等价于"已离开 from_state"）→ streak 计数清零
                     counters[i] = 0
                     continue
                 if self._match_condition(ctx, i, condition):
                     counters[i] += 1
                     if counters[i] >= streak_req:
-                        new_states[i] = to_state
+                        # 只登记转移意图，不立即改状态；同一实体多条规则命中时
+                        # 声明在前者优先（与旧版 first-match 语义一致）
+                        pending_transition[i] = to_state
                         counters[i] = 0
                 else:
                     counters[i] = 0
+
+        # 统一应用收集到的转移（每实体每轮至多一跳）
+        for i, to_state in pending_transition.items():
+            new_states[i] = to_state
 
         # Persist streak counters in metadata
         for rf in streak_keys:
@@ -136,6 +158,19 @@ class FiniteStateMachineModule(AlgorithmModule):
             else:
                 observe_streak[i] = 0
 
+        # 非 command 态滞留计数：连续停留在同一确定性状态则递增，状态变化/首轮时重置为 1。
+        # 用于 handoff_stale_rounds——防止实体被永久锁死在 FSM 确定性动作里
+        # （旧版只有 observe 态有交还机制，patrol/retreat 等状态一旦进入便无法回到 LLM 决策）。
+        stale_counters: list[int] = [0] * n
+        for i in range(n):
+            if new_states[i] in self._command_states:
+                stale_counters[i] = 0
+            elif not has_blob or new_states[i] != prev_states[i]:
+                # 首轮（无 blob，无法得知已停留多久）或状态变化 → 视为刚进入
+                stale_counters[i] = 1
+            else:
+                stale_counters[i] = max(1, prev_stale[i]) + 1
+
         ctx.metadata["fsm.agent_states"] = new_states
         ctx.metadata["fsm.command_states"] = list(self._command_states)
 
@@ -145,25 +180,20 @@ class FiniteStateMachineModule(AlgorithmModule):
             state = new_states[i]
             if state in self._command_states:
                 agent_actions.append(None)  # handed to LLM
-            elif state == "observe" and self._observe_handoff(ctx, i, observe_streak[i]):
-                # 指标恶化，或连续 observe 超过阈值时，交还 LLM 重新决策
+            elif state == "observe":
+                if self._observe_handoff(ctx, i, observe_streak[i]):
+                    # 指标恶化，或连续 observe 超过阈值时，交还 LLM 重新决策
+                    agent_actions.append(None)
+                else:
+                    agent_actions.append(self._mapped_action(state))
+            elif self._guard_triggered(ctx, i) or (
+                self._handoff_stale_rounds > 0
+                and stale_counters[i] >= self._handoff_stale_rounds
+            ):
+                # 指标恶化守卫命中，或确定性态滞留过久 → 交还 LLM 重新决策
                 agent_actions.append(None)
             else:
-                mapped = self._action_map.get(state)
-                if mapped is None:
-                    agent_actions.append({
-                        "action_type": "observe", "intensity": 0.3,
-                        "target": "", "rationale": f"[FSM] {state}",
-                    })
-                elif isinstance(mapped, dict):
-                    agent_actions.append({
-                        "action_type": mapped.get("action_type", "observe"),
-                        "intensity": float(mapped.get("intensity", 0.5)),
-                        "target": str(mapped.get("target", "") or ""),
-                        "rationale": f"[FSM] {state}",
-                    })
-                else:
-                    agent_actions.append(None)
+                agent_actions.append(self._mapped_action(state))
         ctx.metadata["fsm.agent_actions"] = agent_actions
 
         # 持久化状态 blob（供下一轮 build_context 回注）
@@ -171,9 +201,27 @@ class FiniteStateMachineModule(AlgorithmModule):
             "agent_states": new_states,
             "streaks": {rf: streak_counters[rf] for rf in streak_keys},
             "observe_streak": observe_streak,
+            "stale_counters": stale_counters,
         }
 
         return ctx
+
+    def _mapped_action(self, state: str) -> dict[str, Any] | None:
+        """按 action_map 生成确定性动作；未映射的状态回退 observe 0.3。"""
+        mapped = self._action_map.get(state)
+        if mapped is None:
+            return {
+                "action_type": "observe", "intensity": 0.3,
+                "target": "", "rationale": f"[FSM] {state}",
+            }
+        if isinstance(mapped, dict):
+            return {
+                "action_type": mapped.get("action_type", "observe"),
+                "intensity": float(mapped.get("intensity", 0.5)),
+                "target": str(mapped.get("target", "") or ""),
+                "rationale": f"[FSM] {state}",
+            }
+        return None
 
     def _observe_handoff(self, ctx: ModuleContext, idx: int, observe_rounds: int) -> bool:
         """observe 态实体是否应交还 LLM：指标恶化守卫，或连续 observe 超过阈值。"""
@@ -201,6 +249,12 @@ class FiniteStateMachineModule(AlgorithmModule):
         
         Supports virtual spatial metrics:
           - distance_to_enemy / distance_to_ally: computed from ctx.spatial + metadata.
+
+        语义说明：
+          - 未知比较符 → False（与 module_utils._cmp 口径一致；旧版静默落到
+            末尾 return True，方向恰好相反，会让坏配置"恒真"通过）。
+          - 空条件（含仅 {"streak": N}）→ True：表示"无条件转移 / 停留 N 轮
+            即转移"，是合法语义，不做拦截。
         """
         # Strip streak before iterating — it's an int, not a (op, threshold) tuple
         cond_pairs = [(m, op_th) for m, op_th in condition.items() if m != "streak"]
@@ -213,17 +267,56 @@ class FiniteStateMachineModule(AlgorithmModule):
                 val = FiniteStateMachineModule._resolve_metric(ctx, idx, metric)
             if val is None:
                 return False
-            if op == "<" and not (val < float(threshold)):
-                return False
-            if op == ">" and not (val > float(threshold)):
-                return False
-            if op == "<=" and not (val <= float(threshold)):
-                return False
-            if op == ">=" and not (val >= float(threshold)):
-                return False
-            if op == "==" and not (abs(val - float(threshold)) < 1e-9):
+            if op == "<":
+                if not (val < float(threshold)):
+                    return False
+            elif op == ">":
+                if not (val > float(threshold)):
+                    return False
+            elif op == "<=":
+                if not (val <= float(threshold)):
+                    return False
+            elif op == ">=":
+                if not (val >= float(threshold)):
+                    return False
+            elif op == "==":
+                if not (abs(val - float(threshold)) < 1e-9):
+                    return False
+            else:
+                # 未知比较符 → False（旧版静默判 True）
                 return False
         return True
+
+    # polarization 自动敌我划分阈值：|Δpolarization| > 该值 或 符号相反 → 视为敌人。
+    # 量纲说明：规则包 polarization 指标通常为 ±100 量纲，此处硬编码 3.0 使"同队"
+    # 判定退化为"符号相同且差距≤3"——与 ±100 量纲失配（几乎任何 |Δ|>3 即判敌）。
+    # 规则包目前无对应可配置键；若未来引入应从配置读取而非硬编码。
+    _POLARIZATION_ENEMY_GAP: float = 3.0
+
+    @staticmethod
+    def _auto_divide_by_polarization(ctx: ModuleContext, idx: int, n: int) -> tuple[list[int], list[int]]:
+        """polarization 自动敌我划分：ally 取 enemy 在 others 中的补集（严格互斥）。
+
+        旧版用两个独立判据（异号或 Δ>3 → enemy；Δ≤3 → ally），两集合可重叠：
+        如 own=1、other=-0.5 同时命中 enemy（异号）与 ally（|Δ|=1.5≤3）。
+        现 ally = others - enemy，保证互斥。polarization 缺失或无法划分出对手时
+        兜底"其他实体全为敌人"。返回 (enemy_ids, ally_ids)。
+        """
+        others = [j for j in range(n) if j != idx]
+        polar = ctx.arrays.get("polarization")
+        if polar is None or len(polar) != n:
+            # Fallback: treat all other entities as enemies
+            return list(others), []
+        own_pol = float(polar[idx])
+        gap = FiniteStateMachineModule._POLARIZATION_ENEMY_GAP
+        enemy_ids = [j for j in others if float(polar[j]) * own_pol < 0
+                     or abs(float(polar[j]) - own_pol) > gap]
+        if not enemy_ids:
+            # polarization 均匀导致无法划分出对手 → 兜底把其他实体都视为对手
+            return list(others), []
+        enemy_set = set(enemy_ids)
+        ally_ids = [j for j in others if j not in enemy_set]
+        return enemy_ids, ally_ids
 
     @staticmethod
     def _resolve_metric(ctx: ModuleContext, idx: int, metric: str) -> float | None:
@@ -241,22 +334,9 @@ class FiniteStateMachineModule(AlgorithmModule):
         if metric in ("distance_to_enemy", "distance_to_ally"):
             enemy_ids = ctx.metadata.get("fsm.enemy_ids")
             ally_ids = ctx.metadata.get("fsm.ally_ids")
-            # Auto-divide when neither is explicitly configured
+            # Auto-divide when neither is explicitly configured（enemy/ally 互斥）
             if enemy_ids is None and ally_ids is None:
-                polar = ctx.arrays.get("polarization")
-                if polar is not None and len(polar) == n:
-                    own_pol = float(polar[idx])
-                    others = [j for j in range(n) if j != idx]
-                    enemy_ids = [j for j in others if polar[j] * own_pol < 0 or abs(float(polar[j]) - own_pol) > 3.0]
-                    ally_ids = [j for j in others if abs(float(polar[j]) - own_pol) <= 3.0]
-                    # polarization 均匀导致无法划分出对手 → 兜底把其他实体都视为对手
-                    if not enemy_ids:
-                        enemy_ids = [j for j in range(n) if j != idx]
-                        ally_ids = []
-                else:
-                    # Fallback: treat all other entities as enemies
-                    enemy_ids = [j for j in range(n) if j != idx]
-                    ally_ids = []
+                enemy_ids, ally_ids = FiniteStateMachineModule._auto_divide_by_polarization(ctx, idx, n)
             # Use explicit values when provided
             enemy_ids = enemy_ids if enemy_ids is not None else []
             ally_ids = ally_ids if ally_ids is not None else []
@@ -277,22 +357,17 @@ class FiniteStateMachineModule(AlgorithmModule):
             return None
         enemy_ids = ctx.metadata.get("fsm.enemy_ids")
         if enemy_ids is None:
-            polar = ctx.arrays.get("polarization")
-            if polar is not None and len(polar) == n:
-                own_pol = float(polar[idx])
-                enemy_ids = [j for j in range(n) if j != idx and
-                            (polar[j] * own_pol < 0 or abs(float(polar[j]) - own_pol) > 3.0)]
-                if not enemy_ids:
-                    enemy_ids = [j for j in range(n) if j != idx]
-            else:
-                enemy_ids = [j for j in range(n) if j != idx]
+            # 与 _resolve_metric 共用 polarization 自动划分（互斥语义一致）
+            enemy_ids, _ = FiniteStateMachineModule._auto_divide_by_polarization(ctx, idx, n)
         if not enemy_ids:
             return None
         # 找距离最近的对手
         min_dist = float("inf")
         nearest = None
         for tidx in enemy_ids:
-            if not isinstance(tidx, int) or tidx >= n:
+            # 防护负索引/越界：旧版只查 tidx >= n，负索引会回绕到数组尾部
+            # （如 enemy_ids=[-1] 误读最后一个实体的指标）
+            if not isinstance(tidx, int) or tidx < 0 or tidx >= n:
                 continue
             d = float(np.linalg.norm(sp.positions[idx] - sp.positions[tidx]))
             if d < min_dist:

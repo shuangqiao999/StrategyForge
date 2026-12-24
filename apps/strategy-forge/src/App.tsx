@@ -22,6 +22,7 @@ interface SessionItem {
   current_round: number;
   total_rounds: number;
   created_at: string;
+  error?: string;   // 修复（第二轮审计 P2-7）：失败会话的错误信息（列表展示）
 }
 
 interface GraphData {
@@ -62,6 +63,16 @@ interface ReportData {
   stage_narratives?: Array<{ stage: string; round_range: string; start_state: string; key_decisions: string; causal_logic: string; end_state: string }>;
   deviation_analysis?: Array<{ round: number; agent: string; decision: string; deviation_level: string; reason: string }>;
   conclusion?: string;
+  // 修复（第二轮审计 P1-6）：客观裁决（规则包阈值确定性判定）此前只注入
+  // LLM prompt 与落盘，前端零消费——权威胜负对用户不可见。
+  verdict?: {
+    winners?: string[];
+    eliminated?: string[];
+    not_met?: string[];
+    threshold_desc?: string;
+    logic_desc?: string;
+    summary?: string;
+  };
 }
 
 interface TokenStats {
@@ -122,6 +133,30 @@ const Toggle = ({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 
 // ── Main App ──
 
+// 修复（第二轮审计 P1-4）：量化 prompt 硬性要求各维度段落以 "### 维度名"
+// 开头，但旧版对报告正文用 pre-wrap 纯文本渲染——字面量 "### " 语法噪音
+// 贯穿全文（用户看到报告的第一屏）。现按行拆分，标题渲染为样式化小标题。
+// 不引入 markdown 依赖（保持打包体积，报告格式由 prompt 约定为受限子集）。
+function renderReportBody(text: string) {
+  const lines = String(text || "").split("\n");
+  return (
+    <div style={{ lineHeight: 2, color: "#e2e8f0" }}>
+      {lines.map((line, i) => {
+        const m = /^(#{1,4})\s+(.+)$/.exec(line);
+        if (m) {
+          return (
+            <div key={i} style={{ fontWeight: 700, color: "#93c5fd", marginTop: 12, marginBottom: 2, fontSize: m[1].length <= 2 ? 15 : 14 }}>
+              {m[2].trim()}
+            </div>
+          );
+        }
+        if (!line.trim()) return <div key={i}>&nbsp;</div>;
+        return <div key={i} style={{ whiteSpace: "pre-wrap" }}>{line}</div>;
+      })}
+    </div>
+  );
+}
+
 export default function App() {
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -138,6 +173,10 @@ export default function App() {
   const [domain, setDomain] = useState("auto");
   const [rounds, setRounds] = useState(10);
   const [roundMode, setRoundMode] = useState<"preset" | "custom">("preset");
+  // 修复（第二轮审计 P2-17）：引擎设置里的"默认轮数"旧版是死配置——
+  // rounds 硬编码初始 10，从不与设置同步，创建会话恒发显式 total_rounds，
+  // 改设置零效果。现：用户未手动改过轮数时跟随 default_rounds。
+  const [roundsTouched, setRoundsTouched] = useState(false);
   const [domains, setDomains] = useState<Array<{domain:string;name:string}>>([]);
 
   // ── 策略优化器 ──
@@ -157,6 +196,10 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
+  // 修复（第二轮审计 P2-16）：后端上传接口现显式返回 truncated 标志
+  // （提取上限 1M / 注入上限 100k 字符），旧版静默截断让用户以为全文
+  // 参与了推演。现以可见横幅告知。
+  const [uploadNotice, setUploadNotice] = useState("");
   const [preGoal, setPreGoal] = useState("");
   const [interventionText, setInterventionText] = useState("");
   const [sending, setSending] = useState(false);
@@ -171,6 +214,12 @@ export default function App() {
   const graphRef = useRef<any>(null);
   const causalGraphRef = useRef<any>(null);
   const sseSidRef = useRef<string | null>(null);
+  // 修复（F1）：持有当前活动的 EventSource，切换会话时可无条件关闭旧连接，
+  // 杜绝"旧 es 泄漏 + 跨会话状态污染"。
+  const esRef = useRef<EventSource | null>(null);
+  // 修复（F2）：按日志 id 去重——服务端重连时会重推全量日志（catch-up），
+  // 前端 append 不去重会导致日志爆炸。id 为 deduction_logs 自增主键，全局唯一。
+  const seenLogIdsRef = useRef<Set<number>>(new Set());
 
   const zoomGraph = (rf: React.RefObject<any>, factor: number) => {
     const fg = rf.current; if (!fg) return;
@@ -207,54 +256,66 @@ export default function App() {
   const [cfgMaxConcurrent, setCfgMaxConcurrent] = useState(2);
   const [cfgRetrieveTopK, setCfgRetrieveTopK] = useState(5);
   const [cfgSimilarity, setCfgSimilarity] = useState(0.4);
-  const [cfgSafetyNet, setCfgSafetyNet] = useState(true);
   const [cfgRecallBoost, setCfgRecallBoost] = useState(true);
    const [cfgEventHybrid, setCfgEventHybrid] = useState(true);
    const [cfgRetryPasses, setCfgRetryPasses] = useState(3);
    const [cfgFailThreshold, setCfgFailThreshold] = useState(0.75);
-   const [cfgChunkSize, setCfgChunkSize] = useState(1000);
+   const [cfgChunkSize, setCfgChunkSize] = useState(6000);
 
   // ── 模型类型甄别：嵌入模型关键词 ──
   const EMBED_MODEL_KW = ["embed", "embedding", "bge", "e5", "gte", "stella", "nomic", "jina"];
 
   const fetchConfig = useCallback(async (): Promise<boolean> => {
     try {
-      const [lr, er, pr] = await Promise.all([
+      const [lr, er, pr, eng] = await Promise.all([
         fetch(`${API_BASE}/config/llm`).then(r => r.ok ? r.json() : null),
         fetch(`${API_BASE}/config/embedding`).then(r => r.ok ? r.json() : null),
         fetch(`${API_BASE}/config/providers`).then(r => r.ok ? r.json() : null),
         fetch(`${API_BASE}/config/engine`).then(r => r.ok ? r.json() : null),
       ]);
-      if (lr) { setCfgLLMBase(lr.llm_base_url || ""); setCfgLLMKey(lr.llm_api_key || ""); setCfgLLMModel(lr.llm_model || ""); setCfgLLMProvider(lr.provider_slug || ""); setCfgLLMTemp(lr.llm_temperature || 0.3); }
+      if (lr) { setCfgLLMBase(lr.llm_base_url || ""); setCfgLLMKey(lr.llm_api_key || ""); setCfgLLMModel(lr.llm_model || ""); setCfgLLMProvider(lr.provider_slug || ""); setCfgLLMTemp(lr.llm_temperature ?? 0.3); }
       if (er) { setCfgEmbedBase(er.embedding_api_base || ""); setCfgEmbedKey(er.embedding_api_key || ""); setCfgEmbedModel(er.embedding_model_name || ""); setCfgEmbedProvider(er.provider_slug || ""); }
       if (pr) { setCfgProviders(pr.providers || []); }
-      const eng = await fetch(`${API_BASE}/config/engine`).then(r => r.ok ? r.json() : null);
       if (eng) {
         setCfgDefaultRounds(eng.default_rounds ?? 10); setCfgMaxAgents(eng.max_agents ?? 10000);
         setCfgCandidateCount(eng.candidate_count ?? 3); setCfgMaxConcurrent(eng.max_concurrent ?? 2);
         setCfgRetrieveTopK(eng.retrieve_top_k ?? 5); setCfgSimilarity(eng.similarity_threshold ?? 0.4);
-        setCfgSafetyNet(eng.intel_safety_net ?? true); setCfgRecallBoost(eng.recall_rel_boost ?? true);
+        setCfgRecallBoost(eng.recall_rel_boost ?? true);
         setCfgEventHybrid(eng.event_hybrid ?? true);
         setCfgRetryPasses(eng.retry_passes ?? 3); setCfgFailThreshold(eng.sim_fail_threshold ?? 0.75);
-        setCfgChunkSize(eng.chunk_size ?? 1000);
+        setCfgChunkSize(eng.chunk_size ?? 6000);
       }
       return !!(pr && (pr.providers || []).length);
     } catch { return false; }
   }, []);
 
   // 后端 exe 由 Tauri 启动需数秒就绪，挂载时轮询重试直到服务商加载成功。
+  // 修复（F3）：重试耗尽后不再静默放弃——显示可见横幅（含诊断日志路径 +
+  // 手动重试），避免"白屏无会话却无任何提示"的排查黑洞。
+  const [backendDown, setBackendDown] = useState(false);
+  const [pollNonce, setPollNonce] = useState(0);
   useEffect(() => {
     let cancelled = false;
     let attempts = 0;
+    setBackendDown(false);
     const tick = async () => {
       if (cancelled) return;
       const ok = await fetchConfig();
       attempts += 1;
-      if (!ok && attempts < 20 && !cancelled) setTimeout(tick, 1500);
+      if (ok) { setBackendDown(false); return; }
+      if (attempts < 20 && !cancelled) setTimeout(tick, 1500);
+      else if (!cancelled) setBackendDown(true);
     };
     tick();
     return () => { cancelled = true; };
-  }, [fetchConfig]);
+  }, [fetchConfig, pollNonce]);
+
+  // 修复（P2-17）：引擎设置"默认轮数"生效——用户未手动改过轮数时跟随设置值
+  useEffect(() => {
+    if (!roundsTouched && cfgDefaultRounds >= 1 && cfgDefaultRounds <= 100) {
+      setRounds(cfgDefaultRounds);
+    }
+  }, [cfgDefaultRounds, roundsTouched]);
 
   // 动态加载规则包领域列表（内置 + 自定义），解耦前端硬编码
   useEffect(() => { fetchDomains(); }, []);
@@ -308,32 +369,39 @@ export default function App() {
   const saveConfig = useCallback(async () => {
     setCfgSaving(true);
     try {
-      await fetch(`${API_BASE}/config/llm`, {
+      // 修复（P2 r.ok 群）：旧版三个 POST 均不检查响应状态，保存失败（4xx/5xx）
+      // 仍会关闭设置窗并静默回显旧值，用户误以为已保存。现逐项校验并上报。
+      const r1 = await fetch(`${API_BASE}/config/llm`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ llm_base_url: cfgLLMBase, llm_api_key: cfgLLMKey, llm_model: cfgLLMModel, provider_slug: cfgLLMProvider, llm_temperature: cfgLLMTemp }),
       });
-      await fetch(`${API_BASE}/config/embedding`, {
+      if (!r1.ok) throw new Error(`LLM 配置保存失败 (${r1.status}): ${(await r1.text()).slice(0, 200)}`);
+      const r2 = await fetch(`${API_BASE}/config/embedding`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ embedding_api_base: cfgEmbedBase, embedding_api_key: cfgEmbedKey, embedding_model_name: cfgEmbedModel, provider_slug: cfgEmbedProvider }),
       });
-      await fetch(`${API_BASE}/config/engine`, {
+      if (!r2.ok) throw new Error(`嵌入配置保存失败 (${r2.status}): ${(await r2.text()).slice(0, 200)}`);
+      const r3 = await fetch(`${API_BASE}/config/engine`, {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           default_rounds: cfgDefaultRounds, max_agents: cfgMaxAgents, candidate_count: cfgCandidateCount,
           llm_temperature: cfgLLMTemp, max_concurrent: cfgMaxConcurrent,
           retrieve_top_k: cfgRetrieveTopK, similarity_threshold: cfgSimilarity,
-          intel_safety_net: cfgSafetyNet, recall_rel_boost: cfgRecallBoost, event_hybrid: cfgEventHybrid,
+          recall_rel_boost: cfgRecallBoost, event_hybrid: cfgEventHybrid,
           retry_passes: cfgRetryPasses, sim_fail_threshold: cfgFailThreshold,
           chunk_size: cfgChunkSize,
         }),
       });
+      if (!r3.ok) throw new Error(`引擎配置保存失败 (${r3.status}): ${(await r3.text()).slice(0, 200)}`);
       await fetchConfig();
       setShowSettings(false);
-    } catch { /* ignore */ }
+    } catch (e: any) {
+      alert("配置保存失败: " + (e.message || "未知错误"));
+    }
     setCfgSaving(false);
   }, [cfgLLMBase, cfgLLMKey, cfgLLMModel, cfgLLMProvider, cfgLLMTemp, cfgEmbedBase, cfgEmbedKey, cfgEmbedModel, cfgEmbedProvider,
       cfgDefaultRounds, cfgMaxAgents, cfgCandidateCount, cfgMaxConcurrent, cfgRetrieveTopK, cfgSimilarity,
-      cfgSafetyNet, cfgRecallBoost, cfgEventHybrid,
+      cfgRecallBoost, cfgEventHybrid,
       cfgRetryPasses, cfgFailThreshold, cfgChunkSize, fetchConfig]);
 
   const fetchSessions = useCallback(async (): Promise<boolean> => {
@@ -345,6 +413,9 @@ export default function App() {
   }, []);
 
   // 冷启动时后端可能尚未就绪，轮询重试直到会话列表加载成功。
+  // 修复（第二轮审计 P2-9）：依赖加入 pollNonce——后端恢复横幅的"手动
+  // 重试"按钮只触发配置轮询重启，会话列表轮询早已耗尽 20 次退出，
+  // 用户点重试后会话列表仍空白。现同步重启。
   useEffect(() => {
     let cancelled = false;
     let attempts = 0;
@@ -356,27 +427,32 @@ export default function App() {
     };
     tick();
     return () => { cancelled = true; };
-  }, [fetchSessions]);
+  }, [fetchSessions, pollNonce]);
 
   const fetchGraph = useCallback(async (sessionId: string) => {
     try {
       const r = await fetch(`${API_BASE}/session/${sessionId}/graph`);
+      // 修复（第二轮审计 P2-6）：失败路径显式清空——旧版仅在 r.ok 时
+      // setState，后端 500 时界面保留上一会话的图谱（用户无法察觉的数据错位）
       if (r.ok) setGraphData(await r.json());
-    } catch { /* ignore */ }
+      else setGraphData(null);
+    } catch { setGraphData(null); }
   }, []);
 
   const fetchTimeline = useCallback(async (sessionId: string) => {
     try {
       const r = await fetch(`${API_BASE}/session/${sessionId}/timeline`);
       if (r.ok) setTimeline(await r.json());
-    } catch { /* ignore */ }
+      else setTimeline(null);
+    } catch { setTimeline(null); }
   }, []);
 
   const fetchCausal = useCallback(async (sessionId: string) => {
     try {
       const r = await fetch(`${API_BASE}/session/${sessionId}/causal`);
       if (r.ok) setCausal(await r.json());
-    } catch { /* ignore */ }
+      else setCausal(null);
+    } catch { setCausal(null); }
   }, []);
 
   const fetchTokens = useCallback(async (sessionId: string) => {
@@ -439,6 +515,15 @@ export default function App() {
   const selectSession = useCallback((id: string) => {
     setSelectedId(id);
     setMainTab("graph");
+    // 修复（第二轮审计 P2-6）：切换会话必须清理会话级状态——旧版不清
+    // snapshot/trendSnapshots/optReport，切到会话 B 后"态势"tab 仍渲染
+    // 会话 A 的轮次快照与趋势曲线（轮号/实体名均属 A），数据错位不可察觉。
+    setSnapshot(null);
+    setTrendSnapshots([]);
+    setOptReport(null);
+    setOptProgress(null);
+    setOptRunning(false);
+    setLogs([]);
     fetchGraph(id);
     fetchLogs(id);
     fetchReport(id);
@@ -456,14 +541,34 @@ export default function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title, source_material: sourceMaterial, config: { domain, total_rounds: rounds } }),
       });
-      if (r.ok) {
-        const data = await r.json();
-        setSelectedId(data.id);
-        setSessions(prev => [{ id: data.id, title: data.title, status: data.status, phase: "", entity_count: 0, relation_count: 0, agent_count: 0, current_round: 0, total_rounds: rounds, created_at: data.created_at }, ...prev]);
+      // 修复（第二轮审计 P2-18）：旧版仅 if(r.ok)，创建失败（400/500）
+      // 时按钮闪一下即恢复，无会话产生、无任何提示。
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
       }
-    } catch { /* ignore */ }
+      const data = await r.json();
+      setSelectedId(data.id);
+      setSessions(prev => [{ id: data.id, title: data.title, status: data.status, phase: "", entity_count: 0, relation_count: 0, agent_count: 0, current_round: 0, total_rounds: rounds, created_at: data.created_at }, ...prev]);
+      // 修复（第二轮审计 P1-2）：用户在创建页填写的"推演前愿景/目标"
+      // 旧版被静默丢弃（sendPreGoal 全文件无调用点，pre_goals 机制不可达，
+      // 优化器"回退会话 pre_goals"链路永远走不到）。现随创建串行提交。
+      if (preGoal.trim()) {
+        try {
+          await fetch(`${API_BASE}/session/${data.id}/pre-goal`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ content: preGoal.trim() }),
+          });
+          setPreGoal("");
+        } catch { /* 愿景提交失败不阻塞会话创建 */ }
+      }
+    } catch (err: any) {
+      alert("创建会话失败: " + (err.message || "未知错误"));
+    }
     setCreating(false);
-  }, [title, sourceMaterial, domain, rounds]);
+  }, [title, sourceMaterial, domain, rounds, preGoal]);
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -479,9 +584,20 @@ export default function App() {
       const fd = new FormData();
       fd.append("file", file);
       const r = await fetch(`${API_BASE}/upload`, { method: "POST", body: fd });
-      if (!r.ok) { const err = await r.text(); throw new Error(err); }
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
       const data = await r.json();
       setSourceMaterial(data.text_content);
+      // 修复（P2-16）：截断显式上报
+      if (data.truncated) {
+        const orig = Number(data.original_size) || 0;
+        setUploadNotice(`⚠ 文档内容过长（原文约 ${orig.toLocaleString()} 字符），仅前 10 万字符参与推演，后续内容不会被分析。`);
+      } else {
+        setUploadNotice("");
+      }
       const titleHint = file.name.replace(/\.[^.]+$/, "").slice(0, 40);
       if (!title.trim()) setTitle(titleHint);
     } catch (err: any) {
@@ -541,8 +657,20 @@ export default function App() {
     if (!window.confirm("确定删除该推演记录？将同时清除图谱、向量库与会话数据，且不可恢复。")) return;
     try {
       const r = await fetch(`${API_BASE}/session/${id}`, { method: "DELETE" });
-      if (!r.ok) throw new Error(await r.text());
-      if (selectedId === id) { setSelectedId(null); setGraphData(null); setLogs([]); setReport(null); }
+      // 修复（第二轮审计 P2-7）：错误体是 JSON（{"detail": "..."}），旧版把
+      // 原始 JSON 串整个弹给用户。现解析 detail 字段。
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
+      // 修复（P2-6/P2-7）：删除当前会话时同步清理会话级状态（含优化器
+      // 结果/进度与态势快照），避免切走后残留已删会话的数据。
+      if (selectedId === id) {
+        setSelectedId(null); setGraphData(null); setLogs([]); setReport(null);
+        setTimeline(null); setCausal(null); setSnapshot(null); setTrendSnapshots([]);
+        setOptReport(null); setOptProgress(null); setOptRunning(false);
+      }
       fetchSessions();
     } catch (err: any) {
       alert("删除失败: " + (err.message || "未知错误"));
@@ -563,6 +691,13 @@ export default function App() {
   const pollOptimize = useCallback((id: string) => {
     if (optPollRef.current) window.clearInterval(optPollRef.current);
     optPollRef.current = window.setInterval(async () => {
+      // 修复（第二轮审计 P2-10）：用户已切换到其它会话——停止以旧
+      // session_id 轮询（旧版 interval 继续跑，完成时把旧会话日志灌进
+      // 当前日志面板）。切回优化中的会话时由下方恢复 effect 重启轮询。
+      if (selectedIdRef.current !== id) {
+        if (optPollRef.current) { window.clearInterval(optPollRef.current); optPollRef.current = null; }
+        return;
+      }
       try {
         const r = await fetch(`${API_BASE}/session/${id}/optimize/result`);
         if (!r.ok) return;
@@ -578,6 +713,38 @@ export default function App() {
       } catch { /* ignore */ }
     }, 2000);
   }, [fetchSessions, fetchLogs]);
+
+  // selectedId 同步 ref：供 pollOptimize 等回调感知"当前会话已切换"
+  const selectedIdRef = useRef<string | null>(null);
+  useEffect(() => { selectedIdRef.current = selectedId; }, [selectedId]);
+
+  // 修复（P2-10）：组件卸载时清理优化轮询 interval
+  useEffect(() => () => {
+    if (optPollRef.current) { window.clearInterval(optPollRef.current); optPollRef.current = null; }
+  }, []);
+
+  // 修复（P2-10）：切回正在优化的会话时恢复轮询（配合切走即清理）。
+  // 切换会话时一次性查询后端该会话是否仍有优化任务在跑（含页面刷新后
+  // 恢复的场景），有则重置进度显示并重启轮询。
+  useEffect(() => {
+    if (!selectedId) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await fetch(`${API_BASE}/session/${selectedId}/optimize/result`);
+        if (cancelled || !r.ok) return;
+        const d = await r.json();
+        if (cancelled || selectedIdRef.current !== selectedId) return;
+        if (d.running) {
+          setOptProgress(d.progress || null);
+          if (d.report && Object.keys(d.report).length) setOptReport(d.report);
+          setOptRunning(true);
+          pollOptimize(selectedId);
+        }
+      } catch { /* ignore */ }
+    })();
+    return () => { cancelled = true; };
+  }, [selectedId, pollOptimize]);
 
   const startOptimize = useCallback(async () => {
     if (!selectedId) return;
@@ -607,17 +774,9 @@ export default function App() {
     try { await fetch(`${API_BASE}/session/${selectedId}/optimize/cancel`, { method: "POST" }); } catch { /* ignore */ }
   }, [selectedId]);
 
-  const sendPreGoal = useCallback(async () => {
-    if (!selectedId || !preGoal.trim()) return;
-    try {
-      await fetch(`${API_BASE}/session/${selectedId}/pre-goal`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content: preGoal }),
-      });
-      setPreGoal("");
-    } catch { /* ignore */ }
-  }, [selectedId, preGoal]);
+  // 修复（第二轮审计 P1-2）：sendPreGoal 旧版全文件无调用点（死代码），
+  // 创建页填写的"推演前愿景/目标"被静默丢弃。现已在 handleCreate 中
+  // 随会话创建串行提交（见 handleCreate），此函数移除。
 
   const sendIntervention = useCallback(async () => {
     if (!selectedId || !interventionText.trim()) return;
@@ -652,17 +811,46 @@ export default function App() {
   }, [selectedId, ovAction, ovIntensity, ovTarget, ovRounds, fetchLogs]);
 
   // SSE auto-refresh logs, graph, timeline during ALL running phases
+  // 修复（F1/F2）：
+  //  - esRef 持有活动连接，切换会话无条件关闭旧 es（修 F1：泄漏 + 跨会话污染 + 双连接）
+  //  - 日志按 id 去重（修 F2：服务端重连重推全量日志导致的日志爆炸）
+  //  - 依赖 selectedStatus 而非整个 sessions（避免每次 sessions 更新都重跑 effect 闪断连接）
+  //  - onmessage 用 isCurrent() 校验，丢弃旧连接的残留消息
+  //  - onerror 有限退避重连，仅当会话仍运行且仍被选中时才重连
+  const selectedStatus = sessions.find(s => s.id === selectedId)?.status;
   useEffect(() => {
-    if (!selectedId) return;
-    const selected = sessions.find(s => s.id === selectedId);
-    if (!selected) return;
-    const runningSet = new Set(["ontology_running","graph_running","agents_running","simulating","reporting","optimizing"]);
-    if (!runningSet.has(selected.status)) { sseSidRef.current = null; return; }
-    if (sseSidRef.current === selectedId) return; // already connected
+    // 复用模块级 RUNNING_SET（内容与旧内联列表一致，避免两处漂移）
+    const shouldRun = !!selectedId && !!selectedStatus && RUNNING_SET.has(selectedStatus);
+
+    // 目标会话不再运行（或已删除/未选中）→ 关闭连接
+    if (!shouldRun) {
+      if (esRef.current) { esRef.current.close(); esRef.current = null; }
+      sseSidRef.current = null;
+      return;
+    }
+
+    // 已连接此会话 → 保持存活（重渲染不重连，避免日志重推）
+    if (sseSidRef.current === selectedId && esRef.current) return;
+
+    // 切换会话或新连接 → 先无条件关闭旧连接（修 F1）
+    if (esRef.current) { esRef.current.close(); esRef.current = null; }
+    seenLogIdsRef.current = new Set();   // 切换会话重置去重集
     sseSidRef.current = selectedId;
     const es = new EventSource(`${API_BASE}/session/${selectedId}/stream`);
+    esRef.current = es;
+
+    // 校验：仅当本 es 仍是该会话的活动连接时才处理消息（防跨会话污染）
+    const isCurrent = () => sseSidRef.current === selectedId && esRef.current === es;
+
     es.onmessage = (ev: MessageEvent) => {
-      if (ev.data === "[DONE]") { es.close(); sseSidRef.current = null; fetchSessions(); fetchGraph(selectedId); fetchReport(selectedId); fetchTimeline(selectedId); fetchCausal(selectedId); fetchTokens(selectedId); return; }
+      if (!isCurrent()) return;
+      if (ev.data === "[DONE]") {
+        es.close();
+        if (esRef.current === es) esRef.current = null;
+        if (sseSidRef.current === selectedId) sseSidRef.current = null;
+        fetchSessions(); fetchGraph(selectedId); fetchReport(selectedId); fetchTimeline(selectedId); fetchCausal(selectedId); fetchTokens(selectedId);
+        return;
+      }
       try {
         const d = JSON.parse(ev.data);
         if (d.type === "round") {
@@ -685,14 +873,48 @@ export default function App() {
         } else if (d.type === "error") {
           // ignore
         } else {
-                setLogs(prev => [...prev, { phase: d.phase || "", message: d.message || "", timestamp: d.timestamp || "" }]);
+          // 日志条目：按 id 去重（修 F2 日志爆炸）
+          const lid = d.id;
+          if (lid != null) {
+            if (seenLogIdsRef.current.has(lid)) return;
+            seenLogIdsRef.current.add(lid);
+          }
+          setLogs(prev => [...prev, { phase: d.phase || "", message: d.message || "", timestamp: d.timestamp || "" }]);
           if (logsRef.current) logsRef.current.scrollTop = logsRef.current.scrollHeight;
         }
       } catch { /* ignore */ }
     };
-    es.onerror = () => { es.close(); sseSidRef.current = null; fetchSessions(); };
-    return () => { if (sseSidRef.current !== selectedId) es.close(); };  // do NOT clear sseSidRef here; session still connected
-  }, [selectedId, sessions]);
+
+    // 有限退避重连（修 F2）：不立即 close（保留 EventSource 语义），但连续失败
+    // 过多且会话本应仍运行时，放弃重连并回到轮询兜底，避免对已死后端无限重试。
+    let retryCount = 0;
+    es.onerror = () => {
+      if (!isCurrent()) { es.close(); return; }
+      retryCount++;
+      if (retryCount > 8) {
+        es.close();
+        if (esRef.current === es) esRef.current = null;
+        sseSidRef.current = null;
+        fetchSessions();   // 交回 sessions 轮询/手动刷新兜底
+        return;
+      }
+      // 其余情况交给 EventSource 自动重连（浏览器内建退避）；重推的日志由去重集吸收。
+      fetchSessions();
+    };
+
+    // 注意：本 effect 不返回关闭型 cleanup——连接生命周期完全由上面的分支 +
+    // esRef 管理（状态在运行态间切换时保持连接，避免日志重推）。组件卸载由
+    // 下方专用 cleanup effect 负责关闭。
+  }, [selectedId, selectedStatus]);
+
+  // 卸载兜底：组件销毁时关闭活动 SSE 连接（含 StrictMode 双调用场景）
+  useEffect(() => {
+    return () => {
+      if (esRef.current) { esRef.current.close(); esRef.current = null; }
+      sseSidRef.current = null;
+      seenLogIdsRef.current = new Set();
+    };
+  }, []);
 
   // Token 统计：前 3 次每 10 秒拉取，之后每 2 分钟
   useEffect(() => {
@@ -724,6 +946,14 @@ export default function App() {
 
   return (
     <div className="grid h-full overflow-hidden" style={{ gridTemplateColumns: "320px 1fr" }}>
+      {/* 修复（F3）：后端不可达时的全局可见提示（轮询 20 次失败后出现） */}
+      {backendDown && (
+        <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 9999, background: "#7f1d1d", color: "#fecaca", padding: "10px 16px", fontSize: 13, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #b91c1c" }}>
+          <span>⚠ 无法连接后端服务（127.0.0.1:8000），会话列表不可用。</span>
+          <span style={{ color: "#fca5a5", fontSize: 12 }}>诊断日志：%LOCALAPPDATA%\StrategyForge\logs\launcher.log</span>
+          <button onClick={() => setPollNonce(n => n + 1)} style={{ marginLeft: "auto", background: "#b91c1c", color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", cursor: "pointer", fontSize: 12, flexShrink: 0 }}>重试</button>
+        </div>
+      )}
       {/* ── Left Panel: Sessions ── */}
       <div className="border-r-2 border-border-bold overflow-auto p-6">
         <h3 className="flex justify-between items-center mb-4 text-base font-bold text-text-bright">
@@ -738,11 +968,17 @@ export default function App() {
             value={title}
             onChange={e => setTitle(e.target.value)}
           />
+          {/* 修复（P2-16）：上传截断告警横幅 */}
+          {uploadNotice && (
+            <div className="text-[12px] mb-2 px-2.5 py-1.5 rounded-md" style={{ background: "#422006", color: "#fde68a", border: "1px solid #a16207" }}>
+              {uploadNotice}
+            </div>
+          )}
           <textarea
             className="h-[100px] text-[13px] mb-2 w-full bg-bg-input text-text border border-border rounded-md p-2 resize-y"
             placeholder="粘贴种子材料（或点击上传文档）"
             value={sourceMaterial}
-            onChange={e => setSourceMaterial(e.target.value)}
+            onChange={e => { setSourceMaterial(e.target.value); if (uploadNotice) setUploadNotice(""); }}
           />
           <textarea
             className="h-12 text-[13px] mb-2 w-full bg-bg-input text-text border border-border rounded-md p-2 resize-y"
@@ -755,6 +991,7 @@ export default function App() {
               value={roundMode === "preset" ? String(rounds) : "custom"}
               onChange={e => {
                 const v = e.target.value;
+                setRoundsTouched(true);
                 if (v === "custom") { setRoundMode("custom"); return; }
                 setRoundMode("preset");
                 setRounds(parseInt(v));
@@ -776,7 +1013,7 @@ export default function App() {
                 type="number"
                 min={1} max={100}
                 value={rounds}
-                onChange={e => { const v = parseInt(e.target.value); if (v >= 1 && v <= 100) setRounds(v); }}
+                onChange={e => { const v = parseInt(e.target.value); if (v >= 1 && v <= 100) { setRoundsTouched(true); setRounds(v); } }}
                 style={{ width: 70, height: 32, background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, fontSize: 13, textAlign: "center" }}
                 title="手动输入 1-100 轮"
               />
@@ -893,7 +1130,10 @@ export default function App() {
           </div>
         )}
         {sessions.map(s => {
-          const running = ["ontology_running", "graph_running", "agents_running", "simulating", "reporting"].includes(s.status);
+          // 修复（第二轮审计 P2-7）：旧版硬编码列表漏 "optimizing"——
+          // 优化中的会话删除按钮可点，后端任务在行被删后继续跑成孤儿。
+          // 复用模块级 RUNNING_SET（含 optimizing）。
+          const running = RUNNING_SET.has(s.status);
           return (
             <div
               key={s.id}
@@ -919,6 +1159,13 @@ export default function App() {
                 {s.agent_count > 0 && <span className="text-xs text-muted-weak">{s.agent_count} 智能体</span>}
                 {s.current_round > 0 && <span className="text-xs text-muted-weak">{s.current_round}/{s.total_rounds} 轮</span>}
               </div>
+              {/* 修复（P2-7）：失败会话在列表直接显示错误原因，用户无需点进
+                  会话才发现失败（旧版只有状态徽章"失败"，根因不可见） */}
+              {s.status === "failed" && s.error && (
+                <div className="text-[11px] mt-1 overflow-hidden text-ellipsis whitespace-nowrap" style={{ color: "#fca5a5" }} title={s.error}>
+                  ⚠ {s.error}
+                </div>
+              )}
               <div className="text-[11px] text-muted-weak/80 mt-1">{(s.created_at || "").slice(0, 19).replace("T", " ")}</div>
             </div>
           );
@@ -971,12 +1218,25 @@ export default function App() {
                       停止推演
                     </button>
                   </>
-                ) : selected?.status === "paused" ? (
+                ) : selected?.status === "paused" ||
+                  // 修复（第二轮审计）：failed 会话若有进度（已跑过轮次或
+                  // 已建智能体），提供「继续推演」断点恢复——后端异常路径
+                  // 已保存进度快照且 resume 支持 failed 状态，旧版只能整段
+                  // 重跑，LLM 瞬时故障的代价被放大到全量 token
+                  (selected?.status === "failed" &&
+                   ((selected.current_round || 0) > 0 || (selected.agent_count || 0) > 0)) ? (
                   <button
                     className="btnSmall"
                     style={{ marginRight: 6, background: "#16a34a", color: "#fff", border: "none" }}
-                    onClick={handleStart}
+                    // 修复（第二轮审计 P2-9）：暂停会话的"继续推演"旧版调
+                    // handleStart（POST /start）——/start 是全新启动语义，
+                    // 对 paused 会话要么被后端守卫拒绝、要么绕过快照恢复
+                    // 从头重跑。应走 /resume（断点恢复）。
+                    onClick={handleResume}
                     disabled={loading}
+                    title={selected?.status === "failed"
+                      ? "从失败点恢复推演（需先确保 LLM 服务可用）"
+                      : undefined}
                   >
                     继续推演
                   </button>
@@ -1060,15 +1320,37 @@ export default function App() {
                 <div style={{ padding: 16, color: "#cbd5e1", fontSize: 14, overflowY: "auto" }}>
                   {report ? (
                     <>
+                      {/* ── 客观裁决（修复 P1-6：规则包阈值确定性判定，显著展示） ── */}
+                      {report.verdict && (
+                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${(report.verdict.winners || []).length ? "#22c55e" : "#64748b"}` }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#94a3b8", marginBottom: 8 }}>⚖️ 客观裁决（按规则包阈值判定，非 LLM 叙述）</div>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                            {(report.verdict.winners || []).map((w: string) => (
+                              <span key={`w-${w}`} style={{ background: "#052e16", color: "#4ade80", border: "1px solid #16a34a", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 达标</span>
+                            ))}
+                            {(report.verdict.winners || []).length === 0 && (
+                              <span style={{ background: "#1e293b", color: "#94a3b8", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>无实体达成胜利条件</span>
+                            )}
+                            {(report.verdict.eliminated || []).map((w: string) => (
+                              <span key={`e-${w}`} style={{ background: "#450a0a", color: "#fca5a5", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>✘ {w} 已淘汰</span>
+                            ))}
+                            {(report.verdict.not_met || []).map((w: string) => (
+                              <span key={`n-${w}`} style={{ background: "#1e293b", color: "#cbd5e1", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>— {w} 未达标</span>
+                            ))}
+                          </div>
+                          <div style={{ fontSize: 12, color: "#64748b" }}>
+                            胜利条件：{report.verdict.threshold_desc || "—"}（{report.verdict.logic_desc || "—"}）
+                          </div>
+                        </div>
+                      )}
+
                       {/* ── 推演叙事报告 ── */}
                       {report.summary && (
                         <div style={{ marginBottom: 24, background: "#0f172a", borderRadius: 8, padding: 16, borderLeft: "3px solid #3b82f6" }}>
                           <div style={{ fontSize: 15, fontWeight: 700, color: "#60a5fa", marginBottom: 12 }}>
                             {report.quantified ? "📋 推演报告" : "📖 故事叙事"}
                           </div>
-                          <div style={{ lineHeight: 2, whiteSpace: "pre-wrap", color: "#e2e8f0" }}>
-                            {report.summary}
-                          </div>
+                          {renderReportBody(report.summary)}
                         </div>
                       )}
 
@@ -1180,15 +1462,15 @@ export default function App() {
                             <summary style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", cursor: "pointer", borderLeft: "3px solid #60a5fa", paddingLeft: 8, marginBottom: 6 }}>
                               结论
                             </summary>
-                            <div style={{ marginBottom: 12, lineHeight: 1.8, whiteSpace: "pre-wrap" }}>
-                              {report.conclusion}
+                            <div style={{ marginBottom: 12, lineHeight: 1.8 }}>
+                              {renderReportBody(report.conclusion)}
                             </div>
                           </details>
                         ) : (
                           <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: "3px solid #60a5fa" }}>
                             <div style={{ fontSize: 14, fontWeight: 700, color: "#60a5fa", marginBottom: 10 }}>📌 故事收束</div>
-                            <div style={{ lineHeight: 1.8, whiteSpace: "pre-wrap", color: "#e2e8f0", fontSize: 13 }}>
-                              {report.conclusion}
+                            <div style={{ fontSize: 13 }}>
+                              {renderReportBody(report.conclusion)}
                             </div>
                           </div>
                         )
@@ -1974,10 +2256,7 @@ export default function App() {
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#64748b" }}>— LanceDB 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>关系增强 <span style={{ color: "#64748b" }}>— Kuzu 邻居增强检索</span><Toggle checked={cfgRecallBoost} onChange={setCfgRecallBoost} /></label>
                 <label style={lbl}>分块大小: {cfgChunkSize} <span style={{ color: "#64748b" }}>— 语义分块上限（影响嵌入精度，默认1000）</span></label>
-                <input style={inp} type="number" min={256} max={2048} step={64} value={cfgChunkSize} onChange={e => setCfgChunkSize(Math.max(256, Number(e.target.value) || 1000))} />
-
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#94a3b8", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>实体</div>
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>安全网 <span style={{ color: "#64748b" }}>— 过滤非独立决策实体（仅量化模式有效）</span><Toggle checked={cfgSafetyNet} onChange={setCfgSafetyNet} /></label>
+                <input style={inp} type="number" min={256} max={65536} step={64} value={cfgChunkSize} onChange={e => setCfgChunkSize(Math.min(65536, Math.max(256, Number(e.target.value) || 6000)))} />
               </>
             )}
 

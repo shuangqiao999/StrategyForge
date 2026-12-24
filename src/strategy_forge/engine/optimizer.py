@@ -19,6 +19,7 @@ import logging
 import math
 import random
 import statistics
+import zlib
 from dataclasses import dataclass
 from string import Template
 from typing import Any, Callable
@@ -42,6 +43,8 @@ class RunResult:
     temperature: float
     outcome: SimulationOutcome
     action_count: int
+    # 场景索引（P2 修复：同名场景区分依据；-1 = 未知/旧结果，_analyze 按展示名回退分组）
+    scenario_index: int = -1
 
 
 _EVAL_PROMPT = """你是推演结果评估专家。请依据“目标条件”评估本次推演结局，并量化打分。
@@ -73,6 +76,45 @@ _EVAL_PROMPT = """你是推演结果评估专家。请依据“目标条件”�
 - win_score 仅反映距离目标的客观差距，不因\"努力了\"而加分
 - cost 反映阈值约束指标的平均损耗比例，品牌腰斩对应高 cost
 """
+
+
+def _match_ref_two_pass(ref: str, candidates: list[tuple[str, Any]]) -> Any:
+    """两遍名称匹配：精确优先，其次子串模糊。_own_entity_id / _judge_quantified 共用。
+
+    candidates 为 (name, payload) 列表。规则：
+    - 第一遍全量精确匹配（nm == ref）；
+    - 无精确命中才退回子串模糊匹配（ref 须 ≥2 字；空名候选跳过——
+      `"" in ref` 恒真，旧版单遍 first-match 会让空名或排在前面的模糊命中
+      抢走真正的目标）。
+    返回第一个命中的 payload；未命中返回 None。
+    """
+    ref = (ref or "").strip()
+    if not ref:
+        return None
+    # 第一遍：精确匹配优先
+    for nm, payload in candidates:
+        if nm == ref:
+            return payload
+    # 第二遍：子串模糊匹配（仅当无精确命中；空名跳过）
+    if len(ref) >= 2:
+        for nm, payload in candidates:
+            if nm and (ref in nm or nm in ref):
+                return payload
+    return None
+
+
+def _own_entity_id(agents: list[Any], sc: dict[str, Any]) -> str:
+    """解析场景 win_target.entity_ref → agent entity_id（模块级，便于单元测试）。
+
+    修复（P3）：旧版单遍 first-match——`ref in nm or nm in ref` 子串匹配会让
+    排在前面的模糊命中抢走本该精确命中的实体（如 ref="美国" 先遇到"美国驻X
+    代表"就返回它，真正的"美国"agent 在其后永不匹配）。现改两遍：先全量精确
+    匹配（nm == ref），无精确命中才退回子串模糊匹配（ref 须 ≥2 字）。
+    未指定/未命中返回空串。模糊遍跳过空名（与 _judge_quantified 口径统一）。
+    """
+    ref = ((sc.get("win_target") or {}).get("entity_ref") or "").strip()
+    candidates = [(getattr(a, "name", "") or "", getattr(a, "entity_id", "")) for a in agents]
+    return _match_ref_two_pass(ref, candidates) or ""
 
 
 class StrategyOptimizer:
@@ -113,6 +155,9 @@ class StrategyOptimizer:
             raise RuntimeError("种子材料为空，无法进行推演优化")
         total_rounds = session.total_rounds or _reg.default_rounds
         max_concurrent = max_concurrent or _reg.max_concurrent
+        # 确定性种子基：同一 session 的蒙特卡洛种子可跨重启复现
+        # （旧版用未播种的全局 random → 同方案两次优化胜率统计完全不同）
+        base_seed = zlib.crc32(session_id.encode("utf-8")) % (2**31)
 
         # ── 1. 复用主会话基线（实体/图谱/智能体已由正常推演流程构建并经过 sorter 过滤）──
         olog("优化器启动：复用主会话基线...")
@@ -184,8 +229,24 @@ class StrategyOptimizer:
                 else:
                     rule_engine = RuleEngine.from_domain(domain)
             if rule_engine is not None:
+                # 复用主会话已提取的种子指标（orchestrator 写入 config_json.seed_metrics），
+                # 使优化器基线与主推演起点一致——旧版用规则包默认值，初始优劣势
+                # 与主会话脱节，方案对比在错误的起跑线上进行
+                from .orchestrator import match_seed_metrics
+                _seed_metrics = cfg.get("seed_metrics", {}) or {}
+                _matched_seed, _unmatched, _missing = match_seed_metrics(
+                    _seed_metrics, [a.name for a in agents])
+                if _matched_seed:
+                    olog(f"基线种子指标: {len(_matched_seed)}/{len(agents)} 个实体复用主会话提取结果")
                 for a in agents:
-                    base_states[a.entity_id] = rule_engine.init_state(a.entity_id, a.name)
+                    st = rule_engine.init_state(a.entity_id, a.name)
+                    for m, v in (_matched_seed.get(a.name, {}) or {}).items():
+                        if m in st.metrics:
+                            try:
+                                st.metrics[m] = max(0.0, min(100.0, float(v)))
+                            except (TypeError, ValueError):
+                                pass
+                    base_states[a.entity_id] = st
                 olog(f"量化模式: 领域={rule_engine.domain}，{len(base_states)} 个量化实体，胜负由数值阈值判定")
         except Exception as e:
             logger.warning("[Optimizer] 量化初始化失败，回退 LLM 评估: %s", e)
@@ -201,22 +262,42 @@ class StrategyOptimizer:
         done = 0
         best_win = 0.0
 
-        async def one_run(sc: dict[str, str], i: int) -> RunResult | None:
+        async def one_run(sc_idx: int, sc: dict[str, str], i: int) -> RunResult | None:
             nonlocal done, best_win
             if cancel_event is not None and cancel_event.is_set():
                 return None
-            seed = random.randint(1, 10_000_000)
-            temp = round(random.uniform(0.3, 0.7), 2)  # 温度抖动，增加结局多样性
+            # 确定性种子：crc32(base_seed + 方案名 + directive 哈希 + 迭代号)——同
+            # session 同方案的蒙特卡洛可跨重启复现；温度抖动保留（增加结局多样性）
+            # 但由同一种子导出。
+            # P2 修复：种子键加入 directive 哈希——旧版只含方案名+迭代号，两个
+            # 同名不同 directive 的方案会得到完全相同的种子（全部 run 同结局），
+            # 方案对比失去意义。
+            directive = str(sc.get("directive", "") or "").strip()
+            dhash = zlib.crc32(directive.encode("utf-8"))
+            seed = zlib.crc32(f"{base_seed}:{sc.get('name', '')}:{dhash}:{i}".encode("utf-8")) % (2**31)
+            temp = round(random.Random(seed).uniform(0.3, 0.7), 2)
             async with sem:
                 if cancel_event is not None and cancel_event.is_set():
                     return None
+                # directive 注入范围：场景带 entity_ref（己方）时只注入己方实体——
+                # 旧版经 pre_goals 全局注入，对手智能体也"知晓"策略，方案对比被污染
+                own_eid = _own_entity_id(agents, sc)
+                if directive and own_eid:
+                    run_pre_goals: list[str] = []
+                    run_goals_by = {own_eid: [directive]}
+                else:
+                    run_pre_goals = [directive] if directive else []
+                    run_goals_by = {}
+                # agent 深拷贝隔离：反思/人格演化会改写 agent.system_prompt_extra，
+                # 旧版 M×N 次并发模拟共享同一批 agent 对象 → 跨 run 策略污染
+                agents_copy = copy.deepcopy(agents)
                 if rule_engine is not None:
                     # 量化模式：深拷贝基线状态隔离 → 数值阈值客观判胜负
                     states_copy = {eid: copy.deepcopy(st) for eid, st in base_states.items()}
                     sim = SimulationEngine(
-                        agents=agents, graph=graph, total_rounds=total_rounds,
+                        agents=agents_copy, graph=graph, total_rounds=total_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
-                        pre_goals=[sc["directive"]] if sc.get("directive") else [],
+                        pre_goals=run_pre_goals, per_agent_goals=run_goals_by,
                         seed=seed, temperature=temp, persist_events=False, max_concurrent=None,
                         rule_engine=rule_engine, states=states_copy, enable_narrate=False,
                         enable_multi_action=enable_multi_action, max_actions=max_actions,
@@ -230,9 +311,9 @@ class StrategyOptimizer:
                     outcome = self._judge_quantified(rule_engine, states_copy, sc)
                 else:
                     sim = SimulationEngine(
-                        agents=agents, graph=graph, total_rounds=total_rounds,
+                        agents=agents_copy, graph=graph, total_rounds=total_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
-                        pre_goals=[sc["directive"]] if sc.get("directive") else [],
+                        pre_goals=run_pre_goals, per_agent_goals=run_goals_by,
                         seed=seed, temperature=temp, persist_events=False, max_concurrent=None,
                     )
                     actions = []
@@ -256,20 +337,23 @@ class StrategyOptimizer:
             return RunResult(
                 scenario=sc.get("name", "方案"), iteration=i, seed=seed,
                 temperature=temp, outcome=outcome, action_count=len(actions),
+                scenario_index=sc_idx,
             )
 
         tasks = []
-        for sc in scenarios:
+        for sc_idx, sc in enumerate(scenarios):
             for i in range(iterations):
                 if cancel_event is not None and cancel_event.is_set():
                     break
-                tasks.append(asyncio.create_task(one_run(sc, i)))
+                tasks.append(asyncio.create_task(one_run(sc_idx, sc, i)))
 
         gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        failed_runs = 0
         for g in gathered:
             if isinstance(g, RunResult):
                 results.append(g)
             elif isinstance(g, Exception):
+                failed_runs += 1  # 失败 run 显式计数（旧版静默剔除，幸存者偏差不可见）
                 logger.warning("[Optimizer] run failed: %s", g)
 
         cancelled = bool(cancel_event is not None and cancel_event.is_set())
@@ -280,9 +364,15 @@ class StrategyOptimizer:
         report["completed_runs"] = len(results)
         report["total_runs"] = total
         report["iterations"] = iterations
+        report["failed_runs"] = failed_runs
+        _eval_failed = sum(1 for r in results if r.outcome.rationale == "评估失败，取中值")
+        if _eval_failed:
+            report["eval_failed_runs"] = _eval_failed  # LLM 评估失败取中值的 run 数（稀释统计显著性）
         olog(
             ("优化已取消，" if cancelled else "优化完成，")
             + f"有效结果 {len(results)}/{total}"
+            + (f"，失败 {failed_runs} 次（未计入胜率但已报告）" if failed_runs else "")
+            + (f"，评估失败取中值 {_eval_failed} 次" if _eval_failed else "")
             + (f"，推荐方案：{report['recommended']['name']}" if report.get("recommended") else "")
         )
 
@@ -291,14 +381,20 @@ class StrategyOptimizer:
             try:
                 import json
                 rec_name = report["recommended"]["name"]
-                rec_sc = next((s for s in scenarios if s.get("name") == rec_name), None)
+                # 按场景索引定位（同名场景不混淆）；旧结果无索引时按名回退
+                rec_idx = report["recommended"].get("index", -1)
+                rec_sc = scenarios[rec_idx] if 0 <= rec_idx < len(scenarios) else \
+                    next((s for s in scenarios if s.get("name") == rec_name), None)
                 if rec_sc is not None:
                     olog(f"为推荐方案「{rec_name}」生成代表性推演报告（报告/时间线/因果页）...")
                     rep_states = {eid: copy.deepcopy(st) for eid, st in base_states.items()}
+                    _rec_directive = str(rec_sc.get("directive", "") or "").strip()
+                    _rec_own = _own_entity_id(agents, rec_sc)
                     rep_sim = SimulationEngine(
-                        agents=agents, graph=graph, total_rounds=total_rounds,
+                        agents=copy.deepcopy(agents), graph=graph, total_rounds=total_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
-                        pre_goals=[rec_sc["directive"]] if rec_sc.get("directive") else [],
+                        pre_goals=[] if (_rec_directive and _rec_own) else ([_rec_directive] if _rec_directive else []),
+                        per_agent_goals={_rec_own: [_rec_directive]} if (_rec_directive and _rec_own) else {},
                         seed=20240101, temperature=0.6, persist_events=True, max_concurrent=None,
                         rule_engine=rule_engine, states=rep_states, enable_narrate=False,
                         enable_multi_action=enable_multi_action, max_actions=max_actions,
@@ -307,11 +403,19 @@ class StrategyOptimizer:
                     rep_rounds = []
                     for rnd in range(1, total_rounds + 1):
                         rep_rounds.append(await rep_sim.run_round(rnd))
-                    from strategy_forge.engine.reporter import generate_report
+                    from strategy_forge.engine.reporter import generate_report, compute_objective_verdict
                     session.current_round = total_rounds
+                    # 修复（E6）：代表性报告同样注入客观裁决，避免"方案评分用
+                    # judge()、报告结论靠 LLM 自由发挥"的口径分裂
+                    _rep_verdict = None
+                    try:
+                        _rep_verdict = compute_objective_verdict(rule_engine, rep_states)
+                    except Exception:
+                        pass
                     rep = await generate_report(
                         session=session, graph=graph, rounds=rep_rounds,
-                        log_fn=lambda _p, _m: None, preprocessor=None)
+                        log_fn=lambda _p, _m: None, preprocessor=None,
+                        verdict=_rep_verdict)
                     payload = {
                         "summary": rep.summary,
                         "key_events": rep.key_events,
@@ -327,6 +431,8 @@ class StrategyOptimizer:
                             for eid, st in rep_states.items()
                         },
                     }
+                    if _rep_verdict:
+                        payload["verdict"] = _rep_verdict
                     self.engine.session_store.update(
                         session_id, report_json=json.dumps(payload, ensure_ascii=False))
                     olog("代表性推演报告已生成")
@@ -343,15 +449,20 @@ class StrategyOptimizer:
         未指定时，使用规则包 elimination.weights（若存在）做加权平均健康度，
         无 weights 时回退等权平均。
         """
-        win_target = scenario.get("win_target") or {}
+        win_target = dict(scenario.get("win_target") or {})
         ref = (win_target.get("entity_ref") or "").strip()
+        # 场景未定义目标指标时，回退规则包缺省 win_targets（否则 judge 退化为全指标平均）
+        if ref and not win_target.get("metrics"):
+            pack_wt = rule_engine.pack.get("win_targets") or {}
+            if pack_wt.get("metrics"):
+                win_target = dict(pack_wt)
         target_state = None
         if ref:
-            for st in states.values():
-                nm = getattr(st, "name", "")
-                if nm == ref or (len(ref) >= 2 and (ref in nm or nm in ref)):
-                    target_state = st
-                    break
+            # P2 修复：复用 _own_entity_id 的两遍匹配口径（精确优先、空名跳过）。
+            # 旧版单遍 first-match 且 `nm in ref` 未防 nm=""——states 里任何空名
+            # 实体会让 `"" in ref` 恒真，抢走所有模糊匹配。
+            target_state = _match_ref_two_pass(
+                ref, [(getattr(st, "name", "") or "", st) for st in states.values()])
         if target_state is not None:
             j = rule_engine.judge(target_state, win_target)
             detail = ", ".join(f"{k}={v:.0f}" for k, v in target_state.metrics.items())
@@ -375,7 +486,10 @@ class StrategyOptimizer:
                 val = st.metrics.get(m, 0.0)
                 total_weighted += val * w
                 total_weight += w
-        avg_weighted = (total_weighted / max(1, total_weight)) / 100.0 if total_weight > 0 else 0.0
+        # P2 修复：旧版 max(1, total_weight) 在权重和 <1 时把分母抬到 1 →
+        # 加权健康度被系统性低估（如权重和 0.4 时分母虚大 2.5 倍，cost 虚高）。
+        # total_weight > 0 已由三元守卫保证，直接除。
+        avg_weighted = (total_weighted / total_weight) / 100.0 if total_weight > 0 else 0.0
         cost = round(1.0 - avg_weighted, 4)
         return SimulationOutcome(success=win_score >= 0.5, win_score=win_score,
                                  cost=cost, rationale=f"存活 {alive}/{n}，加权健康度 {avg_weighted:.0%}")
@@ -419,14 +533,31 @@ class StrategyOptimizer:
         self, results: list[RunResult], scenarios: list[dict[str, str]],
         objective: str, win_condition: str,
     ) -> dict[str, Any]:
-        directive_map = {s.get("name", "方案"): s.get("directive", "") for s in scenarios}
-        ref_map = {s.get("name", "方案"): ((s.get("win_target") or {}).get("entity_ref", "") or "") for s in scenarios}
-        grouped: dict[str, list[RunResult]] = {}
+        # 按场景索引分组（P2 修复：展示名相同的多个方案旧版按名分组会合并统计，
+        # directive_map 按名 last-wins 互相覆盖 → 同名方案的胜率/成本被搅成一个）。
+        # 无索引的旧结果（scenario_index=-1）按展示名回退分组，保持向后兼容。
+        grouped: dict[Any, list[RunResult]] = {}
         for r in results:
-            grouped.setdefault(r.scenario, []).append(r)
+            key: Any = r.scenario_index if r.scenario_index >= 0 else ("name", r.scenario)
+            grouped.setdefault(key, []).append(r)
+
+        def _scenario_info(key: Any, runs: list[RunResult]) -> tuple[int, str, str, str]:
+            """返回该组的 (索引, 展示名, directive, entity_ref)。"""
+            if isinstance(key, int):
+                sc = scenarios[key] if 0 <= key < len(scenarios) else {}
+                name = sc.get("name") or runs[0].scenario
+                directive = str(sc.get("directive", "") or "")
+                ref = str(((sc.get("win_target") or {}).get("entity_ref", "")) or "")
+                return key, name, directive, ref
+            name = runs[0].scenario
+            match = next((s for s in scenarios if s.get("name", "方案") == name), None) or {}
+            directive = str(match.get("directive", "") or "")
+            ref = str(((match.get("win_target") or {}).get("entity_ref", "")) or "")
+            return -1, name, directive, ref
 
         stats_list: list[dict[str, Any]] = []
-        for name, runs in grouped.items():
+        for key, runs in grouped.items():
+            idx, name, directive, ref = _scenario_info(key, runs)
             wins = [r.outcome.win_score for r in runs]
             costs = [r.outcome.cost for r in runs]
             n = len(runs)
@@ -436,9 +567,10 @@ class StrategyOptimizer:
             ci = 1.96 * sd / math.sqrt(n) if n > 0 else 0.0
             cost_mean = statistics.mean(costs) if costs else 0.0
             stats_list.append({
+                "index": idx,
                 "name": name,
-                "directive": directive_map.get(name, ""),
-                "entity_ref": ref_map.get(name, ""),
+                "directive": directive,
+                "entity_ref": ref,
                 "runs": n,
                 "success_rate": round(succ / n, 4) if n else 0.0,
                 "win_mean": round(mean, 4),
@@ -475,6 +607,7 @@ class StrategyOptimizer:
                     -(x["win_ci95"][1] - x["win_ci95"][0]),
                 ))
             recommended = {
+                "index": best["index"],
                 "name": best["name"],
                 "win_mean": best["win_mean"],
                 "win_ci95": best["win_ci95"],
@@ -482,11 +615,16 @@ class StrategyOptimizer:
                 "cost_mean": best["cost_mean"],
             }
 
-        # 推荐理由
+        # 推荐理由（按索引定位推荐项/对照项，同名方案不混淆）
         rationale = ""
         if recommended and stats_list:
-            rec = next((s for s in stats_list if s["name"] == recommended["name"]), None)
-            others = [s for s in stats_list if s["name"] != recommended["name"]]
+            rec_idx = recommended.get("index", -1)
+            if rec_idx >= 0:
+                rec = next((s for s in stats_list if s.get("index", -1) == rec_idx), None)
+                others = [s for s in stats_list if s.get("index", -1) != rec_idx]
+            else:
+                rec = next((s for s in stats_list if s["name"] == recommended["name"]), None)
+                others = [s for s in stats_list if s["name"] != recommended["name"]]
             if rec:
                 rationale = f"推荐策略「{recommended['name']}」：{rec['runs']}次模拟中达成率{rec['success_rate']*100:.0f}%，平均达成度{rec['win_mean']*100:.0f}%，成本{rec['cost_mean']:.2f}。"
                 if others:

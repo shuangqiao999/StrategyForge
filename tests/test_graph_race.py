@@ -11,11 +11,20 @@ class TestGraphRaceFix(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="forge_test_")
         # 强制使用隔离的 data 目录
+        # 修复（P0-6）：记录原值以便 tearDown 恢复——旧版直接覆写
+        # os.environ["FORGE_DATA_DIR"] 且从不恢复，污染同 pytest 会话中
+        # 后续所有测试的数据目录解析。
+        self._saved_data_dir = os.environ.get("FORGE_DATA_DIR")
         os.environ["FORGE_DATA_DIR"] = str(Path(self.tmp) / ".data")
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
+        # 恢复环境变量，避免污染后续测试
+        if self._saved_data_dir is None:
+            os.environ.pop("FORGE_DATA_DIR", None)
+        else:
+            os.environ["FORGE_DATA_DIR"] = self._saved_data_dir
 
     def test_get_graph_keeps_running_session_alive(self):
         """推演中的图连接不被其他 session 的 get_graph 关闭。"""

@@ -15,6 +15,8 @@ hiddenimports += [
     'anyio',
     'h11',
     'httpcore',
+    'PyPDF2',
+    'docx',
     'fastapi',
     'pydantic',
     'httpx',
@@ -52,6 +54,10 @@ a = Analysis(
         ('data/rule/domain_prompts.json', 'data/rule'),
         ('data/rule/entity_alias.json', 'data/rule'),
         ('data/rule/layer3_config.yaml', 'data/rule'),
+        # 古文专用词典（tokenizer._ensure_classic_dict 消费）。
+        # 注意：frozen 运行期 __file__^4 解析为 exe 同级目录而非 _internal，
+        # 此副本是双保险；release.yml 另会显式拷到 exe 同级 data/ 下。
+        ('data/custom_dict/classic_names.txt', 'data/custom_dict'),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

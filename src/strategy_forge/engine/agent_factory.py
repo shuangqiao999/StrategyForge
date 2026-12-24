@@ -197,14 +197,20 @@ async def create_agents_from_graph(
     def _entity_role(person: dict) -> str:
         from strategy_forge.core.rule_templates import get_domain_prompt
         etype = (person.get("type") or "").strip()
-        if etype in _COMPANY_TYPES:
-            return "科技企业或行业参与者"
+        # P2-18: 先查域角色映射——地缘/军事域的"北约/联合国"等 Organization
+        # 实体应拿到域角色（get_domain_prompt 对未知域回退 _default，几乎总是
+        # 非空）。旧版 _COMPANY_TYPES 命中即 early-return，导致这些实体被安上
+        # "科技企业"persona。企业角色仅作为 business/tech 域（或无域信息）的
+        # 回退，且只在域角色映射缺失时生效。
         domain_role = get_domain_prompt(domain, "agent_domain_role")
         if domain_role:
             if domain not in getattr(_entity_role, "_logged", set()):
                 logger.info("[AgentFactory] 领域 %s 角色指南已注入 persona prompt", domain)
                 _entity_role._logged = getattr(_entity_role, "_logged", set()) | {domain}
-        return domain_role or "独立博弈者"
+            return domain_role
+        if etype in _COMPANY_TYPES and (domain in ("business", "tech") or not domain):
+            return "科技企业或行业参与者"
+        return "独立博弈者"
 
     def _fallback(nm: str) -> dict:
         return {"persona": f"{nm}是一个参与事件的独立个体",
@@ -282,7 +288,10 @@ async def create_agents_from_graph(
             continue
         person, person_name, profile_data = r["person"], r["name"], r["data"]
         agent_profile = DeductionAgentProfile(
-            entity_id=person.get("id", uuid.uuid4().hex[:8]),
+            # 修复（P1-E4）：`person.get("id", 默认值)` 在键存在但值为 "" 时
+            # 返回 ""（默认值仅对缺失键生效）→ 多个 agent 共享 entity_id=""，
+            # states/事件/信任矩阵/FSM 全面串写。必须用 or 兜底空串。
+            entity_id=person.get("id") or uuid.uuid4().hex[:8],
             name=person_name,
             persona=profile_data.get("persona", ""),
             background=profile_data.get("background", ""),
@@ -300,9 +309,13 @@ async def create_agents_from_graph(
 
         log_fn("agents", f"  [{i+1}/{max_agents}] {person_name}: {agent_profile.persona}")
 
-    if not agents and results:
+    # P1-1: persons 非空却没产出任何 agents → 显式失败，防止"零智能体空推演
+    # 标 complete"。旧守卫 `not agents and results` 在 results 为空时不触发；
+    # persons 为空（注册中心无 tier1）的场景留给 orchestrator 守卫处理。
+    if persons and not agents:
         raise RuntimeError(
-            f"全部 {len(results)} 个智能体 persona 生成失败，请检查 LLM 连接或模型配置")
+            f"全部 {len(persons)} 个候选实体的 persona 生成失败，"
+            "请检查 LLM 连接或模型配置")
 
     return agents
 

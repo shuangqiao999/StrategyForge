@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json as _json
 import logging
+import re as _re
+import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +39,107 @@ _PRECheck_SKIP_KW = frozenset({
     "公约", "协定", "协议", "条令",                     # 文档/协议
 })
 
+_SEED_NAME_STRIP_RE = _re.compile(r'[\s\u3000""\'\'\"\"\'\'()\[\]（）【】《》、,，.。·\-_—–]+')
+
+
+def _norm_seed_name(name: str) -> str:
+    """种子实体名归一化：lower + 去空白/装饰标点（与 rule_engine._norm_entity_name 同构）。"""
+    return _SEED_NAME_STRIP_RE.sub('', str(name or '').lower())
+
+
+def _rounds_to_json(rounds: list[SimulationRound]) -> list[dict[str, Any]]:
+    """SimulationRound 列表 → JSON 安全结构（暂停快照持久化用）。
+
+    修复（P2）：暂停快照此前不存已完成轮次 → 恢复后报告只见 resume 后
+    轮次，暂停前的推演内容全部丢失。state_delta（states/narration/
+    snapshot）均为纯 JSON 类型，直接保留。
+    """
+    out: list[dict[str, Any]] = []
+    for r in rounds or []:
+        try:
+            rn = int(getattr(r, "round_number", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        actions: list[dict[str, Any]] = []
+        for a in (getattr(r, "actions", None) or []):
+            meta = getattr(a, "metadata", None)
+            actions.append({
+                "agent_id": str(getattr(a, "agent_id", "") or ""),
+                "action_type": str(getattr(a, "action_type", "") or ""),
+                "target_id": str(getattr(a, "target_id", "") or ""),
+                "content": str(getattr(a, "content", "") or ""),
+                "metadata": dict(meta) if isinstance(meta, dict) else {},
+                "timestamp": str(getattr(a, "timestamp", "") or ""),
+            })
+        sd = getattr(r, "state_delta", None)
+        out.append({"round_number": rn, "actions": actions,
+                    "state_delta": dict(sd) if isinstance(sd, dict) else {}})
+    return out
+
+
+def _rounds_from_json(raw: Any) -> list[SimulationRound]:
+    """暂停快照中的 rounds 结构 → SimulationRound 列表（非法条目静默跳过）。"""
+    from .models import SimulationAction
+    out: list[SimulationRound] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        try:
+            rn = int(item.get("round_number", 0))
+        except (TypeError, ValueError):
+            continue
+        actions: list[SimulationAction] = []
+        for a in (item.get("actions") or []):
+            if not isinstance(a, dict):
+                continue
+            meta = a.get("metadata")
+            actions.append(SimulationAction(
+                agent_id=str(a.get("agent_id", "") or ""),
+                action_type=str(a.get("action_type", "") or ""),
+                target_id=str(a.get("target_id", "") or ""),
+                content=str(a.get("content", "") or ""),
+                metadata=dict(meta) if isinstance(meta, dict) else {},
+                timestamp=str(a.get("timestamp", "") or ""),
+            ))
+        sd = item.get("state_delta")
+        out.append(SimulationRound(round_number=rn, actions=actions,
+                                   state_delta=dict(sd) if isinstance(sd, dict) else {}))
+    return out
+
+
+def match_seed_metrics(
+    seed_metrics: dict[str, dict[str, float]],
+    agent_names: list[str],
+) -> tuple[dict[str, dict[str, float]], list[str], list[str]]:
+    """把 LLM 提取的种子指标模糊匹配到智能体名。
+
+    精确 → 归一化 → 唯一包含匹配。返回 (matched[agent_name]=metrics,
+    未匹配的 seed 名列表, 无种子数据的 agent 名列表)。
+    旧版仅做 seed_metrics.get(a.name) 精确匹配，LLM 输出的名称变体
+    （括号/别名/空格）会静默回退规则包默认值，初始优劣势全部丢失。
+    """
+    norm_to_agent: dict[str, str] = {}
+    for nm in agent_names:
+        norm_to_agent.setdefault(_norm_seed_name(nm), nm)
+
+    matched: dict[str, dict[str, float]] = {}
+    unmatched_seeds: list[str] = []
+    for sname, smetrics in seed_metrics.items():
+        key = _norm_seed_name(sname)
+        agent = norm_to_agent.get(key)
+        if agent is None:
+            hits = [a for k, a in norm_to_agent.items()
+                    if k and len(k) >= 2 and (k in key or key in k)]
+            agent = hits[0] if len(hits) == 1 else None
+        if agent is not None and agent not in matched:
+            matched[agent] = smetrics
+        elif agent is None:
+            unmatched_seeds.append(sname)
+    missing_agents = [nm for nm in agent_names if nm not in matched]
+    return matched, unmatched_seeds, missing_agents
+
 
 def _precheck_entity_quality(graph, preprocessor, log_fn) -> None:
     """实体质量预检：对高频实体检查类型合理性 + 行动证据覆盖率。
@@ -45,17 +148,17 @@ def _precheck_entity_quality(graph, preprocessor, log_fn) -> None:
     仅输出日志，不修改数据。
     """
     try:
-        result = graph._conn.execute(
+        # 修复（P3）：改用公开 query() API（含连接守卫），不再穿透 graph._conn
+        rows = graph.query(
             f"MATCH (e:{graph.NODE_TABLE}) RETURN e.name, e.type, e.description"
         )
     except Exception as e:
         logger.warning("[Precheck] 图谱查询失败: %s", e)
         return
 
-    entities: list[dict] = []
-    while result.has_next():
-        r = result.get_next()
-        entities.append({"name": r[0], "type": r[1], "desc": r[2] or ""})
+    entities: list[dict] = [
+        {"name": r[0], "type": r[1], "desc": r[2] or ""} for r in rows
+    ]
 
     if not entities:
         return
@@ -121,7 +224,13 @@ class DeductionOrchestrator:
         self._cancel = cancel_event
         self._round_callback = round_callback
         self._resume_start_round = resume_start_round
+        # 暂停恢复时 _resume_from_pause 缓存的快照（供 phase4 用；新推演为 None）
+        self._resume_snapshot: dict[str, Any] | None = None
+        # 已完成轮次（phase4 逐轮追加；暂停快照据此持久化，恢复后报告不丢前段）
+        self._simulation_rounds: list[SimulationRound] = []
         self._fsm_override_store = fsm_override_store if fsm_override_store is not None else {}
+        # 实体注册中心引用（phase3 构建后存下；phase5 报告需要其频次/保留理由）
+        self._entity_registry: Any | None = None
         # 量化模式状态（rule_engine 非空即量化）
         self._rule_engine: Any = None
         self._states: dict[str, Any] = {}
@@ -147,7 +256,19 @@ class DeductionOrchestrator:
             self._log("orchestrator", f"阶段 {name} 耗时 {dt:.1f}s")
 
         try:
-            if self._resume_start_round > 0:
+            # 修复（第二轮审计）：恢复判定改为「快照存在 或 轮号 > 0」——
+            # ① 旧版仅看 resume_start_round：第 0 轮暂停（current_round=0）
+            #    后 resume 会重跑 phase1-3（重建图谱/智能体，烧大量 token
+            #    且 LLM 非确定性可能产出不同图谱）；
+            # ② failed 会话的失败恢复同走此路径（异常处理器已存进度快照）。
+            _rcfg = (self.store.get(session_id) or {}).get("config_json", {}) or {}
+            if isinstance(_rcfg, str):
+                try:
+                    _rcfg = _json.loads(_rcfg)
+                except Exception:
+                    _rcfg = {}
+            _has_snapshot = bool(isinstance(_rcfg, dict) and _rcfg.get("state_snapshot"))
+            if self._resume_start_round > 0 or _has_snapshot:
                 await self._resume_from_pause()
             else:
                 for phase_name, phase_fn in [
@@ -180,6 +301,18 @@ class DeductionOrchestrator:
         except Exception as e:
             _total = _time.time() - _total_start
             logger.exception("[Deduction] Pipeline failed: %s", e)
+            # 修复（第二轮审计）：失败路径也保存进度快照——推演中途的
+            # 瞬时故障（LLM 断连/网络抖动）旧版会丢弃全部已完成轮次与
+            # 量化状态，用户只能从头重跑。存快照后可在修复 LLM 服务后
+            # 点「继续推演」从断点恢复（resume 已支持 failed 状态）。
+            # 注意顺序：_save_pause_snapshot 内部置 PAUSED，随后 FAILED
+            # 覆盖为终态，快照保留在 config_json 中。
+            if self._simulation_rounds or getattr(self, "_states", None):
+                try:
+                    self._save_pause_snapshot(session_id)
+                except Exception:
+                    logger.warning("[Orchestrator] 失败快照保存失败（忽略）",
+                                   exc_info=True)
             self.store.update(session_id, status=SessionStatus.FAILED.value,
                               error=str(e)[:500])
             self._log("orchestrator", f"推演失败（运行 {_total:.1f}s）: {e}")
@@ -200,11 +333,21 @@ class DeductionOrchestrator:
                     "name": getattr(st, "name", eid),
                     "domain": getattr(st, "domain", ""),
                     "metrics": dict(getattr(st, "metrics", {})),
-                    "history": getattr(st, "history", [])[-100:],
+                    # 修复（P2）：截断对齐 EntityState.history 内存上限 500
+                    # （旧版 [-100:] → 恢复后永久丢 400 条增量记录）
+                    "history": getattr(st, "history", [])[-500:],
                     "pending_delays": getattr(st, "_pending_delays", []),
                 }
                 for eid, st in states.items()
             }
+        # 修复（P2）：保存已完成轮次——旧版不存 → 恢复后报告只见 resume
+        # 后轮次，暂停前的推演内容（事件/动作/状态演化）全部丢失
+        prev_rounds = getattr(self, "_simulation_rounds", None)
+        if prev_rounds:
+            try:
+                snapshot["rounds"] = _rounds_to_json(prev_rounds)
+            except Exception as e:
+                logger.warning("[Orchestrator] 轮次快照序列化失败（跳过）: %s", e)
         # 保存引擎暂态（事件历史、情报队列、人格日志、环境状态等）
         engine = getattr(self, "_engine", None)
         if engine is not None:
@@ -231,9 +374,13 @@ class DeductionOrchestrator:
             self.store.update(session_id, config_json=_json.dumps(cfg, ensure_ascii=False))
 
     async def _resume_from_pause(self) -> None:
-        """从 paused 状态续推：恢复内存态，跳过 Phase 1-3。"""
+        """从 paused/failed 状态续推：恢复内存态，跳过 Phase 1-3。"""
         _current_phase.set("resume")
-        self._log("orchestrator", "从暂停点恢复推演...")
+        # 修复（第二轮审计）：failed 会话也走恢复路径——日志区分来源，
+        # 避免用户看到"从暂停点恢复"却明明是失败会话而困惑
+        _from_failed = self.session.status == SessionStatus.FAILED
+        self._log("orchestrator",
+                  f"从{'失败' if _from_failed else '暂停'}点恢复推演...")
         data = self.store.get(self.session.id)
         cfg = (data or {}).get("config_json", {}) or {}
         if isinstance(cfg, str):
@@ -264,6 +411,11 @@ class DeductionOrchestrator:
             except Exception as e:
                 logger.warning("[Orchestrator] 规则包恢复失败，回退叙事: %s", e)
                 self._rule_engine = None
+                # 修复（P1-3）：模式降级必须用户可见——旧版仅 logger.warning，
+                # 用户侧表现为"暂停恢复后悄悄从量化变叙事、已推轮次数值作废"
+                self._log("orchestrator",
+                          f"⚠ 规则包恢复失败（{e}），本次恢复降级为叙事模式，"
+                          f"已推轮次的量化指标将不再延续")
 
         # 3. 恢复预处理器 (打开已有 LanceDB 表)
         from strategy_forge.core.config import config as forge_config
@@ -320,6 +472,8 @@ class DeductionOrchestrator:
                     domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
                     log_fn=self._log,
                 )
+                # 与 phase3 主路径一致：存引用供 phase5 报告使用
+                self._entity_registry = entity_registry
                 agents = await create_agents_from_graph(
                     graph=self.graph,
                     source_material=self.session.source_material,
@@ -332,9 +486,23 @@ class DeductionOrchestrator:
                 self.session.agent_count = len(agents)
             except Exception as e:
                 logger.warning("[Orchestrator] 智能体重建失败: %s", e)
+                # 修复（P1-E5/P2-13）：0 智能体不得静默进入模拟——旧版仅
+                # warning 后 _agents=[] 继续跑，产出"零动作"空报告且状态标
+                # complete，用户无从得知根因。现显式失败（对照优化器
+                # optimizer.py 的同语义 raise）。
+                raise RuntimeError(
+                    f"恢复推演时智能体重建失败，且图谱中无已存智能体：{e}") from e
+            if not self._agents:
+                raise RuntimeError(
+                    "恢复推演失败：图谱与重建均未产生任何智能体"
+                    "（种子材料可能不含可识别的博弈主体）")
 
         # 5. 恢复量化状态 (EntityState metrics / history / pending delays)
         snapshot = self._load_state_snapshot(cfg)
+        # 修复（P2）：快照缓存供 phase4 使用——旧版在方法末尾从 store 清除
+        # 快照，phase4 再从 store 重读必为 None → engine.restore_state 在
+        # 恢复路径从未执行（引擎暂态机制整体死代码）。缓存后清除时序无关。
+        self._resume_snapshot = snapshot
         if snapshot and self._rule_engine is not None:
             states_raw = snapshot.get("states", {})
             restored: dict[str, Any] = {}
@@ -351,9 +519,12 @@ class DeductionOrchestrator:
             self._log("orchestrator",
                       f"恢复量化状态: {len(restored)} 个实体")
 
+        # 修复（第二轮审计）：恢复时清除陈旧 error——failed 会话的旧错误
+        # 若不清除，恢复运行期间前端仍显示上次的失败原因，误导用户
         self.store.update(self.session.id,
                           status=SessionStatus.SIMULATING.value,
-                          phase=DeductionPhase.SIMULATION.value)
+                          phase=DeductionPhase.SIMULATION.value,
+                          error="")
         self._clear_state_snapshot(self.session.id)
         self._log("orchestrator", f"续推就绪，从第 {self._resume_start_round + 1} 轮开始")
 
@@ -414,6 +585,15 @@ class DeductionOrchestrator:
                     return
                 self._rule_engine = RuleEngine.from_domain(detected)
                 self._log("quantify", f"识别领域: {self._rule_engine.pack.get('display_name', detected)}")
+                # 修复（P1-3）：auto 检测出的领域必须回写 config，否则暂停恢复时
+                # _resume_from_pause 读到的 domain 仍是 "auto" → from_domain("auto")
+                # 必败 → 静默回退叙事模式 + 量化状态快照整体丢弃。
+                try:
+                    cfg["domain"] = detected
+                    self.store.update(self.session.id,
+                                      config_json=_json.dumps(cfg, ensure_ascii=False))
+                except Exception as _e:
+                    logger.warning("[Orchestrator] 回写检测域失败（不影响本次推演，但暂停恢复可能降级）: %s", _e)
             else:
                 self._rule_engine = RuleEngine.from_domain(domain)
                 self._log("quantify", f"阶段1.5: 使用领域规则包: {self._rule_engine.pack.get('display_name', domain)}")
@@ -441,7 +621,10 @@ class DeductionOrchestrator:
             lambda cur, tot: self._log("preprocess",
                                        f"LLM 实体发现进度 {cur}/{tot}")
         )
-        await preprocessor.preprocess(self.session.source_material)
+        # 修复（第二轮审计）：接收 preprocess 返回值——实体别名表随之传给
+        # build_graph，实体消解时把别名合并回标准名（旧版预处理发现了别名
+        # 但图谱侧无从得知 → 同一实体因别名分裂为两个节点）。
+        presult = await preprocessor.preprocess(self.session.source_material)
         self._preprocessor = preprocessor
 
         from .graph_builder import build_graph
@@ -451,6 +634,7 @@ class DeductionOrchestrator:
             ontology=self.session.ontology,
             log_fn=self._log,
             preprocessor=preprocessor,
+            entity_aliases=getattr(presult, "entity_aliases", None) or None,
         )
 
         e_count = self.graph.count_entities()
@@ -582,6 +766,10 @@ class DeductionOrchestrator:
             domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
             log_fn=self._log,
         )
+        # 修复（第二轮审计）：注册中心引用存 self——phase5 报告需要它的
+        # 频次/保留理由（谁是核心博弈者）注入智能体概览，旧版只在局部变量，
+        # reporter 的注册中心分支恒不可达。
+        self._entity_registry = entity_registry
         self._log("agents", f"注册中心: {entity_registry.kept}/{entity_registry.total} 实体保留为博弈者")
         self._log("agents", f"  排除明细: {' | '.join(f'{k}:{v}' for k,v in sorted(entity_registry.discard_reasons.items()))}")
 
@@ -595,6 +783,14 @@ class DeductionOrchestrator:
             domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
             entity_registry=entity_registry,
         )
+        # 修复（第二轮审计 P1-1）：零智能体守卫——与恢复路径（_resume_from_pause）
+        # 同语义。LLM 部分故障时注册中心可能全部 DISCARD → persons 空 →
+        # agents 空；旧版直接 agent_count=0 进 Phase 4，产出零动作空报告且
+        # 状态标 complete，用户无从得知根因。现立即失败并给出根因提示。
+        if not agents:
+            raise RuntimeError(
+                f"智能体生成失败：0 个智能体（注册中心保留 {entity_registry.kept}/"
+                f"{entity_registry.total} 实体）。请检查 LLM 服务状态后重试")
         self.session.agent_count = len(agents)
         self._agents = agents
         self._pre_goals = pre_goals
@@ -625,8 +821,8 @@ class DeductionOrchestrator:
         self._check_cancel()
         total_rounds = self.session.total_rounds
         re_engine = self._rule_engine
-        states: dict[str, Any] = {}
-        if re_engine is not None:
+        states: dict[str, Any] = self._states
+        if re_engine is not None and not states:
             # Seed data extraction (always on for quantified mode, snapshot-reuse on resume)
             seed_metrics: dict[str, dict[str, float]] = {}
             cfg_data = self.store.get(self.session.id) or {}
@@ -652,18 +848,39 @@ class DeductionOrchestrator:
                 except Exception as e:
                     self._log("simulation", f"种子数据提取失败，使用规则包默认值: {e}")
 
+            # 种子指标模糊匹配（精确→归一化→唯一包含），并对未命中实体告警
+            matched_seed, unmatched_seeds, missing_agents = match_seed_metrics(
+                seed_metrics, [a.name for a in self._agents])
+            if unmatched_seeds:
+                self._log("simulation",
+                          f"⚠ 种子数据中 {len(unmatched_seeds)} 个实体未匹配到智能体（使用规则包默认值）: "
+                          + ", ".join(unmatched_seeds[:10]))
+            if missing_agents and seed_metrics:
+                self._log("simulation",
+                          f"⚠ {len(missing_agents)}/{len(self._agents)} 个智能体无种子数据（使用规则包默认值）: "
+                          + ", ".join(missing_agents[:10]))
+
             for a in self._agents:
                 init = dict(re_engine.pack["initial_metrics"])
-                overrides = seed_metrics.get(a.name, {})
+                overrides = matched_seed.get(a.name, {})
                 for m, v in overrides.items():
                     if m in init:
-                        init[m] = float(v)
+                        try:
+                            init[m] = max(0.0, min(100.0, float(v)))
+                        except (TypeError, ValueError):
+                            pass
                 states[a.entity_id] = EntityState(
                     id=a.entity_id, name=a.name, domain=re_engine.domain,
                     metrics=init, history=[])
             self._states = states
             self._log("simulation",
                       f"阶段4: 量化并行模拟开始 ({total_rounds} 轮, {len(states)} 个量化实体, "
+                      f"领域={re_engine.domain})")
+        elif re_engine is not None:
+            # 暂停恢复：self._states 已从快照还原，跳过 initial_metrics 重建——
+            # 旧版无条件重建会把全部实体指标回退到初值（已推演轮数作废）。
+            self._log("simulation",
+                      f"阶段4: 量化并行模拟恢复 ({total_rounds} 轮, {len(states)} 个量化实体, "
                       f"领域={re_engine.domain})")
         else:
             self._log("simulation", f"阶段4: 并行模拟开始 ({total_rounds} 轮)")
@@ -701,24 +918,43 @@ class DeductionOrchestrator:
             cancel_event=self._cancel,
             max_concurrent=getattr(self, "_max_concurrent", None),
             temperature=_sim_temp,
-            seed=abs(hash(self.session.id)) % (2**31),
+            # 稳定种子：Python 内置 hash() 带进程级盐值，跨重启不可复现；
+            # 改用 crc32 保证同一 session 的推演（含空间散布）完全可复现
+            seed=zlib.crc32(self.session.id.encode("utf-8")) % (2**31),
             algorithm_modules=algorithm_modules,
             fsm_override_store=self._fsm_override_store,
         )
         self._engine = engine
 
         # 恢复暂停前的引擎暂态（如果有）
-        data = self.store.get(self.session.id)
-        if data:
-            cfg = (data or {}).get("config_json", {}) or {}
-            if isinstance(cfg, str):
-                cfg = _json.loads(cfg)
-            snapshot = self._load_state_snapshot(cfg)
-            if snapshot and snapshot.get("engine"):
-                engine.restore_state(snapshot["engine"])
-                self._log("orchestrator", "从快照恢复引擎暂态（事件历史/情报队列/人格日志/环境状态等）")
+        # 修复（P2 死代码）：旧版从 store 重读快照，但 _resume_from_pause 末尾
+        # 已把快照从 store 清除 → 恢复路径上本块恒为 None，engine.restore_state
+        # 从未执行（事件历史/情报队列/人格日志/FSM/空间等暂态全部静默丢失）。
+        # 现优先使用 _resume_from_pause 缓存的快照，store 重读仅作兜底。
+        snapshot = getattr(self, "_resume_snapshot", None)
+        if snapshot is None:
+            data = self.store.get(self.session.id)
+            if data:
+                cfg = (data or {}).get("config_json", {}) or {}
+                if isinstance(cfg, str):
+                    cfg = _json.loads(cfg)
+                snapshot = self._load_state_snapshot(cfg)
+        if snapshot and snapshot.get("engine"):
+            engine.restore_state(snapshot["engine"])
+            self._log("orchestrator", "从快照恢复引擎暂态（事件历史/情报队列/人格日志/FSM/空间状态等）")
 
+        # 修复（P2）：恢复暂停前已完成轮次——旧版快照不存 rounds，恢复后
+        # 报告只见 resume 后轮次（暂停前的推演内容/事件/状态演化全部丢失）
         rounds: list[SimulationRound] = []
+        if snapshot and snapshot.get("rounds"):
+            rounds = _rounds_from_json(snapshot["rounds"])
+            if rounds:
+                self._log("orchestrator",
+                          f"从快照恢复 {len(rounds)} 个已完成轮次（暂停前推演内容）")
+        # 修复（P2）：立即别名到 self._simulation_rounds——旧版只在循环结束后
+        # 赋值，中途暂停时快照拿不到任何已完成轮次。同一 list 对象逐轮追加，
+        # 快照任意时刻都反映最新进度。
+        self._simulation_rounds = rounds
         start_rnd = self._resume_start_round + 1
         pre_goals = getattr(self, "_pre_goals", []) or []
         # 设定轮数是上限而非必跑条件：每 conv_interval 轮判定一次目标是否已显现，
@@ -735,6 +971,13 @@ class DeductionOrchestrator:
             self.session.current_round = rnd
             self.store.update(self.session.id, current_round=rnd)
             self._log("simulation", f"  第 {rnd} 轮完成: {len(result.actions)} 个动作")
+            # 修复（第二轮审计）：全灭提前终止——旧版全部实体淘汰后仍空转
+            # 剩余轮次（run_round 返回空轮），且收敛检查继续对死状态发起
+            # LLM 调用（浪费 token 且可能产出无意义裁决）。
+            if re_engine is not None and states and \
+                    not any(re_engine.is_alive(st) for st in states.values()):
+                self._log("simulation", f"全部实体已淘汰（第 {rnd} 轮），推演提前终止")
+                break
             if self._round_callback:
                 snapshot = result.state_delta.get("snapshot") if hasattr(result, "state_delta") else None
                 self._round_callback(rnd, total_rounds, snapshot)
@@ -772,6 +1015,17 @@ class DeductionOrchestrator:
                             self._log("simulation", f"导演反馈已注入(第{rnd}轮): 推动缺失进展 — {verdict[:60]}")
                         except Exception as e:
                             logger.debug("[Orchestrator] 导演反馈注入失败(忽略): %s", e)
+
+        # 修复（第二轮审计）：实际末轮强制冲刷待决延迟——收敛 break / 全灭
+        # break 时实际末轮 < total_rounds，simulator 内部的末轮冲刷守卫
+        # （round >= total_rounds）恒假 → "N 轮后结算"的延迟效应静默丢失，
+        # 终局裁决与叙事可能矛盾。正常跑满时 simulator 已冲刷，此处为无害
+        # no-op（flush_delays 空队列返回空）。
+        if rounds:
+            try:
+                engine.flush_pending_delays_final(rounds[-1].round_number)
+            except Exception as e:
+                logger.warning("[Orchestrator] 末轮延迟冲刷失败（忽略）: %s", e)
 
         self._simulation_rounds = rounds
         self._personality_log = list(getattr(engine, "_personality_log", []) or [])
@@ -830,9 +1084,21 @@ class DeductionOrchestrator:
 
     async def _phase5_report(self) -> None:
         _current_phase.set("report")
+        # 修复（P2）：phase5 此前无取消检查——用户在报告阶段点取消仍会
+        # 烧完整个 LLM 报告生成。进入即检查，取消信号直接中断。
+        self._check_cancel()
         self._log("report", "阶段5: 报告生成开始")
 
-        from .reporter import generate_report
+        from .reporter import generate_report, compute_objective_verdict
+        # 修复（E6）：客观裁决——judge() 此前只有优化器在用，主报告的胜负结论
+        # 与阈值判定无一致性机制。现对终局状态跑确定性裁决，注入报告 prompt
+        # 并随 payload 落盘（前端/API 可展示权威胜负，叙事不得与之矛盾）。
+        verdict = None
+        if self._rule_engine is not None and self._states:
+            try:
+                verdict = compute_objective_verdict(self._rule_engine, self._states)
+            except Exception as e:
+                logger.debug("[Orchestrator] 客观裁决计算失败(忽略): %s", e)
         report = await generate_report(
             session=self.session,
             graph=self.graph,
@@ -844,6 +1110,13 @@ class DeductionOrchestrator:
             thresholds=self._rule_engine.pack.get("thresholds", {}) if self._rule_engine else None,
             goal_resolution=getattr(self, "_goal_resolution", ""),
             personality_log=getattr(self, "_personality_log", []),
+            verdict=verdict,
+            # 修复（第二轮审计）：补传注册中心与规则引擎——注册中心提供
+            # 实体频次/保留理由（LLM 判断核心博弈者的关键信号），规则引擎
+            # 提供 negative_metrics（因果归因极性）与 initial_metrics（权威
+            # 初值）。旧版两者都不传 → 概览只剩图谱人格、归因极性失准。
+            entity_registry=getattr(self, "_entity_registry", None),
+            rule_engine=self._rule_engine,
         )
         self.session.report = report
 
@@ -866,6 +1139,10 @@ class DeductionOrchestrator:
                       "alive": self._rule_engine.is_alive(st)}
                 for eid, st in self._states.items()
             }
+            # 修复（E6）：客观裁决随报告落盘——胜负事实的确定性来源
+            if verdict:
+                report_payload["verdict"] = verdict
+                self._log("report", f"客观裁决已注入: {verdict.get('summary', '')}")
         self.store.update(self.session.id,
                           report_json=_json.dumps(report_payload, ensure_ascii=False))
         self._log("report", f"报告生成完成: {report.summary}")

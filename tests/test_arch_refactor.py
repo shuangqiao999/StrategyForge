@@ -11,6 +11,13 @@
 """
 import sys, os, asyncio, time, uuid, json, shutil
 
+# 手动 E2E 脚本：需要 LM Studio + 本地素材（E:\...\大国博弈.txt），且模块级
+# 会改环境变量/全局 registry 配置（P0-6）。直接 `python tests/...` 运行；
+# pytest 收集时模块级跳过。
+if __name__ != "__main__":
+    import pytest as _pytest
+    _pytest.skip("手动 E2E 脚本：请用 python 直接运行", allow_module_level=True)
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
@@ -27,56 +34,15 @@ registry._data["max_concurrent"] = "2"
 
 from strategy_forge.engine.models import DeductionSession
 from strategy_forge.engine.orchestrator import DeductionOrchestrator
-from strategy_forge.engine.entity_registry import build_registry, _classify_one
+# 修复（P0-6）：_classify_one 已在 18e8042 架构重构中删除（旧代码规则分类被
+# Layer1/Layer2/Layer3 体系取代），死导入会导致脚本模式 ImportError。
+# 原离线分类单测 test_classification_logic 随之移除；针对新分类体系的回归
+# 测试重建列入后续批次。
+from strategy_forge.engine.entity_registry import build_registry
 from strategy_forge.storage.graph_store import DeductionGraphStore
 from strategy_forge.storage.session_store import SessionStore
 
 SOURCE = r"E:\gongxiang\软件\资本论\大国博弈.txt"
-
-
-def test_classification_logic():
-    """离线测试：验证代码规则的分类逻辑。不调用 LLM。"""
-    print("=" * 60)
-    print("  单元测试：_classify_one 分类逻辑")
-    print("=" * 60)
-    tests = [
-        # (name, type, freq, total, expected_keep)
-        ("普京", "Person", 5, 100, True),
-        ("特朗普", "Person", 4, 100, True),
-        ("吕特", "Person", 3, 100, True),
-        ("赖清德", "Person", 3, 100, True),
-        ("某个小角色", "Person", 1, 100, False),  # freq < threshold(2)
-        ("白宫", "政府部门", 20, 100, False),      # 政府部门排除
-        ("财政部", "Organization", 15, 100, False), # 政府部门排除
-        ("北约", "Organization", 8, 100, True),     # freq >= 4
-        ("联合国", "Organization", 5, 100, True),  # freq=5 < 4? No, 5 >= 4 → True. Wait, 100/50=2, threshold*2=4
-        ("中美关系", "Other", 20, 100, False),      # 二元关系词
-        ("西方阵营", "Other", 10, 100, False),      # 集合概念
-        ("太平洋舰队", "军队编制", 8, 100, False),  # 军队编制
-        ("总统", "Person", 50, 100, False),         # 职务头衔
-        ("美国", "Country", 30, 100, True),         # freq >= 10
-        ("南海", "Location", 15, 100, False),       # 类型排除
-        ("俄乌", "Other", 20, 100, False),          # 二元关系词
-        ("哈尔科夫", "Location", 5, 100, False),    # 类型排除
-    ]
-    threshold = max(1, 100 // 50)
-    print(f"  threshold={threshold} (total=100)")
-    correct = 0
-    wrong = []
-    for name, etype, freq, total, expected in tests:
-        keep, reason = _classify_one(name, etype, freq, total)
-        status = "OK" if keep == expected else "FAIL"
-        if keep == expected:
-            correct += 1
-        else:
-            wrong.append(f"  {status} {name:12s} {etype:16s} freq={freq:<3} → {str(keep):5s} ({reason}) expected {expected}")
-        print(f"  {status} {name:12s} {etype:16s} freq={freq:<3} → {str(keep):5s} ({reason})")
-
-    print(f"\n  结果: {correct}/{len(tests)} 通过")
-    if wrong:
-        for w in wrong:
-            print(w)
-    return correct == len(tests)
 
 
 async def test_full_pipeline(rounds=3):
@@ -249,19 +215,14 @@ async def main():
     print("  StrategyForge 架构重构专项测试")
     print("=" * 60)
 
-    # 1. 单元测试（离线，秒级）
-    if not test_classification_logic():
-        print("\nFAIL 单元测试未通过，跳过集成测试")
-        return
-
-    # 2. 确定性测试（需跑两次 LLM 推演，每轮约 15-30s）
+    # 确定性测试（需跑两次 LLM 推演，每轮约 15-30s）
     # Note: 确定性依赖于 jieba 产出完全相同的实体列表
     # 如果两次推演的 jieba 分词一致，agent 列表应该一致
     det_ok = await test_determinism()
     if not det_ok:
         print("\nWARN 确定性测试显示差异——jieba 分词或 chunk-pass 仍有方差")
 
-    # 3. 全流程测试
+    # 全流程测试
     full_ok = await test_full_pipeline(rounds=3)
 
     print("\n" + "=" * 60)

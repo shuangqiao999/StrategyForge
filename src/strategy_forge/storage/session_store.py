@@ -150,11 +150,30 @@ class SessionStore:
         d["token_json"] = json.loads(d.get("token_json", "{}") or "{}")
         return d
 
+    def mutate_config(self, session_id: str, fn, **extra: Any) -> dict[str, Any] | None:
+        """config_json 的原子读-改-写（同步执行，事件循环内不与其它协程交错）。
+
+        修复（第二轮审计 P2-2）：/pre-goal、/settings 与暂停快照保存都对同一
+        config_json 做"读→改→写回"，旧版在两次 await 之间可被交错 →
+        丢失更新（最严重：暂停快照被旧版本覆盖删除，恢复时断点丢失）。
+        本方法把读改写收敛为单次同步调用；fn(cfg) 返回新 config（或 None
+        表示原地修改）。extra 为同时写入的其它列（如 status）。"""
+        data = self.get(session_id)
+        if data is None:
+            return None
+        cfg = data.get("config_json", {}) or {}
+        result = fn(cfg)
+        if result is not None:
+            cfg = result
+        fields = {"config_json": json.dumps(cfg, ensure_ascii=False)}
+        fields.update(extra)
+        return self.update(session_id, **fields)
+
     def list_all(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._get_conn() as conn:
             rows = conn.execute(
                 "SELECT id, title, status, phase, entity_count, relation_count, "
-                "agent_count, current_round, total_rounds, config_json, "
+                "agent_count, current_round, total_rounds, config_json, error, "
                 "created_at, updated_at "
                 "FROM deduction_sessions ORDER BY created_at DESC LIMIT ?",
                 (limit,),

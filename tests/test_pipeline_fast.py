@@ -3,6 +3,13 @@ No LLM calls — validates jieba extraction, chunk coverage, frequency ranking,
 and the agent_factory fallback threshold computation. Completes in <30 seconds.
 """
 import sys, os, re, math, statistics, time
+
+# 手动验证脚本：import 即读取 15 万字符素材并跑 jieba 全量提取（P0-6 副作用）。
+# 直接 `python tests/test_pipeline_fast.py` 运行；pytest 收集时模块级跳过。
+if __name__ != "__main__":
+    import pytest as _pytest
+    _pytest.skip("手动验证脚本：请用 python 直接运行", allow_module_level=True)
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from strategy_forge.core.tokenizer import extract_named_entities

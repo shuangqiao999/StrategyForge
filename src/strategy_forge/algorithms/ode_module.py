@@ -47,15 +47,19 @@ def _logistic(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
 
 
 def _fatigue_recovery(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
-    """Fatigue recovery with saturation: dy/dt = -rate * sqrt(y) * (1 - y/K).
-    Recovery rate peaks at moderate fatigue (~33) and tapers at both extremes,
-    eliminating oscillation in the 50-70 range.
-    Rate configurable via ctx['_fatigue_rate']; K via ctx['_carrying_capacity']."""
+    """Fatigue recovery with saturation: dy/dt = -rate * sqrt(y) * max(floor, 1 - y/K).
+    Recovery rate peaks at moderate fatigue (~33) and tapers toward the extremes,
+    but a floor (default 0.15) guarantees recovery even at maximum fatigue
+    (y=K no longer zeroes the derivative — exhausted entities can still rest).
+    Rate configurable via ctx['_fatigue_rate']; K via ctx['_carrying_capacity'];
+    floor via ctx['_fatigue_floor']."""
     rate = float(ctx.get("_fatigue_rate", 0.05))
     K = float(ctx.get("_carrying_capacity", 100.0))
+    floor = float(ctx.get("_fatigue_floor", 0.15))
     dy = np.zeros_like(values)
     mask = values > 0
-    dy[mask] = -rate * np.sqrt(values[mask]) * (1.0 - values[mask] / K)
+    taper = np.maximum(floor, 1.0 - values[mask] / K) if K > 0 else np.ones_like(values[mask])
+    dy[mask] = -rate * np.sqrt(values[mask]) * taper
     return dy
 
 
@@ -71,16 +75,26 @@ def _supply_consumption(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.nd
 
 
 def _pollution_spread(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
-    """Pollution: generation from factories, dissipation over time"""
+    """Pollution: generation from factories, dissipation over time.
+
+    非负钳制（与 _supply_consumption 同款式）：耗散占主导（工厂=0）时
+    旧版可让轮内状态穿负（稳态为负），钳制保证单步不把值压到 0 以下。"""
     factories = ctx.get("factory_output", np.zeros_like(values))
     greens = ctx.get("green_coverage", np.zeros_like(values))
-    return 0.001 * factories - 0.05 * greens - 0.01 * values
+    dy = 0.001 * factories - 0.05 * greens - 0.01 * values
+    dt = float(ctx.get("_dt", 1.0))
+    return np.maximum(dy, -values / max(dt, 0.01))
 
 
 def _resource_depletion(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
-    """Resource consumption proportional to population"""
+    """Resource consumption proportional to population.
+
+    非负钳制（与 _supply_consumption 同款式）：消耗恒为负，资源值趋近 0 时
+    旧版会穿负，钳制保证单步不把值压到 0 以下。"""
     population = ctx.get("population", np.ones_like(values))
-    return -0.005 * np.abs(population)
+    dy = -0.005 * np.abs(population)
+    dt = float(ctx.get("_dt", 1.0))
+    return np.maximum(dy, -values / max(dt, 0.01))
 
 
 def _competitive_logistic(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
@@ -217,6 +231,13 @@ class ODEModule(AlgorithmModule):
             ode_params = ctx.metadata.get("ode_params", {})
             for k, v in ode_params.items():
                 _views[k] = float(v)
+            # 真实积分步长（P2 修复死键）：RK45 在 [0, ctx.dt] 全区间积分，
+            # preset 用它做"单步"幅度的非负钳制（如 _supply_consumption）。
+            # 在 ode_params 合并之后注入 → 实际步长优先于规则包可能传入的 _dt。
+            _views["_dt"] = ctx.dt
+            # 按指标专属参数（P1-E8 修复）：全局扁平参数只含跨指标一致值，
+            # 各指标在 rules.json 中的专属配置通过 by_metric 覆盖
+            by_metric = ctx.metadata.get("ode_params_by_metric") or {}
             competition_groups = ctx.metadata.get("_competition_groups", None)
             if competition_groups is not None:
                 _views["_competition_groups"] = competition_groups
@@ -225,7 +246,13 @@ class ODEModule(AlgorithmModule):
                 eq_name = self._ode_defs.get(k, "")
                 eq_fn = ODE_PRESETS.get(eq_name) if eq_name else None
                 if eq_fn is not None:
-                    deriv_parts.append(eq_fn(_views[k], _views))
+                    m_params = by_metric.get(k)
+                    if m_params:
+                        _m_view = dict(_views)
+                        _m_view.update(m_params)
+                        deriv_parts.append(eq_fn(_views[k], _m_view))
+                    else:
+                        deriv_parts.append(eq_fn(_views[k], _views))
                 else:
                     deriv_parts.append(np.zeros(n, dtype=np.float64))
             return np.concatenate(deriv_parts)
@@ -261,11 +288,16 @@ class ODEModule(AlgorithmModule):
         arrays_snapshot = {k: v.copy() for k, v in ctx.arrays.items()}
         try:
             sub_dt = ctx.dt / max(self._sub_steps, 1)
+            by_metric = ctx.metadata.get("ode_params_by_metric") or {}
             for _ in range(self._sub_steps):
                 augmented = dict(ctx.arrays)
                 ode_params = ctx.metadata.get("ode_params", {})
                 for k, v in ode_params.items():
                     augmented[k] = float(v)
+                # 真实子步长（P2 修复死键）：旧版 ctx.get("_dt", 1.0) 从未被注入，
+                # 非负钳制幅度恒按 dt=1 计算；Euler 每子步实际推进 sub_dt，
+                # 钳制应按子步长收敛。在 ode_params 合并之后注入 → 实际步长优先。
+                augmented["_dt"] = sub_dt
                 competition_groups = ctx.metadata.get("_competition_groups", None)
                 if competition_groups is not None:
                     augmented["_competition_groups"] = competition_groups
@@ -274,7 +306,17 @@ class ODEModule(AlgorithmModule):
                 for key in keys:
                     eq_name = self._ode_defs.get(key, "")
                     eq_fn = ODE_PRESETS.get(eq_name) if eq_name else None
-                    dydt[key] = eq_fn(ctx.arrays[key], augmented) if eq_fn else np.zeros_like(ctx.arrays[key])
+                    if eq_fn:
+                        # 按指标专属参数覆盖全局值（P1-E8 修复）
+                        m_params = by_metric.get(key)
+                        if m_params:
+                            _m_view = dict(augmented)
+                            _m_view.update(m_params)
+                            dydt[key] = eq_fn(ctx.arrays[key], _m_view)
+                        else:
+                            dydt[key] = eq_fn(ctx.arrays[key], augmented)
+                    else:
+                        dydt[key] = np.zeros_like(ctx.arrays[key])
                 # Phase 2: apply all derivatives simultaneously
                 for key in keys:
                     ctx.arrays[key] = ctx.arrays[key] + dydt[key] * sub_dt

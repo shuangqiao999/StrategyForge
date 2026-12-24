@@ -6,6 +6,7 @@ Non-quantified (narrative) mode never calls this module.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from ._utils import extract_text as _extract_text, parse_json as _parse_json
@@ -104,6 +105,30 @@ async def extract_seed_metrics(
 
     name_set = set(entity_names) if entity_names else None
 
+    # 白名单归一化索引：LLM 输出的实体名常带括号/别名/空格变体，
+    # 精确匹配会静默丢弃这些实体 → 精确/归一化/唯一包含三级匹配
+    _strip_re = re.compile(r'[\s\u3000""\'\'\"\"\'\'()\[\]（）【】《》、,，.。·\-_—–]+')
+
+    def _norm(s: str) -> str:
+        return _strip_re.sub('', str(s or '').lower())
+
+    norm_index: dict[str, str] = {}
+    if name_set:
+        for nm in name_set:
+            norm_index.setdefault(_norm(nm), nm)
+
+    def _resolve_name(raw: str) -> str | None:
+        if raw in (name_set or set()):
+            return raw
+        key = _norm(raw)
+        if not key:
+            return None
+        if key in norm_index:
+            return norm_index[key]
+        hits = [canon for k, canon in norm_index.items()
+                if k and len(k) >= 2 and (k in key or key in k)]
+        return hits[0] if len(hits) == 1 else None
+
     # 实体白名单：只提取 tier1 决策实体，避免把非决策实体的指标也抽进来
     entity_filter = ""
     if name_set:
@@ -157,12 +182,15 @@ async def extract_seed_metrics(
 
     result: dict[str, dict[str, float]] = {}
     metrics_set = set(metrics)
+    dropped_names: list[str] = []
     for entity in data.get("entities", []):
         if not isinstance(entity, dict):
             continue
-        name = str(entity.get("name", "")).strip()
-        if name_set is not None and name not in name_set:
-            continue  # 白名单外的实体，跳过
+        raw_name = str(entity.get("name", "")).strip()
+        name = _resolve_name(raw_name) if name_set is not None else raw_name
+        if name_set is not None and name is None:
+            dropped_names.append(raw_name)
+            continue  # 白名单外（且无法唯一匹配）的实体，跳过
         entity_metrics = entity.get("metrics", {})
         if not name or not isinstance(entity_metrics, dict):
             continue
@@ -179,6 +207,26 @@ async def extract_seed_metrics(
                 continue
         if filtered:
             result[name] = filtered
+
+    # P2-20: 0-1 比例值重标——LLM 有时按 0-1 比例输出指标（如 0.85 表示
+    # 85%），旧版原样当 0.85 分写入初始指标（0-100 分制下几乎全 0 的开局，
+    # 条件效应/淘汰判定全部失真）。保守判据：所有实体的所有提取值均
+    # ≤1.0 时整体 ×100 重标并告警（混合量纲时不动，避免误伤）。
+    _all_vals = [v for _em in result.values() for v in _em.values()]
+    if _all_vals and all(v <= 1.0 for v in _all_vals):
+        result = {name: {m: v * 100.0 for m, v in em.items()}
+                  for name, em in result.items()}
+        logger.warning("[SeedExtractor] 检测到 0-1 比例值（全部 ≤1.0），"
+                       "已 ×100 重标为 0-100 分制")
+
+    if dropped_names:
+        logger.warning("[SeedExtractor] %d 个提取实体无法匹配白名单（已丢弃）: %s",
+                       len(dropped_names), ", ".join(dropped_names[:10]))
+    if name_set:
+        missing = [nm for nm in name_set if nm not in result]
+        if missing:
+            logger.warning("[SeedExtractor] %d/%d 个白名单实体未被提取（将回退规则包默认值）: %s",
+                           len(missing), len(name_set), ", ".join(sorted(missing)[:10]))
 
     logger.info("[SeedExtractor] Extracted %d entities with custom initial metrics", len(result))
     return result

@@ -84,17 +84,41 @@ class DeductionGraphStore:
         self._check_conn()
         # 单条参数化 MERGE+SET（对新建/命中都赋值），一次事务；参数绑定天然防注入。
         # 注意：参数名避开 DESC 关键字，故用 $description 而非 $desc。
+        # P2-5: 空值不覆盖已有属性——graph_builder 多块抽取时，某块返回的
+        # 实体若缺 description/type，旧版无条件 SET 会把先前块积累的
+        # description 冲成空串。coalesce(nullif($x,''), e.x) 语义：
+        # 新值非空→用新值；新值为空→保留旧值（新建节点则为 NULL）。
         with self._lock:
             self._conn.execute(
                 f"MERGE (e:{self.NODE_TABLE} {{id: $id}}) "
-                "SET e.name = $name, e.type = $type, e.description = $description",
-                {"id": entity_id, "name": name, "type": etype, "description": description},
+                "SET e.name = coalesce(nullif($name, ''), e.name), "
+                "e.type = coalesce(nullif($type, ''), e.type), "
+                "e.description = coalesce(nullif($description, ''), e.description)",
+                {"id": entity_id, "name": name or "", "type": etype or "",
+                 "description": description or ""},
             )
 
     def upsert_relation(self, source_id: str, target_id: str,
-                        relation: str, weight: float = 1.0, evidence: str = "") -> None:
+                        relation: str, weight: float = 1.0, evidence: str = "") -> bool:
+        """写入/更新 RELATES 边。返回 True=已写入，False=端点缺失被跳过。
+
+        P1-3: Kuzu 的参数化 MATCH 在端点不存在时静默 no-op（0 行匹配 →
+        MERGE 不执行），建图阶段 LLM 抽出的悬空端点关系会无声丢失。现在
+        先探测端点存在性，缺失时记 warning 并返回 False，调用方可统计
+        丢失关系数。
+        """
         self._check_conn()
         with self._lock:
+            probe = self._conn.execute(
+                f"MATCH (a:{self.NODE_TABLE} {{id: $sid}}), "
+                f"(b:{self.NODE_TABLE} {{id: $tid}}) RETURN a.id LIMIT 1",
+                {"sid": source_id, "tid": target_id},
+            )
+            if not probe.has_next():
+                logger.warning(
+                    "[GraphStore] upsert_relation 端点缺失，跳过关系 %r: %s -> %s",
+                    relation, source_id, target_id)
+                return False
             self._conn.execute(
                 f"MATCH (a:{self.NODE_TABLE} {{id: $sid}}), (b:{self.NODE_TABLE} {{id: $tid}}) "
                 "MERGE (a)-[r:RELATES {relation: $rel}]->(b) "
@@ -102,6 +126,7 @@ class DeductionGraphStore:
                 {"sid": source_id, "tid": target_id, "rel": relation,
                  "w": weight, "ev": evidence},
             )
+            return True
 
     def upsert_agent_node(self, agent_id: str, name: str, persona: str,
                           background: str = "", goals: str = "[]") -> None:
@@ -131,14 +156,19 @@ class DeductionGraphStore:
         # String interpolation for CREATE: Kuzu event nodes use UUIDs (safe) and
         # LLM-generated content (trusted source). MERGE+SET pattern used elsewhere
         # is not compatible with CREATE semantics in Kuzu.
-        safe_id = event_id.replace("'", "\\'")
-        safe_desc = (description or "")[:500].replace("'", "\\'")
-        safe_type = event_type.replace("'", "\\'")
-        safe_ts = timestamp.replace("'", "\\'")
-        safe_aid = agent_id.replace("'", "\\'")
-        safe_tid = (target_id or "").replace("'", "\\'")
-        safe_eff = (effect or "")[:200].replace("'", "\\'")
-        safe_drv = (driver or "")[:16].replace("'", "\\'")
+        # P2-4: 转义顺序修正——Cypher 单引号字符串中字面反斜杠也是转义字符，
+        # 必须先 `\\` → `\\\\` 再 `'` → `\\'`。旧版只转义单引号，描述含
+        # `C:\path` 或 `\\` 时产生非法转义序列（解析错误/内容截断）。
+        def _esc(s: str) -> str:
+            return (s or "").replace("\\", "\\\\").replace("'", "\\'")
+        safe_id = _esc(event_id)
+        safe_desc = _esc((description or "")[:500])
+        safe_type = _esc(event_type)
+        safe_ts = _esc(timestamp)
+        safe_aid = _esc(agent_id)
+        safe_tid = _esc(target_id or "")
+        safe_eff = _esc((effect or "")[:200])
+        safe_drv = _esc((driver or "")[:16])
         rnd = int(round_number)
         with self._lock:
             self._conn.execute(
@@ -257,25 +287,34 @@ class DeductionGraphStore:
                 if aid == cid:
                     continue
                 # 重指出边: alias -> y  ==>  canonical -> y
-                for rel, w, yid in _rows(
+                # P2-6①: RETURN/SET 携带 evidence——旧版只转 relation/weight，
+                # 别名节点上积累的证据文本在合并后丢失（关系可解释性受损）。
+                # P2-6②: 显式跳过自环 yid==aid——旧版仅查 aid==cid，别名自环
+                # 会先被 MERGE 成 c->alias 的新边再随 DETACH DELETE 删除，
+                # 产生无意义的临时写放大。
+                for rel, w, ev, yid in _rows(
                     f"MATCH (a:{self.NODE_TABLE} {{id: $id}})-[r:RELATES]->(y:{self.NODE_TABLE}) "
-                    "RETURN r.relation, r.weight, y.id", {"id": aid}):
-                    if yid == cid:
+                    "RETURN r.relation, r.weight, r.evidence, y.id", {"id": aid}):
+                    if yid == cid or yid == aid:
                         continue
                     self._conn.execute(
                         f"MATCH (c:{self.NODE_TABLE} {{id: $cid}}), (y:{self.NODE_TABLE} {{id: $yid}}) "
-                        "MERGE (c)-[r:RELATES {relation: $rel}]->(y) SET r.weight = $w",
-                        {"cid": cid, "yid": yid, "rel": rel or "", "w": w if w is not None else 1.0})
-                # 重指入边: x -> alias  ==>  x -> canonical
-                for rel, w, xid in _rows(
+                        "MERGE (c)-[r:RELATES {relation: $rel}]->(y) "
+                        "SET r.weight = $w, r.evidence = $ev",
+                        {"cid": cid, "yid": yid, "rel": rel or "",
+                         "w": w if w is not None else 1.0, "ev": ev or ""})
+                # 重指入边: x -> alias  ==>  x -> canonical（同样携带 evidence）
+                for rel, w, ev, xid in _rows(
                     f"MATCH (x:{self.NODE_TABLE})-[r:RELATES]->(a:{self.NODE_TABLE} {{id: $id}}) "
-                    "RETURN r.relation, r.weight, x.id", {"id": aid}):
-                    if xid == cid:
+                    "RETURN r.relation, r.weight, r.evidence, x.id", {"id": aid}):
+                    if xid == cid or xid == aid:
                         continue
                     self._conn.execute(
                         f"MATCH (x:{self.NODE_TABLE} {{id: $xid}}), (c:{self.NODE_TABLE} {{id: $cid}}) "
-                        "MERGE (x)-[r:RELATES {relation: $rel}]->(c) SET r.weight = $w",
-                        {"xid": xid, "cid": cid, "rel": rel or "", "w": w if w is not None else 1.0})
+                        "MERGE (x)-[r:RELATES {relation: $rel}]->(c) "
+                        "SET r.weight = $w, r.evidence = $ev",
+                        {"xid": xid, "cid": cid, "rel": rel or "",
+                         "w": w if w is not None else 1.0, "ev": ev or ""})
                 # 删除别名节点及其残余边
                 self._conn.execute(
                     f"MATCH (a:{self.NODE_TABLE} {{id: $id}}) DETACH DELETE a", {"id": aid})

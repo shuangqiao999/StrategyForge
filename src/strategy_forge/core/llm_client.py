@@ -6,11 +6,13 @@ Only implements what the deduction engine actually uses: chat().
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import httpx
 
@@ -68,6 +70,45 @@ class LLMConnectionError(Exception):
         self.endpoint = endpoint
         self.retries = retries
         self.cause = cause
+
+
+class LLMResponseError(Exception):
+    """LLM 返回 HTTP 200 但响应体结构异常（缺 choices/message 等）。"""
+
+
+def _extract_content(data: Any) -> str:
+    """从 OpenAI 兼容响应体逐层提取 content；结构异常抛带响应片段的明确异常。
+
+    - 网关返回 200+error 体（缺 choices/message）时，旧版直接下标
+      `data["choices"][0]["message"]["content"]` 抛 KeyError 丢失上下文；
+      现抛出带响应前 200 字的 LLMResponseError。
+    - 推理型模型常见 content=null：返回空字符串，保持 -> str 类型契约
+      （旧版透传 None → extract_text 返回 None，违反注解）。
+    """
+    if not isinstance(data, dict):
+        raise LLMResponseError(f"LLM 响应不是 JSON 对象: {str(data)[:200]}")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise LLMResponseError(
+            f"LLM 响应缺少 choices（网关可能返回了错误体）: "
+            f"{json.dumps(data, ensure_ascii=False)[:200]}")
+    first = choices[0]
+    msg = first.get("message") if isinstance(first, dict) else None
+    if not isinstance(msg, dict):
+        raise LLMResponseError(
+            f"LLM 响应缺少 choices[0].message: "
+            f"{json.dumps(data, ensure_ascii=False)[:200]}")
+    content = msg.get("content")
+    if content is None:
+        # 推理型模型常返回 content=null（有效内容在 reasoning_content），
+        # 返回空串保持类型契约，由上层按空输出处理
+        return ""
+    if isinstance(content, list):
+        # 部分网关将 content 返回为块数组 [{"text": ...}, ...]
+        parts = [b.get("text", "") for b in content
+                 if isinstance(b, dict) and isinstance(b.get("text"), str)]
+        content = "".join(parts)
+    return str(content)
 
 
 # ── 预置 JSON Schema 定义，供 DeductionLLMClient.chat_json() 使用 ──
@@ -243,10 +284,9 @@ _JSON_SCHEMAS: dict[str, dict] = {
                     "properties": {
                         "name": {"type": "string"},
                         "aliases": {"type": "array", "items": {"type": "string"}},
-                        "include": {"type": "boolean"},
                         "reason": {"type": "string"},
                     },
-                    "required": ["name", "include"]
+                    "required": ["name"]
                 }
             }
         },
@@ -453,7 +493,9 @@ class DeductionLLMClient:
                 resp = await self._request_with_retry(payload)
             data = resp.json()
             elapsed_ms = int((time.monotonic() - t0) * 1000)
-            content = data["choices"][0]["message"]["content"]
+            # 逐层存在性检查：网关 200+error 体 / content=null 时抛出带响应
+            # 片段的明确异常或返回空串，不再裸下标 KeyError / 透传 None
+            content = _extract_content(data)
             usage = data.get("usage", {})
             stats = TokenStats(
                 prompt_tokens=usage.get("prompt_tokens", 0),

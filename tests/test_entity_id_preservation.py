@@ -10,6 +10,13 @@ import sys
 import tempfile
 from pathlib import Path
 
+# 手动 E2E 脚本：需要 LM Studio + 本地素材，且模块级 setdefault 环境变量、
+# 定义 test_* 函数会被 pytest 误收集（P0-6）。直接 `python tests/...` 运行；
+# pytest 收集时模块级跳过。
+if __name__ != "__main__":
+    import pytest as _pytest
+    _pytest.skip("手动 E2E 脚本：请用 python 直接运行", allow_module_level=True)
+
 os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_MODEL", "google/gemma-4-12b-qat")
 

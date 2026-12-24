@@ -12,6 +12,7 @@ import logging
 import random
 import re
 import uuid
+import zlib
 from collections.abc import Callable
 from string import Template
 from typing import Any
@@ -66,6 +67,11 @@ def _build_causal_feedback(
     round_number: int, name_to_id: dict[str, str],
 ) -> str:
     """构建多段落叙事化因果反馈：自身效应 / 目标影响 / 连锁反应 / 后续反应。"""
+    # 修复（P2）：下划线前缀键是内部交互标记（如 _intel_exposed），不是真实
+    # 指标——旧版原样渲染进反馈文本，把内部实现泄漏进决策 LLM prompt。
+    my_deltas = {k: v for k, v in (my_deltas or {}).items() if not k.startswith("_")}
+    target_deltas = {k: v for k, v in (target_deltas or {}).items() if not k.startswith("_")}
+    auto_deltas = {k: v for k, v in (auto_deltas or {}).items() if not k.startswith("_")}
     parts: list[str] = []
     # 自身效应
     if my_deltas:
@@ -267,6 +273,7 @@ class SimulationEngine:
         cancel_event: Any = None,
         algorithm_modules: list | None = None,
         fsm_override_store: dict | None = None,
+        per_agent_goals: dict[str, list[str]] | None = None,
     ) -> None:
         self.agents = agents
         self.graph = graph
@@ -277,11 +284,44 @@ class SimulationEngine:
         self._preprocessor = preprocessor
         self._chat_fn = chat_fn
         self._immutable_goals: list[str] = list(pre_goals or [])
+        # 实体级不可变目标覆盖 {entity_id: [goals]}：优化器把方案 directive
+        # 只注入"己方"实体，防止对手智能体获知策略污染方案对比
+        self._per_agent_goals: dict[str, list[str]] = dict(per_agent_goals or {})
         self._cancel = cancel_event
         # 蒙特卡洛隔离与可控性参数
         self._persist_events = persist_events
         self._temperature = temperature
         self._rng = random.Random(seed)
+        # 空间初始化种子：与 _rng 同源但独立流——同一推演 seed 必须产生相同的
+        # 初始空间散布（旧版 numpy RNG 无种子，distance_to_enemy 等空间语义不可复现）
+        self._seed = seed
+        # 修复（P3）：str 种子（如会话 id）经 int() 会直接崩溃（ValueError/
+        # TypeError）。现归一化：int 直通；str 先试 int()（数字字符串），失败则
+        # 用稳定 crc32（与 orchestrator 种子口径同源，跨重启可复现）；None→系统随机。
+        if seed is None:
+            self._spatial_seed = random.SystemRandom().getrandbits(31)
+        elif isinstance(seed, int):
+            self._spatial_seed = seed & 0x7FFFFFFF
+        else:
+            try:
+                self._spatial_seed = int(seed) & 0x7FFFFFFF
+            except (TypeError, ValueError):
+                self._spatial_seed = zlib.crc32(str(seed).encode("utf-8")) & 0x7FFFFFFF
+        # ── D4: 二阶复盘数据结构（必须实例级初始化！）──
+        # 旧版定义为类级可变属性 + hasattr 守卫：hasattr 沿实例→类链查找，
+        # 类属性存在时守卫恒为假 → 所有 SimulationEngine 实例共享同一 dict，
+        # 优化器 M×N 并行 run 与主会话的纠错队列/事件分类日志互相串写，
+        # 隔离承诺被打破。现改为 __init__ 无条件实例级初始化。
+        self._pending_corrections: dict[str, list] = {}
+        self._event_category_log: dict[str, dict] = {}
+        self._reflection_baselines: dict[str, dict[str, float]] = {}
+        # 修复（第二轮审计）：指标告急反思冷却记录（agent_id → 触发轮号）
+        self._last_metric_alert_round: dict[str, int] = {}
+        # 反思轮间隔初始化：改用已播种的 self._rng（旧版用未播种全局 random，
+        # 跨重启不可复现）
+        self._last_reflection_round_n: dict[str, int] = {
+            a.entity_id: self._rng.randint(0, 2) for a in agents
+        }
         # 量化模式参数（rule_engine 非空即进入量化模式）
         self._rule_engine = rule_engine
         self._states: dict[str, Any] = states or {}
@@ -333,6 +373,7 @@ class SimulationEngine:
             temperature=temperature,
             enable_multi_action=self._enable_multi_action,
             max_actions=self._max_actions,
+            per_agent_goals=self._per_agent_goals,
         )
 
         # A. 关系反哺：开局一次性从 Kuzu 预取盟友/对手并播种信任(关系在一次推演内静态)
@@ -465,11 +506,42 @@ class SimulationEngine:
         return (base + " " + " ".join(names)).strip() if names else base
 
     def get_state(self) -> dict[str, Any]:
-        """导出暂态快照供暂停时持久化。"""
+        """导出暂态快照供暂停时持久化。
+
+        修复（P2 快照补全）：旧版只存事件/情报/人格等"内容态"，漏掉决定
+        推演可复现性的"机制态"——_rng 流状态、FSM 跨轮 blob、空间状态、
+        rollout 基线、行动去重提示。恢复后这些全部重置 → 同一 session 的
+        推演在暂停恢复后行为突变，"可复现推演"承诺不成立。现全部补齐。
+        """
+        # _rng 流状态：JSON 化（tuple→list；gauss_next 为 None 或 float）
+        try:
+            _rs = self._rng.getstate()
+            rng_state: dict[str, Any] = {
+                "version": int(_rs[0]),
+                "internal": [int(x) for x in _rs[1]],
+                "gauss_next": float(_rs[2]) if _rs[2] is not None else None,
+            }
+        except Exception:
+            rng_state = None
+        # 空间状态：numpy 数组 → 嵌套 list（恢复时重建 SpatialState）
+        sp_raw: dict[str, Any] | None = None
+        sp = getattr(self, "_spatial_state", None)
+        if sp is not None:
+            sp_raw = {}
+            for fname in ("positions", "velocities", "masses", "radii", "forces"):
+                arr = getattr(sp, fname, None)
+                if arr is not None:
+                    try:
+                        sp_raw[fname] = np.asarray(arr).tolist()
+                    except Exception:
+                        pass
         return {
-            "_event_history": list(self._event_history[-100:]),
+            # 修复（P2）：内存上限 200 → 快照全量保存（旧版 [-100:] 恢复即永久丢一半）
+            "_event_history": list(self._event_history[-200:]),
             "_narrative_env": dict(getattr(self, "_narrative_env", {})),
-            "_agent_knowledge": {k: [dict(e) for e in v[-200:]]
+            # 修复（第二轮审计）：内存上限 500（L2355 截断）——快照旧版只存
+            # 200 → 暂停恢复后永久丢失最近 300 条知识队列。对齐 500。
+            "_agent_knowledge": {k: [dict(e) for e in v[-500:]]
                                  for k, v in getattr(self, "_agent_knowledge", {}).items()},
             "_intel_bonuses": {k: dict(v) for k, v in
                                getattr(self, "_intel_bonuses", {}).items()},
@@ -481,6 +553,7 @@ class SimulationEngine:
             "_env_snapshots": {k: [dict(s) for s in v]
                                for k, v in getattr(self, "_env_snapshots", {}).items()},
             "_last_reflection_round_n": dict(getattr(self, "_last_reflection_round_n", {})),
+            "_last_metric_alert_round": dict(getattr(self, "_last_metric_alert_round", {})),
             "_last_round_outcomes": dict(getattr(self, "_last_round_outcomes", {})),
             "_prev_rel_map": {k: {"allies": list(v.get("allies", [])),
                                   "opponents": list(v.get("opponents", []))}
@@ -488,6 +561,43 @@ class SimulationEngine:
             "_rule_registry": {a.entity_id: [dict(r) for r in getattr(a, "_rule_registry", [])]
                                for a in self.agents},
             "_target_models": {k: dict(v) for k, v in getattr(self, "_target_models", {}).items()},
+            # ── 以下为快照补全新增 ──
+            "_rng_state": rng_state,
+            # FSM 跨轮状态四件套（blob 已按 entity_id 键化，JSON 安全）
+            "_fsm_state_blob": getattr(self, "_last_fsm_state_blob", None),
+            "_fsm_states_map": dict(getattr(self, "_last_fsm_states_map", {}) or {}),
+            "_fsm_actions_map": {k: dict(v) for k, v in
+                                 (getattr(self, "_last_fsm_actions_map", {}) or {}).items()},
+            "_fsm_command_states": sorted(getattr(self, "_last_fsm_command_states", set()) or set()),
+            "_spatial_state": sp_raw,
+            "_spatial_seed": int(getattr(self, "_spatial_seed", 0) or 0),
+            # rollout 前瞻基线
+            "_enable_rollout": bool(getattr(self, "_enable_rollout", False)),
+            "_baseline_decisions": {k: dict(v) for k, v in
+                                    getattr(self, "_baseline_decisions", {}).items()
+                                    if isinstance(v, dict)},
+            # 行动去重提示（reasoner 持有，跨轮防重复同一动作）
+            "_recent_actions": {k: list(v) for k, v in
+                                getattr(self.reasoner, "_recent_actions", {}).items()},
+            "_recent_action_types": {k: list(v) for k, v in
+                                     getattr(self.reasoner, "_recent_action_types", {}).items()},
+            # ToM 待处理更新（跨同步/异步边界传递，暂停时可能非空）
+            "_pending_tom_updates": {k: list(v) for k, v in
+                                     getattr(self, "_pending_tom_updates", {}).items()},
+            # ── 修复（第二轮审计）：补漏三块机制态 ──
+            # 旧版缺失 → 暂停/恢复后：D4 冷静纠错丢失冲动快照（_pending_corrections）、
+            # D5 事件分类历史清零（_event_category_log）、智能体间信任关系
+            # 全部重置（reasoner._trust_matrix）。恢复后行为突变且不可察觉。
+            "_pending_corrections": {k: [dict(e) for e in v if isinstance(e, dict)]
+                                     for k, v in getattr(self, "_pending_corrections", {}).items()
+                                     if isinstance(v, list)},
+            "_event_category_log": {k: {c: [dict(e) for e in lst if isinstance(e, dict)]
+                                        for c, lst in v.items() if isinstance(lst, list)}
+                                    for k, v in getattr(self, "_event_category_log", {}).items()
+                                    if isinstance(v, dict)},
+            "_trust_matrix": {k: dict(v) for k, v in
+                              getattr(self.reasoner, "_trust_matrix", {}).items()
+                              if isinstance(v, dict)},
         }
 
     def restore_state(self, saved: dict[str, Any]) -> None:
@@ -502,6 +612,7 @@ class SimulationEngine:
         self._reflection_baselines = saved.get("_reflection_baselines", {})
         self._env_snapshots = saved.get("_env_snapshots", {})
         self._last_reflection_round_n = saved.get("_last_reflection_round_n", {})
+        self._last_metric_alert_round = saved.get("_last_metric_alert_round", {})
         self._last_round_outcomes = saved.get("_last_round_outcomes", {})
         self._prev_rel_map = saved.get("_prev_rel_map", {})
         # 恢复规则注册表（含同步影子）
@@ -510,6 +621,93 @@ class SimulationEngine:
             a._rule_registry = [dict(r) for r in registry.get(a.entity_id, [])]
             self._rebuild_shadow(a)
         self._target_models = saved.get("_target_models", {})
+
+        # ── 以下为快照补全新增（缺失时静默跳过，兼容旧快照）──
+        rng_state = saved.get("_rng_state")
+        if isinstance(rng_state, dict) and rng_state.get("internal"):
+            try:
+                # JSON 把 tuple 转成 list → setstate 要求 tuple，显式还原
+                self._rng.setstate((int(rng_state.get("version", 3)),
+                                    tuple(rng_state["internal"]),
+                                    rng_state.get("gauss_next")))
+            except (TypeError, ValueError) as e:
+                logger.warning("[Simulator] RNG 状态恢复失败（继续用新种子流）: %s", e)
+        blob = saved.get("_fsm_state_blob")
+        if isinstance(blob, dict) and blob:
+            self._last_fsm_state_blob = blob
+        fsm_states = saved.get("_fsm_states_map")
+        if isinstance(fsm_states, dict):
+            self._last_fsm_states_map = {k: str(v) for k, v in fsm_states.items()}
+        fsm_actions = saved.get("_fsm_actions_map")
+        if isinstance(fsm_actions, dict):
+            self._last_fsm_actions_map = {k: dict(v) for k, v in fsm_actions.items()
+                                          if isinstance(v, dict)}
+        fsm_cmd = saved.get("_fsm_command_states")
+        if isinstance(fsm_cmd, list):
+            self._last_fsm_command_states = set(str(c) for c in fsm_cmd)
+        sp_raw = saved.get("_spatial_state")
+        if isinstance(sp_raw, dict) and sp_raw:
+            try:
+                from strategy_forge.algorithms.base import SpatialState
+                sp = SpatialState()
+                for fname in ("positions", "velocities", "masses", "radii", "forces"):
+                    arr = sp_raw.get(fname)
+                    if arr is not None:
+                        setattr(sp, fname, np.array(arr, dtype=np.float64))
+                self._spatial_state = sp
+            except Exception as e:
+                logger.warning("[Simulator] 空间状态恢复失败（下轮重新初始化）: %s", e)
+        seed_saved = saved.get("_spatial_seed")
+        if isinstance(seed_saved, int) and seed_saved > 0:
+            # 仅在原种子有效时覆盖（0/负数视为无种子，保持构造期值）
+            self._spatial_seed = seed_saved
+        self._enable_rollout = bool(saved.get("_enable_rollout", False))
+        baseline = saved.get("_baseline_decisions")
+        if isinstance(baseline, dict):
+            self._baseline_decisions = {k: dict(v) for k, v in baseline.items()
+                                        if isinstance(v, dict)}
+        ra = saved.get("_recent_actions")
+        if isinstance(ra, dict):
+            # reasoner 侧用 defaultdict(list) 且直接 [] 访问——必须保持类型
+            from collections import defaultdict as _dd
+            self.reasoner._recent_actions = _dd(
+                list, {k: [str(x) for x in v] for k, v in ra.items() if isinstance(v, list)})
+        rat = saved.get("_recent_action_types")
+        if isinstance(rat, dict):
+            from collections import defaultdict as _dd
+            self.reasoner._recent_action_types = _dd(
+                list, {k: [str(x) for x in v] for k, v in rat.items() if isinstance(v, list)})
+        tom = saved.get("_pending_tom_updates")
+        if isinstance(tom, dict):
+            self._pending_tom_updates = {k: [str(x) for x in v]
+                                         for k, v in tom.items() if isinstance(v, list)}
+
+        # ── 修复（第二轮审计）：快照补全三块的恢复侧（缺失时静默跳过，兼容旧快照）──
+        pc = saved.get("_pending_corrections")
+        if isinstance(pc, dict):
+            self._pending_corrections = {k: [dict(e) for e in v if isinstance(e, dict)]
+                                         for k, v in pc.items() if isinstance(v, list)}
+        ecl = saved.get("_event_category_log")
+        if isinstance(ecl, dict):
+            self._event_category_log = {k: {c: [dict(e) for e in lst if isinstance(e, dict)]
+                                            for c, lst in v.items() if isinstance(lst, list)}
+                                        for k, v in ecl.items() if isinstance(v, dict)}
+        tm = saved.get("_trust_matrix")
+        if isinstance(tm, dict):
+            # reasoner 侧用嵌套 defaultdict 且 record_interaction 直接 [] 访问
+            # ——必须保持类型，否则新 source 键 KeyError
+            from collections import defaultdict as _dd
+            restored_tm = _dd(lambda: _dd(float))
+            for src, targets in tm.items():
+                if not isinstance(targets, dict):
+                    continue
+                for tgt, val in targets.items():
+                    try:
+                        restored_tm[src][str(tgt)] = float(val)
+                    except (TypeError, ValueError):
+                        continue
+            self.reasoner._trust_matrix = restored_tm
+
 
     # ── 用户强制 override ──
     def _pop_override(self, agent: Any) -> dict | None:
@@ -525,6 +723,9 @@ class SimulationEngine:
         if key is None:
             return None
         ov = store[key]
+        # 修复（第二轮审计）：记录原 store 键——取消轮回退时需要原样归还
+        # （store 键可能是 agent 名称而非 entity_id，无法事后反推）
+        ov["_ov_store_key"] = key
         try:
             remaining = int(ov.get("remaining", 1))
         except (TypeError, ValueError):
@@ -688,10 +889,11 @@ class SimulationEngine:
         return 1
 
     # ── D4: 二阶复盘数据结构 ──
-    _pending_corrections: dict = {}      # agent_id → list[{round, raw_rule, trigger}]
-    _event_category_log: dict = {}       # agent_id → {category: [rounds]}
-    _rule_history: dict = {}             # agent_id → [{"round":R, "rule":str, "status":"active"|"retired"}]
-    _strategy_depth: dict = {}           # agent_id → 0=正常 1=谨慎 2=危机 3=重构
+    # 注意：_pending_corrections / _event_category_log / _reflection_baselines /
+    # _last_reflection_round_n 一律在 __init__ 中做**实例级**初始化，
+    # 禁止在此定义类级可变默认值（会让所有实例共享同一对象，且使 hasattr
+    # 懒初始化守卫恒失效）。旧版的 _rule_history/_strategy_depth 为零读写死
+    # 属性，已删除。
 
     # ── D1-D4 多模式 Prompt 模板 ──
     _PROMPT_EMOTIONAL = """你是 {name} 的本能反应层。刚刚经历了：{trigger_summary}
@@ -891,8 +1093,14 @@ class SimulationEngine:
         last_r = self._last_reflection_round_n.get(agent_id, 0)
 
         def _own_active_events() -> list:
-            return [e for e in self._event_history[-10:]
-                    if e.get("agent") == agent_id and e.get("action", "") != "observe"]
+            # 修复（第二轮审计）：旧版在全局最近 10 条事件内按 agent 过滤——
+            # 智能体多时，该 agent 的近期行动极易被其他 agent 的事件挤出
+            # 全局窗口 → 条件3/5 的"有自身素材"判据恒假，长期无反思保护与
+            # 内源自省对该 agent 永不触发。现按全历史（上限 200 条）过滤后
+            # 取该 agent 自己的最近 10 条主动行动。
+            own = [e for e in self._event_history
+                   if e.get("agent") == agent_id and e.get("action", "") != "observe"]
+            return own[-10:]
 
         # 条件1：环境累积剧变
         total_drift = 0.0
@@ -923,7 +1131,13 @@ class SimulationEngine:
             for m, v in getattr(state, "metrics", {}).items():
                 thr = thr_map.get(m, 0)
                 if thr > 0 and v <= thr * 1.3:
-                    return f"指标告急({m}={v:.0f},阈={thr:.0f})"
+                    # 修复（第二轮审计）：冷却——旧版指标持续低于告警线期间
+                    # 每轮都触发一次反思 LLM 调用（可达多轮），烧 token 且
+                    # 日志刷屏。现每 agent 至多每 3 轮触发一次。
+                    last_alert = self._last_metric_alert_round.get(agent_id, -10)
+                    if round_number - last_alert >= 3:
+                        self._last_metric_alert_round[agent_id] = round_number
+                        return f"指标告急({m}={v:.0f},阈={thr:.0f})"
         # 条件5: 内源主动自省（每5轮，但要有足够自身素材才触发）
         if round_number > 0 and round_number % 5 == 0 and len(_own_active_events()) >= 2:
             return "内源主动自省"
@@ -986,6 +1200,12 @@ class SimulationEngine:
             if ratio >= _reg.sim_fail_threshold:
                 first = next((r for r in results if isinstance(r, LLMConnectionError)), None)
                 raise ConnectionFailureError(str(first) if first else f"连接故障：{conn_fails}/{len(ordered)} agent 无法连接 LLM")
+        # 修复（第二轮审计）：取消轮不提交——取消发生在决策 gather 之后时，
+        # 旧版仍把已完成 agent 的动作写入事件历史/图谱/向量库（不可逆落盘）
+        # 并正常返回该轮 → "半提交轮"污染后续轮次与报告。现立即 raise，
+        # 本轮决策整体丢弃，状态不动，暂停快照保持轮前状态。
+        if self._cancel is not None and self._cancel.is_set():
+            raise _PhaseCancelledError()
         for agent, action in zip(ordered, results, strict=False):
             if isinstance(action, BaseException):
                 self._log("simulation", f"agent {agent.name} 决策失败: {action}")
@@ -1030,7 +1250,12 @@ class SimulationEngine:
                         _an = getattr(
                             next((a for a in self.agents if a.entity_id == action.agent_id), None),
                             "name", action.agent_id[:8])
-                        self._preprocessor.add_event_memory(
+                        # 修复（A5）：add_event_memory 内含同步 HTTP 嵌入调用
+                        # （_sync_embed_single，timeout=60s）+ LanceDB 写入，直接在
+                        # 事件循环上执行会阻塞所有并发智能体协程。offload 到线程池。
+                        # 事件在"下一轮"决策才被召回，无同轮内顺序依赖，并发安全。
+                        await asyncio.to_thread(
+                            self._preprocessor.add_event_memory,
                             content=action.content,
                             agent_id=action.agent_id,
                             round_number=round_number,
@@ -1044,9 +1269,11 @@ class SimulationEngine:
                                      action.agent_id, e)
 
         # ── 事件驱动反思：初始化基础设施 + 检测关键事件 ──
+        # 正常路径已在 __init__ 实例级初始化；此处懒兜底仅服务于
+        # SimulationEngine.__new__ 白盒构造（绕过 __init__）的历史用法。
         if not hasattr(self, "_reflection_baselines"):
-            self._reflection_baselines: dict[str, dict[str, float]] = {}
-            self._last_reflection_round_n: dict[str, int] = {}
+            self._reflection_baselines = {}
+            self._last_reflection_round_n = {}
             import random as _random
             for agent in self.agents:
                 self._last_reflection_round_n[agent.entity_id] = _random.randint(0, 2)
@@ -1182,7 +1409,7 @@ class SimulationEngine:
 
         # D2 趋势：记录本轮环境快照
         for a in self.agents:
-            self._record_env_snapshot(a.entity_id)
+            self._record_env_snapshot(a.entity_id, round_number)
 
         # ── D6.2: 并行回溯悔悟 ──
         if round_number > 0 and round_number % 5 == 0:
@@ -1378,9 +1605,15 @@ class SimulationEngine:
         for i in range(1, len(snaps)):
             prev = snaps[i - 1]
             curr = snaps[i]
-            round_tag = f"R{i}→R{i+1}"
+            # 修复（第二轮审计）：优先用快照内真实轮号（旧版无轮号，
+            # 下标标签在截断/延迟记录时与真实轮次错位）
+            pr, cr = prev.get("_round"), curr.get("_round")
+            round_tag = f"R{pr}→R{cr}" if pr is not None and cr is not None \
+                else f"R{i}→R{i+1}"
             changes = []
             for k in curr:
+                if k.startswith("_"):
+                    continue  # 内部元数据键（_round）不参与指标 diff
                 d = curr[k] - prev.get(k, curr[k])
                 if abs(d) >= 2:
                     direction = "+" if d > 0 else ""
@@ -1389,11 +1622,17 @@ class SimulationEngine:
                 lines.append(f"{round_tag}: {', '.join(changes)}")
         return " ｜ ".join(lines) if lines else "（无显著变化）"
 
-    def _record_env_snapshot(self, agent_id: str) -> None:
-        """记录当前环境快照至趋势历史（保留最近5轮）。"""
+    def _record_env_snapshot(self, agent_id: str, round_number: int) -> None:
+        """记录当前环境快照至趋势历史（保留最近5轮）。
+
+        修复（第二轮审计）：快照旧版不存轮号，_build_env_trend 用列表下标
+        编造 "R{i}→R{i+1}"——历史截断（>5 轮）或记录起点非第 1 轮时，
+        趋势段的轮号标签与真实轮次错位，LLM 把 R6 的变化读成 R1。
+        现随快照存真实轮号（"_round" 键，下划线前缀避免污染指标 diff）。
+        """
         if not hasattr(self, "_env_snapshots"):
             self._env_snapshots = {}
-        snap = dict(self._narrative_env)
+        snap = {"_round": int(round_number), **dict(self._narrative_env)}
         hist = self._env_snapshots.setdefault(agent_id, [])
         hist.append(snap)
         if len(hist) > 5:
@@ -1558,7 +1797,7 @@ class SimulationEngine:
             f"- {k}: {v:.0f}" for k, v in self._narrative_env.items()
         )
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
-        from ._utils import extract_json
+        from ._utils import extract_json, extract_text
         client = LLMClient()
         import re as _re
 
@@ -1582,7 +1821,12 @@ class SimulationEngine:
                     schema_name="env_impact", temperature=0.2,
                     max_tokens=100,
                 )
-                data = extract_json(str(resp))
+                # 修复（第二轮审计 P1）：chat_json 返回 DeductionLLMResponse
+                # dataclass，旧版 extract_json(str(resp)) 解析的是 dataclass
+                # repr（"DeductionLLMResponse(content='...')"）→ 恒解析失败
+                # → 叙事环境变量永久惰性化（随机环境波动从未生效）。
+                # 现经 extract_text 提取真实文本再解析。
+                data = extract_json(extract_text(resp))
                 if isinstance(data, dict):
                     for k, v in data.items():
                         if k in total_deltas:
@@ -1704,6 +1948,10 @@ class SimulationEngine:
             if sel.get("target"):
                 self.reasoner.record_interaction(
                     agent.entity_id, sel["target"], action_data["action"], action_data["content"])
+        except LLMConnectionError:
+            # 连接故障直接上抛给 process_agent 的指数退避重试环；
+            # 不再落入内联兜底（连接已断，兜底调用同样会失败且浪费重试周期）
+            raise
         except Exception as e:
             logger.warning("[Simulator] Reasoner failed for %s, using inline prompt: %s", agent.name, e)
             # ── Fallback: inline prompt ──
@@ -1725,6 +1973,8 @@ class SimulationEngine:
                     response = await client.chat_json(messages, system=system, schema_name="action_fallback", temperature=0.6, max_tokens=1500)
                     content = extract_text(response)
                 action_data = _parse_action_json(content)
+            except LLMConnectionError:
+                raise  # 内联兜底也连接失败 → 上抛给重试环
             except Exception as e2:
                 logger.warning("[Deduction] Agent %s decision failed: %s", agent.name, e2)
                 return None
@@ -1822,11 +2072,17 @@ class SimulationEngine:
                                 }
                                 break
 
-                # 累积评分：考察 agent 自身的指标健康度
+                # 累积评分：考察 agent 自身的指标健康度。
+                # 使用 rule_engine.health_score：剔除负向指标（如 fatigue）并作为惩罚项，
+                # 旧版直接全指标求和/100 会把"疲劳高"当成优势，导致 rollout 选错候选。
                 if agent.entity_id in cloned_states:
                     st = cloned_states[agent.entity_id]
-                    for m, v in st.metrics.items():
-                        total_score += v / 100.0  # 简单加权
+                    hs = getattr(rule_engine, "health_score", None)
+                    if callable(hs):
+                        total_score += float(hs(st))
+                    else:  # 兼容旧版规则引擎：等权平均（无负向指标修正）
+                        total_score += (sum(v / 100.0 for v in st.metrics.values())
+                                        / max(1, len(st.metrics)))
 
             cand["_future_score"] = round(total_score / max(lookahead, 1), 2)
             cand["_rollout_lookahead"] = lookahead
@@ -2198,27 +2454,142 @@ class SimulationEngine:
             self._agent_knowledge[agent_id] = remaining
         return ripe
 
+    def _grant_intel_bonuses(self, decisions: list[dict[str, Any]],
+                             states: dict[str, Any],
+                             inter_by_actor: dict[str, list[dict[str, Any]]]) -> None:
+        """谍报信息优势授予（从轮结算内联逻辑提取，行为不变，便于回归测试）。
+
+        决策 target（名称/多目标分隔符）归一化为 entity_id 后与 interactions
+        的 target（entity_id 口径）比较；命中含 _intel_exposed 标记的交互则
+        为 (actor, target名称) 累积 +2.0 信息优势（上限 5.0，供事件传递
+        延迟/失真折扣消费，见 _dispatch_events）。
+        """
+        for dec in decisions:
+            actor = dec.get("actor_id", "")
+            tgts = dec.get("target", "")
+            tgts_list = [t.strip() for t in re.split(r'[,，、;；]', str(tgts or "")) if t.strip()]
+            for tgt in tgts_list:
+                tgt_id = self._name_to_id.get(tgt)
+                if not tgt_id or tgt_id not in states:
+                    continue
+                inter = next((it for it in inter_by_actor.get(actor, [])
+                              if it.get("target") == tgt_id), None)
+                if not inter:
+                    continue
+                if any("_intel_exposed" in str(k) for k in inter.get("deltas", {})):
+                    bonus = self._intel_bonuses.setdefault(actor, {}).get(tgt, 0.0)
+                    self._intel_bonuses.setdefault(actor, {})[tgt] = min(5.0, bonus + 2.0)
+                    self._log("simulation", f"[谍报] {actor} 对 {tgt} 获得信息优势 (+2.0, 总和={bonus+2.0:.1f})")
+
     def _update_reputation_after_round(self, decisions: list[dict[str, Any]],
                                         name_to_id: dict[str, str]) -> None:
         """根据本轮交互自动更新 agent 间的信任度。"""
+        id_to_name = {v: k for k, v in name_to_id.items()}
         for dec in decisions:
             actor = dec.get("actor_id", "")
             action = dec.get("action_type", "")
-            target_id = dec.get("target", "")
             intensity = float(dec.get("intensity", 0.5))
-            if not actor or not target_id:
+            if not actor:
                 continue
-            target_name = next((k for k, v in name_to_id.items() if v == target_id), "")
-            if not target_name:
+            # 修复（第二轮审计）：多目标拆分——LLM 常输出 "A、B" 形式；旧版把
+            # 整串当单一 target → id→name 与名称查找都落空 → 信任更新静默
+            # 跳过。拆分口径与 _grant_intel_bonuses 的 re.split 多分隔符对齐。
+            raw_target = str(dec.get("target", "") or "")
+            targets = [t.strip() for t in re.split(r'[,，、;；]', raw_target) if t.strip()]
+            if not targets:
                 continue
             delta = 0.0
             if action in self.reasoner._TRUST_HOSTILE_ACTIONS:
                 delta = -2.5 * intensity
             elif action in self.reasoner._TRUST_FRIENDLY_ACTIONS:
                 delta = +1.5 * intensity
-            if abs(delta) > 0.01:
+            if abs(delta) <= 0.01:
+                continue
+            for target_id in targets:
+                # target 可能是实体 id 或名称（LLM 常直接输出名称）；旧版只做
+                # id→name 反向查找，target 为名称时永远查不到 → 信任矩阵不更新
+                if target_id in name_to_id:
+                    target_name = target_id
+                else:
+                    target_name = id_to_name.get(target_id, "")
+                if not target_name:
+                    continue
                 self.reasoner.adjust_trust(actor, target_name, delta)
-                self.reasoner.adjust_trust(target_name, actor, delta * 0.6)
+                # 对称更新：信任矩阵约定为 [源 entity_id][目标 name]（见 seed_trust
+                # 与 _dispatch_events 的 get_trust(a_id, name) 查找）。旧版传
+                # (target_name, actor)，两个键全部颠倒 → 写入永远读不到。
+                target_eid = name_to_id.get(target_name, "")
+                actor_name = id_to_name.get(actor, "")
+                if target_eid and actor_name:
+                    self.reasoner.adjust_trust(target_eid, actor_name, delta * 0.6)
+
+    def _schedule_delay_effects(self, re_engine: Any, states: dict[str, Any],
+                                decisions: list[dict], round_number: int) -> None:
+        """轮后调度延迟效应（自定义规则包 delay_effects）。
+
+        修复（P3）：① 淘汰锁定——死实体（is_alive==False）不再调度延迟，
+        与结算侧 resolve_delays 的 is_alive 守卫对齐（旧版死实体仍累积
+        _pending_delays，永不结算且随快照膨胀）。② 自定义规则包的
+        delay/effects 值可能非数值（str/null）——int()/乘法会抛 TypeError
+        中断整轮结算，现逐项防御跳过。提取为方法供单元测试。
+        """
+        for dec in decisions:
+            actor = dec.get("actor_id")
+            if actor not in states:
+                continue
+            if not re_engine.is_alive(states[actor]):
+                continue
+            for action, sub_intensity, _target in re_engine._iter_subactions(dec):
+                delay_cfg = re_engine.pack.get("delay_effects", {}).get(action)
+                if not delay_cfg or sub_intensity <= 0:
+                    continue
+                try:
+                    dr = int(delay_cfg.get("delay", 1))
+                except (TypeError, ValueError):
+                    dr = 1
+                eff: dict[str, float] = {}
+                for k, v in (delay_cfg.get("effects", {}) or {}).items():
+                    try:
+                        eff[k] = float(v) * sub_intensity
+                    except (TypeError, ValueError):
+                        continue
+                if eff:
+                    states[actor].schedule_delays(round_number, dr, eff)
+
+    def _flush_final_delays(self, re_engine: Any, states: dict[str, Any],
+                            round_number: int, ranges: dict[str, Any],
+                            force: bool = False) -> None:
+        """末轮冲刷：apply_round 超过 total_rounds 的延迟旧版永不结算、静默丢失。
+
+        末轮把所有剩余待决延迟立即结算（仍受淘汰锁定：死实体的待决延迟
+        直接丢弃不应用，防止出局实体指标复活）。提取为方法供单元测试。
+
+        修复（第二轮审计）：新增 force 参数——编排器提前终止（目标收敛
+        break / 全灭 break）时实际末轮 < total_rounds，旧版守卫恒假 →
+        待决延迟永不结算、静默丢失，终局裁决与叙事可能矛盾。force=True
+        时无视 total_rounds 守卫立即冲刷。
+        """
+        if not force and (self.total_rounds <= 0 or round_number < self.total_rounds):
+            return
+        for eid, st in states.items():
+            if not re_engine.is_alive(st):
+                st.flush_delays()  # 丢弃，不应用
+                continue
+            flush_d = st.flush_delays()
+            if flush_d:
+                st.apply_deltas(flush_d, round_number, ranges)
+
+    def flush_pending_delays_final(self, round_number: int) -> None:
+        """强制结算全部待决延迟（编排器提前终止时调用：收敛/全灭 break）。
+
+        仅量化模式有效（叙事模式无延迟效应机制）。调用方应传入实际末轮
+        轮号（结算历史记账用）。
+        """
+        if not self._quantified or self._rule_engine is None or not self._states:
+            return
+        ranges = self._rule_engine.ranges()
+        self._flush_final_delays(self._rule_engine, self._states,
+                                 round_number, ranges, force=True)
 
     async def _run_round_quantified(self, round_number: int) -> SimulationRound:
         from datetime import datetime
@@ -2453,7 +2824,11 @@ class SimulationEngine:
                     await asyncio.sleep(delay)
 
         if self._cancel is not None and self._cancel.is_set():
-            return sim_round
+            # 修复（第二轮审计）：取消轮不提交——旧版此处返回空轮，编排器
+            # 仍会把它追加进 rounds 列表并递增 current_round → 暂停快照里
+            # 出现 0 动作的幽灵轮，报告时间线多出一个空轮。现立即 raise，
+            # 该轮不提交，快照保持轮前状态。
+            raise _PhaseCancelledError()
         # ── FSM 分流：上一轮的 FSM 状态决定本轮哪些代理走 LLM ──
         fsm_state_map = getattr(self, "_last_fsm_states_map", None) or {}
         fsm_action_map = getattr(self, "_last_fsm_actions_map", None) or {}
@@ -2505,6 +2880,23 @@ class SimulationEngine:
 
         # 按 ordered 原序装配 decisions（跳过 override/FSM 之外未成功的项）
         decisions: list[dict[str, Any]] = [p for p in plan if p is not None]
+        # 修复（第二轮审计）：取消轮不提交——取消发生在决策阶段之后、结算
+        # 之前时，旧版会以"部分/空决策"完成结算并提交该轮（半结算状态
+        # 扭曲后续轮次与终局裁决）。现立即 raise，状态不动。
+        if self._cancel is not None and self._cancel.is_set():
+            # 归还 plan 装配期间已弹出的用户强制 override（_pop_override
+            # 已消费 remaining），否则本轮用户干预被静默吞掉
+            store = self._fsm_override_store
+            for p in plan:
+                if isinstance(p, dict) and p.get("driver") == "forced" and store is not None:
+                    try:
+                        p["remaining"] = int(p.get("remaining", 0)) + 1
+                    except (TypeError, ValueError):
+                        p["remaining"] = 1
+                    key = p.get("_ov_store_key") or p.get("actor_id")
+                    if key:
+                        store[key] = p
+            raise _PhaseCancelledError()
         # raw_results kept below for backward compat
         raw_results = decisions
 
@@ -2520,19 +2912,26 @@ class SimulationEngine:
                 }
 
         # ── 轮前：自动效应（条件触发，逐实体结算）+ 延迟效应到期结算 ──
+        # 淘汰锁定：已死实体(is_alive==False)跳过结算，防止自动效应/延迟效应
+        # 让出局实体指标复活（旧版对全部 states 无差别结算 → 死人回血）。
         ranges = re_engine.ranges()
         auto_deltas = re_engine.evaluate_auto_effects(states)
         for eid, d in auto_deltas.items():
-            if eid in states:
+            if eid in states and re_engine.is_alive(states[eid]):
                 states[eid].apply_deltas(d, round_number, ranges)
         for eid, st in states.items():
             delay_d = st.resolve_delays(round_number)
-            if delay_d:
+            if delay_d and re_engine.is_alive(st):
                 st.apply_deltas(delay_d, round_number, ranges)
 
         # 轮初快照(批量应用语义) + 交互解算（收集逐交互归因，供因果链硬档写入）
         deltas, interactions = re_engine.resolve_round(
             states, decisions, self._name_to_id, self._env, collect_interactions=True)
+        # 淘汰锁定（保守版）：死实体不参与本轮结算——自身效应与作为目标受击
+        # 的增量一并丢弃，避免 resolve_round 把 delta 写给已出局实体。
+        for _eid in list(deltas.keys()):
+            if _eid in states and not re_engine.is_alive(states[_eid]):
+                del deltas[_eid]
         inter_by_actor: dict[str, list[dict[str, Any]]] = {}
         for _it in interactions:
             bucket = inter_by_actor.get(_it["actor"])
@@ -2542,10 +2941,11 @@ class SimulationEngine:
                 bucket.append(_it)
         # Bulk JIT delta application for large entity counts
         if len(states) >= 20:
-            _bulk_apply_deltas(states, deltas, ranges, re_engine.metrics())
+            _bulk_apply_deltas(states, deltas, ranges, re_engine.metrics(),
+                               round_number=round_number, is_alive_fn=re_engine.is_alive)
         else:
             for eid, d in deltas.items():
-                if eid in states:
+                if eid in states and re_engine.is_alive(states[eid]):
                     states[eid].apply_deltas(d, round_number, ranges)
 
         # ── 轮后：调度延迟效应 + 增强因果反馈 ──
@@ -2555,12 +2955,28 @@ class SimulationEngine:
             if actor not in states:
                 continue
             my_deltas = deltas.get(actor, {})
-            target_id = dec.get("target", "")
-            target_deltas = deltas.get(target_id, {}) if target_id and target_id in states else {}
+            # target 归一化：LLM 输出的 target 可能是名称/多目标("A,B")，
+            # 而 deltas 以实体 id 为键——旧版直接 deltas.get(target) 永远落空，
+            # "对目标的影响"段落形同虚设。现逐目标解析并聚合增量。
+            _raw_tgts = [t.strip() for t in re.split(r'[,，、;；]', str(dec.get("target", "") or ""))
+                         if t.strip()]
+            target_deltas: dict[str, float] = {}
+            _resolved_tids: list[str] = []
+            for _rt in _raw_tgts:
+                _tid = self._name_to_id.get(_rt) or (_rt if _rt in states else "")
+                if _tid and _tid in states and _tid != actor:
+                    _resolved_tids.append(_tid)
+                    for _k, _v in deltas.get(_tid, {}).items():
+                        target_deltas[_k] = target_deltas.get(_k, 0.0) + _v
             action = dec.get("action_type", "?")
-            target_name = target_id if target_id else "自身"
             agent = next((a for a in self.agents if a.entity_id == actor), None)
             nm = agent.name if agent else actor[:8]
+            # 目标显示名：优先 agent 名称，退回原始字符串（旧版直接显示 id/名称混排）
+            target_name = "自身"
+            if _resolved_tids:
+                _tagent = next((a for a in self.agents if a.entity_id == _resolved_tids[0]), None)
+                target_name = _tagent.name if _tagent else _raw_tgts[0]
+            target_id = _resolved_tids[0] if _resolved_tids else ""
             auto_d = auto_deltas.get(actor, {})
             # 增强因果反馈（多段落叙事）
             feedback = _build_causal_feedback(
@@ -2571,43 +2987,21 @@ class SimulationEngine:
                 round_number=round_number, name_to_id=self._name_to_id,
             )
             self._last_round_outcomes[actor] = feedback
-            # Delay effect scheduling
-            for action, sub_intensity, _target in re_engine._iter_subactions(dec):
-                delay_cfg = re_engine.pack.get("delay_effects", {}).get(action)
-                if delay_cfg and sub_intensity > 0:
-                    dr = int(delay_cfg.get("delay", 1))
-                    eff = {k: v * sub_intensity for k, v in delay_cfg.get("effects", {}).items()}
-                    states[actor].schedule_delays(round_number, dr, eff)
+
+        # ── 延迟效应调度（提取为方法，P3 修复：淘汰锁定 + 非数值防御）──
+        self._schedule_delay_effects(re_engine, states, decisions, round_number)
+
+        # ── 末轮冲刷（P3）：apply_round 超过 total_rounds 的延迟旧版永不结算 ──
+        self._flush_final_delays(re_engine, states, round_number, ranges)
 
         # ── 声誉系统：根据本轮交互自动更新信任度 ──
         self._update_reputation_after_round(decisions, self._name_to_id)
 
         # ── 谍报处理：检测 _intel_exposed 标记 → 授予信息优势 ──
-        for dec in decisions:
-            actor = dec.get("actor_id", "")
-            tgts = dec.get("target", "")
-            tgts_list = tgts.split(",") if isinstance(tgts, str) and "," in tgts else [tgts]
-            for tgt in tgts_list:
-                tgt = tgt.strip()
-                if not tgt or tgt not in self._name_to_id:
-                    continue
-                # Check if this interaction triggered _intel_exposed
-                inter = next((it for it in inter_by_actor.get(actor, [])
-                              if it.get("target") == tgt), None)
-                if inter and any(
-                    "_intel_exposed" in d or "intel" in k.lower()
-                    for k, d in inter.get("deltas", {}).items()
-                    if isinstance(d, dict)
-                ):
-                    # Also check via keys
-                    pass
-                if inter:
-                    for k in inter.get("deltas", {}):
-                        if "_intel_exposed" in str(k).lower() or "intel" in str(k).lower():
-                            bonus = self._intel_bonuses.setdefault(actor, {}).get(tgt, 0.0)
-                            self._intel_bonuses.setdefault(actor, {})[tgt] = min(5.0, bonus + 2.0)
-                            self._log("simulation", f"[谍报] {actor} 对 {tgt} 获得信息优势 (+2.0, 总和={bonus+2.0:.1f})")
-                            break
+        # 旧版三重失效：① interactions 的 target 是实体 id，而决策 target 是名称，
+        # 直接比较永不相配；② 首个 if 块是 pass 死代码且 deltas 值为 float 永不满足
+        # isinstance(d, dict)；③ 仅按 ASCII 逗号切分多目标。现统一归一化为 id 比较。
+        self._grant_intel_bonuses(decisions, states, inter_by_actor)
 
         # ── Algorithm module chain (ODE + Physics) ──
         if self._algorithm_modules and self._rule_engine is not None:
@@ -2619,7 +3013,8 @@ class SimulationEngine:
             entity_ids = [a.entity_id for a in self.agents if a.entity_id in states]
             ctx = build_context(states, self._rule_engine, entity_ids, round_number,
                                 prev_spatial=getattr(self, "_spatial_state", None),
-                                prev_fsm_state=getattr(self, "_last_fsm_state_blob", None))
+                                prev_fsm_state=getattr(self, "_last_fsm_state_blob", None),
+                                spatial_seed=self._spatial_seed)
             for mod in self._algorithm_modules:
                 try:
                     ctx = mod.execute(ctx)
@@ -2688,7 +3083,10 @@ class SimulationEngine:
             # W4: 量化轮事件写入 LanceDB 动态表(仅主推演 persist_events=True；优化器隔离不写)
             if self._persist_events and self._preprocessor is not None:
                 try:
-                    self._preprocessor.add_event_memory(
+                    # 修复（A5）：同叙事路径——嵌入 HTTP 调用 + LanceDB 写入
+                    # offload 到线程池，避免阻塞事件循环上的并发智能体。
+                    await asyncio.to_thread(
+                        self._preprocessor.add_event_memory,
                         content=content, agent_id=actor,
                         round_number=round_number,
                         event_type=dec["action_type"], priority=0.5)
@@ -2766,6 +3164,11 @@ class SimulationEngine:
             async with _sem:
                 eid = agent.entity_id
                 state = states.get(eid)
+                # 修复（第二轮审计）：死实体跳过——旧版对已淘汰实体仍发起
+                # 反思 LLM 调用（烧 token，产出的准则该实体永不消费）。
+                # 与结算侧淘汰锁定（is_alive 守卫）口径一致。
+                if state is not None and not re_engine.is_alive(state):
+                    return
                 reason = self._should_reflect(eid, round_number, state, re_engine)
                 if reason is None:
                     return
@@ -2871,8 +3274,17 @@ def _bulk_apply_deltas(
     deltas: dict[str, dict[str, float]],
     ranges: dict[str, Any],
     metric_names: list[str],
+    round_number: int = 0,
+    is_alive_fn: Any = None,
 ) -> None:
-    """Bulk JIT delta application for large entity counts."""
+    """Bulk JIT delta application for large entity counts.
+
+    与逐实体 apply_deltas 语义对齐：
+    - 死实体(is_alive_fn 判定 False)跳过结算（淘汰锁定，防指标复活）
+    - 无 range 的指标默认钳制 [0, 100]（旧版 ±1e12 与逐实体路径不一致）
+    - 非零变化的指标写入 EntityState.history（旧版 bulk 路径丢 history，
+      报告/回溯/审计在大实体数下拿不到任何增量记录）
+    """
     from strategy_forge.engine._jit_utils import batch_apply_deltas
 
     entity_ids = list(states.keys())
@@ -2882,15 +3294,23 @@ def _bulk_apply_deltas(
     M = len(metric_names)
     metrics_arr = np.zeros((N, M), dtype=np.float64)
     deltas_arr = np.zeros((N, M), dtype=np.float64)
-    lo_arr = np.full(M, -1e12, dtype=np.float64)
-    hi_arr = np.full(M, 1e12, dtype=np.float64)
+    lo_arr = np.full(M, 0.0, dtype=np.float64)
+    hi_arr = np.full(M, 100.0, dtype=np.float64)
+
+    alive_mask = [True] * N
+    if is_alive_fn is not None:
+        for i, eid in enumerate(entity_ids):
+            try:
+                alive_mask[i] = bool(is_alive_fn(states[eid]))
+            except Exception:
+                alive_mask[i] = True
 
     for i, eid in enumerate(entity_ids):
         st = states[eid]
         for m, name in enumerate(metric_names):
             metrics_arr[i, m] = float(st.metrics.get(name, 0.0))
             d = deltas.get(eid, {}).get(name, 0.0)
-            deltas_arr[i, m] = float(d) if d is not None else 0.0
+            deltas_arr[i, m] = float(d) if (d is not None and alive_mask[i]) else 0.0
 
     for m, name in enumerate(metric_names):
         rng = ranges.get(name, [0.0, 100.0])
@@ -2901,9 +3321,20 @@ def _bulk_apply_deltas(
     batch_apply_deltas(metrics_arr, deltas_arr, lo_arr, hi_arr)
 
     for i, eid in enumerate(entity_ids):
+        if not alive_mask[i]:
+            continue  # 死实体不回写（淘汰锁定）
         st = states[eid]
         for m, name in enumerate(metric_names):
-            st.metrics[name] = float(metrics_arr[i, m])
+            old_v = float(st.metrics.get(name, 0.0))
+            new_v = float(metrics_arr[i, m])
+            st.metrics[name] = new_v
+            dv = new_v - old_v
+            if dv != 0.0:
+                st.history.append({"round": round_number, "metric": name,
+                                   "old": round(old_v, 2), "delta": round(dv, 2),
+                                   "new": round(new_v, 2)})
+        if len(st.history) > 500:
+            st.history = st.history[-500:]
 
 
 def _build_state_snapshot(states: dict, thresholds: dict, event_history: list,

@@ -42,7 +42,8 @@ class DeductionPreprocessor:
         self.table_name = f"deduction_chunks_{session_id}"
         # 嵌入文本前缀长度：默认跟随 chunk_size（覆盖整块）；可用 FORGE_INDEX_PREFIX_LEN 显式覆盖。
         # 注意：前缀需适配嵌入模型上下文窗口——大上下文模型（如 qwen3-embedding）可覆盖整块。
-        self._INDEX_PREFIX_LEN = int(os.getenv("FORGE_INDEX_PREFIX_LEN", "") or config.deduction_chunk_size)
+        from strategy_forge.core.providers import registry as _reg
+        self._INDEX_PREFIX_LEN = int(os.getenv("FORGE_INDEX_PREFIX_LEN", "") or _reg.chunk_size)
         # 召回时按实体名定位的片段宽度（决策期每片段带回的字符数）。
         self._recall_snippet_chars = int(os.getenv("FORGE_RECALL_SNIPPET_CHARS", "600"))
 
@@ -67,6 +68,9 @@ class DeductionPreprocessor:
 
         self.embed_cache_hits: int = 0
         self.recall_cache_hits: int = 0
+        # P2-10: 事件嵌入失败计数——旧版仅 logger.debug 后静默 return，
+        # 嵌入服务故障时整个会话的动态事件记忆无声缺失且无迹可查。
+        self.event_embed_failures: int = 0
 
         self._embed_config = self._resolve_embed_config()
         self._embed_url = self._resolve_embed_url()
@@ -208,7 +212,12 @@ class DeductionPreprocessor:
         try:
             vec = self._sync_embed_single(embed_text)
         except Exception as e:
-            logger.debug("[Preprocessor] add_event_memory embed failed: %s", e)
+            # P2-10: 计数 + 前几次/周期性 warning（不再仅 debug 级静默）。
+            # 事件写入失败意味着该轮信息对后续决策不可见——必须可观测。
+            self.event_embed_failures += 1
+            n = self.event_embed_failures
+            if n <= 3 or n % 50 == 0:
+                logger.warning("[Preprocessor] add_event_memory embed failed (#%d): %s", n, e)
             return
         try:
             self._event_table.add([{
@@ -366,8 +375,12 @@ class DeductionPreprocessor:
             if r.get("event_type", "") in self._EVENT_EXCLUDED_TYPES:
                 continue
             # 可见性过滤：私密事件只有参与者可见（信息差是博弈资源）
+            # P2-9: participants 为 "|" 连接的名单（simulator 写入格式），
+            # 必须按分隔符拆分后精确比对——旧版子串匹配让 observer="美国"
+            # 误中 participant="美国国防部"，私密事件越权泄漏。
             if observer and (r.get("visibility", "") or "public") == "private":
-                parts = r.get("participants", "") or ""
+                parts = {p.strip() for p in (r.get("participants", "") or "").split("|")
+                         if p.strip()}
                 if observer not in parts and observer != (r.get("agent_id", "") or ""):
                     continue
             # hybrid: 靠 RRF 融合排序 + top_k 截断，不套用余弦阈值；
@@ -443,11 +456,11 @@ class DeductionPreprocessor:
 
     async def preprocess(self, source: str) -> PreprocessResult:
         from strategy_forge.core.chunker import TextChunker
-        from strategy_forge.core.config import config as _cfg
+        from strategy_forge.core.providers import registry as _reg
         from strategy_forge.core.tokenizer import extract_named_entities
 
         # 1. semantic chunking
-        _cs = max(256, _cfg.deduction_chunk_size)
+        _cs = max(256, _reg.chunk_size)
         chunker = TextChunker(strategy="paragraph", max_chunk_size=_cs)
         chunks = chunker.chunk(source, file_type=".txt")
         chunk_texts = [c.content for c in chunks]
@@ -462,7 +475,10 @@ class DeductionPreprocessor:
         for std_name, aliases in all_entities.items():
             count = len(re.findall(re.escape(std_name), source))
             for alias in aliases:
-                if alias != std_name and alias not in std_name:
+                # P2-8: 双向排除子串重叠——alias ⊂ std_name 与 std_name ⊂ alias
+                # 都会与 std_name 的 findall 重复计数（如 std="美国"、
+                # alias="美国国防部"：后者的每次出现都已含"美国"）。
+                if alias != std_name and alias not in std_name and std_name not in alias:
                     count += len(re.findall(re.escape(alias), source))
             entity_freq[std_name] = count
             entity_chunk_cov[std_name] = sum(
@@ -483,6 +499,10 @@ class DeductionPreprocessor:
             self._result = PreprocessResult(
                 session_id=self.session_id, chunks=list(chunks),
                 high_freq_entities=high_freq, low_freq_entities=low_freq,
+                # P2-7: 与另两条返回路径对齐——旧版漏传 entity_aliases，
+                # 嵌入服务故障时下游（entity_registry 词典加载/graph_builder
+                # 别名归一）拿到空字典，实体治理降级为无别名模式。
+                entity_aliases=all_entities,
                 total_chunks=len(chunks), total_entities=len(all_entities),
                 entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov)
             return self._result

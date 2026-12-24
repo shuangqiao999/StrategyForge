@@ -171,17 +171,43 @@ class EntityState:
         self._pending_delays = remaining
         return result
 
+    def flush_delays(self) -> dict[str, float]:
+        """末轮冲刷：结算全部剩余待决延迟并清空队列。
+
+        修复（P3）：apply_round 超过 total_rounds 的延迟在正常 resolve_delays
+        语义下永远不会到期，旧版静默丢失（如末轮调度的"2 轮后生效"效应）。
+        推演结束时由 simulator 调用，确保已调度的后果不会无声蒸发。
+        """
+        result: dict[str, float] = {}
+        for item in self._pending_delays:
+            for k, v in item["effects"].items():
+                result[k] = result.get(k, 0.0) + v
+        self._pending_delays = []
+        return result
+
     def get_metric(self, name: str) -> float:
         return self.metrics.get(name, 0.0)
 
     def apply_delta(self, name: str, delta: float, lo: float = 0.0, hi: float = 100.0,
                     round_number: int = 0) -> float:
+        # 修复（P2）：下划线前缀键是内部交互标记（如 _intel_exposed，供
+        # _grant_intel_bonuses 在交互层判定），不是真实指标。旧版将其写入
+        # metrics/history → 经 to_prompt_context 泄漏进决策 LLM prompt、
+        # 污染 health_score；且 bulk 路径（≥20 实体）只结算白名单真实指标，
+        # 两路径行为不一致。标记只应在 interactions 层流转，绝不进 state。
+        if name.startswith("_"):
+            return self.metrics.get(name, 0.0)
         old = self.metrics.get(name, 0.0)
         new = max(lo, min(hi, old + delta))
         self.metrics[name] = new
-        self.history.append({"round": round_number, "metric": name,
-                             "old": round(old, 2), "delta": round(delta, 2),
-                             "new": round(new, 2)})
+        # 修复（P2 history 语义统一）：只记录真实发生的变化，且 delta 记实际
+        # 变化量（与 _bulk_apply_deltas 的 dv=new-old 语义对齐）。旧版钳制
+        # 命中时记录"delta=5, old=100, new=100"的自相矛盾条目。
+        actual = new - old
+        if actual != 0.0:
+            self.history.append({"round": round_number, "metric": name,
+                                 "old": round(old, 2), "delta": round(actual, 2),
+                                 "new": round(new, 2)})
         if len(self.history) > 500:
             self.history = self.history[-500:]
         return new
@@ -202,5 +228,7 @@ class EntityState:
         return True
 
     def to_prompt_context(self) -> str:
+        # 修复（P2）：过滤下划线前缀内部标记——旧快照恢复的 state 可能残留
+        # _intel_exposed 等键，绝不能泄漏进决策 LLM prompt
         return f"{self.name}({self.domain}): " + ", ".join(
-            f"{k}={v:.1f}" for k, v in self.metrics.items())
+            f"{k}={v:.1f}" for k, v in self.metrics.items() if not k.startswith("_"))
