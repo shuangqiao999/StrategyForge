@@ -122,8 +122,8 @@ class DeductionSession:
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:12])
     title: str = ""
     source_material: str = ""
-    # P2: 书籍资产引用（非空 = 书籍模式：图谱/向量/intel 物化自书籍资产，
-    # source_material 可为空——反事实推演的长书会话不再受内联材料上限约束）
+    # P2: 书籍资产引用（休眠 API，非空 = 书籍模式：图谱/向量/intel 物化
+    # 自书籍资产，source_material 可为空）
     book_id: str = ""
     status: SessionStatus = SessionStatus.CREATED
     phase: DeductionPhase = DeductionPhase.ONTOLOGY

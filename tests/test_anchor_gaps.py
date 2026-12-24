@@ -3,7 +3,7 @@
 缺口 1：集成推演继承推演前目标（config 透传保证）。
 缺口 2：锚点收敛情况随报告落盘（goal_resolution payload + 前端可消费）。
 缺口 3：锚点对齐打分走分词（jieba）而非贪婪定长切块；
-        「外部指令」槽位取多条高优先级指令（反事实假设不再遮蔽推演前目标）。
+        「外部指令」槽位取多条高优先级指令（高优先级指令不再遮蔽其余锚点）。
 """
 from __future__ import annotations
 
@@ -67,7 +67,7 @@ def test_retrieve_directives_multi_dedup_and_sort():
     rows = [
         {"content": "【导演提示·第3轮】尚无法判定", "priority": 0.95,
          "round_number": 3, "event_type": "user_intervention"},
-        {"content": "反事实假设：宋江不接受招安", "priority": 0.95,
+        {"content": "全局前提：夺位篇已经开启", "priority": 0.95,
          "round_number": 0, "event_type": "immutable_goal"},
         {"content": "推演前目标：建立稳定贸易网络", "priority": 0.9,
          "round_number": 0, "event_type": "immutable_goal"},
@@ -77,9 +77,9 @@ def test_retrieve_directives_multi_dedup_and_sort():
     pp = _mk_preprocessor(_FakeEventTable(rows))
     ds = pp.retrieve_directives(limit=3)
     assert len(ds) == 3, f"重复内容应被去重: {ds}"
-    # 同优先级按轮次倒序（导演提示 round=3 在假设 round=0 之前）
+    # 同优先级按轮次倒序（导演提示 round=3 在前提 round=0 之前）
     assert ds[0]["content"].startswith("【导演提示")
-    assert ds[1]["content"] == "反事实假设：宋江不接受招安"
+    assert ds[1]["content"] == "全局前提：夺位篇已经开启"
     assert ds[2]["content"] == "推演前目标：建立稳定贸易网络"
     # limit 截断
     assert len(pp.retrieve_directives(limit=2)) == 2
@@ -129,19 +129,19 @@ def test_retrieve_latest_intervention_compat_and_empty():
 # ══════════════════════════════════════════════════════════════════════════
 
 def test_cached_intervention_multi_directive():
-    """retrieve_directives 在场时，指令槽拼接多条（假设+目标都在）。"""
+    """retrieve_directives 在场时，指令槽拼接多条（前提+目标都在）。"""
     from strategy_forge.engine.strategic_reasoner import StrategicReasoner
 
     class _MultiPP:
         def retrieve_directives(self, limit=3):
             return [
-                {"content": "反事实假设：宋江不接受招安", "priority": 0.95},
+                {"content": "全局前提：夺位篇已经开启", "priority": 0.95},
                 {"content": "推演前目标：建立稳定贸易网络", "priority": 0.9},
             ]
 
     r = StrategicReasoner(preprocessor=_MultiPP())
     text = r._cached_intervention(1)
-    assert "宋江不接受招安" in text and "稳定贸易网络" in text, \
+    assert "夺位篇已经开启" in text and "稳定贸易网络" in text, \
         f"两条指令都应进入指令槽: {text!r}"
     # 第二轮命中缓存（不重复检索）
     assert r._cached_intervention(1) == text
@@ -307,8 +307,6 @@ def test_phase5_persists_goal_resolution(tmp_path, monkeypatch):
     orch._personality_log = []
     orch._entity_registry = None
     orch._cancel = None
-    orch._branch_chapter_obj = None
-    orch._counterfactual = ""
     orch._log = lambda p, m: None
 
     asyncio.run(orch._phase5_report())
@@ -360,8 +358,6 @@ def test_phase5_without_goals_omits_key(tmp_path, monkeypatch):
     orch._personality_log = []
     orch._entity_registry = None
     orch._cancel = None
-    orch._branch_chapter_obj = None
-    orch._counterfactual = ""
     orch._log = lambda p, m: None
 
     asyncio.run(orch._phase5_report())

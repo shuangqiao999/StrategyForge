@@ -94,7 +94,7 @@ class SessionStore:
                     "ALTER TABLE deduction_sessions "
                     "ADD COLUMN token_json TEXT DEFAULT '{}'"
                 )
-            # P2: 书籍资产引用（反事实推演）——非空即书籍模式会话，
+            # P2: 书籍资产引用（休眠 API）——非空即书籍模式会话，
             # 启动时物化书籍图谱而非重新摄入
             if "book_id" not in cols:
                 conn.execute(

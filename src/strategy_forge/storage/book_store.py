@@ -1,4 +1,4 @@
-"""Book store — SQLite-backed persistent book asset registry (P2: 反事实推演).
+"""Book store — SQLite-backed persistent book asset registry (P2: 持久资产).
 
 长书（整本《水浒传》等）作为持久资产摄入一次，会话轻量引用 book_id。
 本模块只管注册表元数据（状态/进度/统计）；书籍实体数据在

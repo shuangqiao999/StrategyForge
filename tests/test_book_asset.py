@@ -1,7 +1,7 @@
 """P2 书籍持久资产测试：BookStore / 内容哈希寻址 / 块级检查点 /
 LanceDB chunk 表挂载 / 图谱物化 / 书籍模式阶段 / 断点续传抽取。
 
-反事实推演二期（P2）：长书摄入一次成为持久资产，会话轻量引用 book_id。
+书籍持久资产二期（P2）：长书摄入一次成为持久资产，会话轻量引用 book_id。
 """
 import asyncio
 import json

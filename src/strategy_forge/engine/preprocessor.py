@@ -57,11 +57,9 @@ class DeductionPreprocessor:
         self._event_table_name: str = ""
         self._dim: int = 0
         self._result: PreprocessResult | None = None
-        # P1: 当前 chunk 表是否带叙事时序坐标列（旧表兼容开关）
+        # P1: 当前 chunk 表是否带叙事时序坐标列（旧表写入兼容开关——
+        # LanceDB 无 ALTER ADD COLUMN，旧表只能按旧 schema 写入）
         self._table_has_coords: bool = False
-        # P3: 证据视界——分支点 T0 的章节边界（chapter_index ≤ 此值才可见）。
-        # None=无视界（全文可见）；由 orchestrator 解析 branch_point 后设置。
-        self._evidence_horizon: int | None = None
 
         # 检索加速缓存：chunks 表 preprocess 后不可变 + agent 名/查询高度重复，
         # 故缓存"查询文本→向量"与"实体召回结果"，在优化器 M×N 并发共享同一
@@ -145,7 +143,8 @@ class DeductionPreprocessor:
         if self._table is not None:
             return
         import pyarrow as pa
-        # P1: 叙事时序坐标列（chunk_index/source_pos/chapter_index/chapter_title）。
+        # P1: 叙事时序坐标列（chunk_index/source_pos/chapter_index/chapter_title）
+        # ——通用叙事时序元数据，摄入时写入，供溯源/审计查询。
         # 旧表（无坐标列）经 _create_or_open 打开后 _table_has_coords=False，
         # 写入回退旧 schema——LanceDB 无 ALTER ADD COLUMN，只能双 schema 兼容。
         schema = pa.schema([
@@ -190,20 +189,6 @@ class DeductionPreprocessor:
         """注入重建的预处理结果（书籍模式：结果在书籍摄入时构建并持久化，
         会话物化时从 meta.json 重建，供注册中心/报告器使用）。"""
         self._result = result
-
-    def set_evidence_horizon(self, boundary_chapter: int) -> None:
-        """P3: 设置证据视界——retrieve_for_entity 只返回该章节（含）之前的块。
-
-        反事实推演的 T0 语义：智能体只能"知道"分支点之前的历史。
-        - boundary_chapter 为章节索引（0 起）；未标注坐标的块（chapter_index=-1/NULL）
-          保守保留（无法判定是否未来内容）；
-        - 旧表无坐标列时 _table_has_coords=False，视界不生效（调用方降级告警）；
-        - 设置后清空静态召回缓存（缓存键含视界，清空双保险）。
-        须在任何 retrieve_for_entity 调用前设置。
-        """
-        self._evidence_horizon = int(boundary_chapter)
-        with self._cache_lock:
-            self._recall_cache.clear()
 
     def attach_chunk_table(self, table_name: str) -> bool:
         """挂载已存在的 chunk 表（书籍摄入产物 book_chunks_<bid>）做检索。
@@ -372,7 +357,7 @@ class DeductionPreprocessor:
         """检索最近的一条用户干预或不可变目标指令。
 
         兼容接口：内部走 retrieve_directives(limit=1)。多条指令场景
-        （反事实假设 + 推演前目标 + 导演提示并存）请用 retrieve_directives。
+        （推演前目标 + 导演提示并存）请用 retrieve_directives。
         """
         directives = self.retrieve_directives(limit=1)
         return directives[0] if directives else None
@@ -380,10 +365,10 @@ class DeductionPreprocessor:
     def retrieve_directives(self, limit: int = 3) -> list[dict]:
         """检索按优先级排序的前 N 条外部指令（干预/不可变目标/导演提示）。
 
-        锚点链路修复：旧版只返回最高优先级一条——反事实假设（priority 0.95）
-        在场时会遮蔽推演前目标（0.9）与导演提示（0.95），决策 prompt 的
-        「外部指令」槽位丢失锚点信息。现按 (-priority, -round_number) 排序、
-        内容去重后返回至多 limit 条。
+        锚点链路修复：旧版只返回最高优先级一条——高优先级指令在场时会
+        遮蔽其余锚点（不可变目标/导演提示），决策 prompt 的「外部指令」
+        槽位丢失锚点信息。现按 (-priority, -round_number) 排序、内容去重
+        后返回至多 limit 条。
 
         优先用 LanceDB 的 .where() 过滤下推（避免整表 to_arrow 扫描）；
         不支持时回退全表扫描。
@@ -540,10 +525,8 @@ class DeductionPreprocessor:
     ) -> list[str]:
         if self._table is None or self._dim <= 0:
             return []
-        # P3: 证据视界生效需表带坐标列（旧表无坐标 → 无视界，召回不降级）
-        horizon = self._evidence_horizon if self._table_has_coords else None
         cache_key = (entity_name, top_k,
-                     frozenset(must_contain) if must_contain else None, horizon)
+                     frozenset(must_contain) if must_contain else None)
         with self._cache_lock:
             cached = self._recall_cache.get(cache_key)
             if cached is not None:
@@ -553,81 +536,21 @@ class DeductionPreprocessor:
             query_vec = self._sync_embed_single(entity_name)
         except Exception:
             return []
-        # P3: 证据视界下推——LanceDB 标量过滤在存储层排除 T0 之后的块；
-        # 有视界时加大取回宽度（过滤后仍需凑满 top_k）。双保险：即便 where
-        # 未生效，下方 Python 侧仍强制剔除未来块。
-        where = (f"chapter_index < 0 OR chapter_index <= {horizon}"
-                 if horizon is not None else None)
-        fetch_k = top_k * (6 if horizon is not None else 3)
         try:
             raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
-                                                fetch_k, where=where)
+                                                top_k * 3)
         except Exception:
-            if where is None:
-                return []
-            # where 下推不被支持（旧版 LanceDB/特殊索引组合）→ 降级纯检索 + Python 后过滤
-            try:
-                raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
-                                                    fetch_k, where=None)
-            except Exception:
-                return []
+            return []
         results: list[str] = []
         seen: set[str] = set()
         for r in raw:
             content = r.get("content", "")
             if not content or content in seen:
                 continue
-            if horizon is not None:
-                ci = r.get("chapter_index")
-                try:
-                    ci = int(ci) if ci is not None else -1
-                except (TypeError, ValueError):
-                    ci = -1
-                if ci > horizon:
-                    continue  # 未来块——证据视界外（where 未生效时的强制兜底）
             if must_contain and not any(kw in content for kw in must_contain):
                 continue
             seen.add(content)
             results.append(self._snippet_around(content, entity_name, self._recall_snippet_chars))
-            if len(results) >= top_k:
-                break
-        with self._cache_lock:
-            self._recall_cache[cache_key] = list(results)
-        return results
-
-    def retrieve_for_report(self, query_text: str, top_k: int = 8) -> list[str]:
-        """P4: 报告/分析专用检索——不应用证据视界。
-
-        证据视界约束的是推演智能体（不得知道未来）；而报告的"分析师"
-        需要看到 T0 之后的原史才能构建正典基线（canon baseline）。本方法
-        只允许 reporter/causal_analyst 调用，绝不能接入智能体决策路径。
-        检索语义同 retrieve_for_entity（hybrid/向量），但返回整块内容
-        （800 字截断）而非实体片段——分析师需要叙事上下文。
-        """
-        if self._table is None or self._dim <= 0 or not query_text:
-            return []
-        cache_key = ("__report__", query_text[:120], top_k)
-        with self._cache_lock:
-            cached = self._recall_cache.get(cache_key)
-            if cached is not None:
-                return list(cached)
-        try:
-            query_vec = self._sync_embed_single(query_text[:200])
-        except Exception:
-            return []
-        try:
-            raw = self._hybrid_or_vector_search(
-                self._table, query_vec, query_text[:120], top_k * 3)
-        except Exception:
-            return []
-        results: list[str] = []
-        seen: set[str] = set()
-        for r in raw:
-            content = (r.get("content", "") or "").strip()
-            if not content or content in seen:
-                continue
-            seen.add(content)
-            results.append(content[:800])
             if len(results) >= top_k:
                 break
         with self._cache_lock:
@@ -642,16 +565,12 @@ class DeductionPreprocessor:
         start = max(0, idx - width // 3)
         return content[start:start + width]
 
-    def _hybrid_or_vector_search(self, table, query_vec, query_text, fetch_k,
-                                 where: str | None = None):
+    def _hybrid_or_vector_search(self, table, query_vec, query_text, fetch_k):
         if self._fts_ready and query_text:
-            q = table.search(query_type="hybrid").vector(query_vec).text(query_text)
-        else:
-            q = table.search(query_vec).metric("cosine")
-        if where:
-            # P3: 证据视界标量下推（chapter_index 过滤在存储层完成）
-            q = q.where(where)
-        return q.limit(fetch_k).to_list()
+            return (table.search(query_type="hybrid")
+                    .vector(query_vec).text(query_text)
+                    .limit(fetch_k).to_list())
+        return table.search(query_vec).metric("cosine").limit(fetch_k).to_list()
 
     # ── Main preprocessing pipeline ──
 

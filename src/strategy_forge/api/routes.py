@@ -29,14 +29,15 @@ _ALLOWED_EXT = {
 }
 
 
-# 提取上限（字符）：防止超大 PDF/DOCX 提取撑爆内存；注入推演的截断在
-# 路由层完成并向上游报告 truncated 标志（静默截断会让推演基于不完整
-# 材料进行且用户无从察觉）。
+# 提取上限（字符）：内存防护，防止超大 PDF/DOCX 提取撑爆内存。这是推演
+# 材料唯一的字数限制——注入侧不再截断：超长材料全文参与推演（更多分块，
+# 更耗时/更多 token）。触顶时向上游显式报告 truncated 标志（静默截断会
+# 让推演基于不完整材料进行且用户无从察觉）。
 _EXTRACT_CAP = 1_000_000
-_MATERIAL_CAP = 100_000
 
 
-def _extract_text_from_file(file_path: str, suffix: str) -> str:
+def _extract_text_from_file(file_path: str, suffix: str) -> tuple[str, int]:
+    """提取文本，返回 (文本, 原始字符数)。文本按 _EXTRACT_CAP 封顶。"""
     path = Path(file_path)
     text_exts = {
         ".txt", ".md", ".markdown", ".json", ".yaml", ".yml",
@@ -45,23 +46,26 @@ def _extract_text_from_file(file_path: str, suffix: str) -> str:
     }
     if suffix in text_exts:
         try:
-            return path.read_text(encoding="utf-8", errors="replace")[:_EXTRACT_CAP]
+            raw = path.read_text(encoding="utf-8", errors="replace")
         except Exception:
-            return path.read_text(encoding="gbk", errors="replace")[:_EXTRACT_CAP]
+            raw = path.read_text(encoding="gbk", errors="replace")
+        return raw[:_EXTRACT_CAP], len(raw)
     if suffix == ".pdf":
         try:
             from PyPDF2 import PdfReader
             reader = PdfReader(file_path)
-            return "\n".join(p.extract_text() or "" for p in reader.pages)[:_EXTRACT_CAP]
+            raw = "\n".join(p.extract_text() or "" for p in reader.pages)
         except ImportError:
             raise HTTPException(501, "PDF 解析依赖 PyPDF2 缺失（请检查安装完整性）") from None
+        return raw[:_EXTRACT_CAP], len(raw)
     if suffix == ".docx":
         try:
             from docx import Document
             doc = Document(file_path)
-            return "\n".join(p.text for p in doc.paragraphs)[:_EXTRACT_CAP]
+            raw = "\n".join(p.text for p in doc.paragraphs)
         except ImportError:
             raise HTTPException(501, "DOCX 解析依赖 python-docx 缺失（请检查安装完整性）") from None
+        return raw[:_EXTRACT_CAP], len(raw)
     raise HTTPException(400, f"Unsupported file type: {suffix}")
 
 
@@ -71,8 +75,8 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(default="", description="会话标题")
     source_material: str = Field(default="", description="种子材料/原文")
     config: dict[str, Any] = Field(default_factory=dict)
-    # P2: 书籍模式——引用已摄入的书籍资产（图谱/向量/intel 物化自书籍，
-    # source_material 可为空，突破内联材料 100k 字上限）
+    # 书籍模式（休眠 API，UI 无入口）：引用已摄入的书籍资产（图谱/向量/
+    # intel 物化自书籍），source_material 可为空
     book_id: str = Field(default="", description="书籍资产 ID（可选）")
 
 
@@ -122,7 +126,7 @@ async def upload_source_file(file: UploadFile = File(...)):
     finally:
         os.close(fd)
     try:
-        full_text = _extract_text_from_file(tmp_path, suffix)
+        text, original_size = _extract_text_from_file(tmp_path, suffix)
     except HTTPException:
         raise
     except Exception as e:
@@ -130,13 +134,12 @@ async def upload_source_file(file: UploadFile = File(...)):
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-    # 截断必须显式上报：推演材料不完整时前端要能告知用户
-    truncated = len(full_text) > _MATERIAL_CAP
-    text = full_text[:_MATERIAL_CAP]
+    # 不做注入截断：全文进入推演。仅当触及提取上限（_EXTRACT_CAP，内存
+    # 防护）时显式上报——截断必须让用户可见
     return {
         "status": "ok", "filename": filename,
         "size": total, "text_content": text,
-        "truncated": truncated, "original_size": len(full_text),
+        "truncated": original_size > len(text), "original_size": original_size,
     }
 
 
@@ -250,8 +253,7 @@ async def create_book(req: BookCreateRequest, request: Request):
 
 @router.post("/book/upload")
 async def upload_book(file: UploadFile = File(...), request: Request = None):
-    """文件建书：同 /upload 的提取管线，但不做 100k 内联截断（书籍无上限，
-    仍受 20MB 文件与 1M 字提取上限约束）。"""
+    """文件建书：同 /upload 的提取管线（受 20MB 文件与 1M 字提取上限约束）。"""
     filename = (file.filename or "").strip()
     if not filename:
         raise HTTPException(400, "文件名为空")
@@ -274,7 +276,7 @@ async def upload_book(file: UploadFile = File(...), request: Request = None):
     finally:
         os.close(fd)
     try:
-        full_text = _extract_text_from_file(tmp_path, suffix)
+        full_text, _orig = _extract_text_from_file(tmp_path, suffix)
     except HTTPException:
         raise
     except Exception as e:
@@ -296,7 +298,7 @@ async def list_books(limit: int = Query(100, ge=1, le=500), request: Request = N
 
 @router.get("/book/{book_id}")
 async def get_book(book_id: str, request: Request):
-    """书籍详情：状态/进度/统计 + 章节索引（P3 分支点选择器的数据源）。"""
+    """书籍详情：状态/进度/统计 + 章节索引。"""
     engine = _get_engine(request)
     rec = engine.book_store.get(book_id)
     if rec is None:

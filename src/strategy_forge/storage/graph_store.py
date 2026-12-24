@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 class GraphProvenance:
     """图谱实体/关系的叙事时序溯源（JSON sidecar）。
 
-    P1（反事实推演地基）：Kuzu 0.11 不支持对已建表 ADD COLUMN，溯源数据
+    P1（叙事时序地基）：Kuzu 0.11 不支持对已建表 ADD COLUMN，溯源数据
     改存图谱目录旁的 `provenance.json`（旁路 sidecar，新旧库零迁移）：
 
       {
@@ -35,10 +35,8 @@ class GraphProvenance:
         ]
       }
 
-    facets 是证据视界（evidence horizon）的关键：整本书摄入时描述来自
-    全书，T0 分支推演若直接用聚合描述，画像会包含"T0 之后才发生"的未来
-    知识（时间维度信息泄漏）。按章切面后，T0 会话只取 chapter ≤ T0 的
-    最长描述重建实体画像。
+    facets 是逐章描述切面：整本书摄入时描述来自全书，按章切面保留描述
+    的叙事时序结构（哪一章建立的哪段描述），供实体溯源与审计查询。
     """
 
     def __init__(self, path: str | Path) -> None:
@@ -130,14 +128,14 @@ class GraphProvenance:
             })
             self._dirty = True
 
-    # ── 查询（证据视界过滤用） ──
+    # ── 查询（叙事时序边界） ──
 
     def entity_chapter(self, ent_id: str) -> int:
         ent = self._entities.get(ent_id)
         return int(ent.get("first_chapter", -1)) if ent else -1
 
     def entities_up_to(self, boundary_pos: int) -> set[str]:
-        """T0 之前已存在的实体 id 集合（无溯源记录的实体保守保留）。"""
+        """boundary_pos 之前已首现的实体 id 集合（无溯源记录的实体保守保留）。"""
         out: set[str] = set()
         for eid, ent in self._entities.items():
             fp = int(ent.get("first_pos", -1))
@@ -146,7 +144,7 @@ class GraphProvenance:
         return out
 
     def relations_up_to(self, boundary_pos: int) -> set[tuple[str, str, str]]:
-        """T0 之前已确立的关系键集合（无溯源记录的关系保守保留）。"""
+        """boundary_pos 之前已确立的关系键集合（无溯源记录的关系保守保留）。"""
         out: set[tuple[str, str, str]] = set()
         for r in self._relations:
             fp = int(r.get("first_pos", -1))
@@ -156,10 +154,10 @@ class GraphProvenance:
         return out
 
     def entities_first_after(self, boundary_pos: int) -> set[str]:
-        """T0 之后才首现的实体 id 集合（有溯源记录且 first_pos > boundary）。
+        """boundary_pos 之后才首现的实体 id 集合（有溯源记录且 first_pos > boundary）。
 
         与 entities_up_to 互补且更保守：无溯源记录的实体不在本集合内
-        （即调用方不会误删它们）。证据视界过滤"未来实体"用本方法。
+        （即调用方不会误删它们）。
         """
         out: set[str] = set()
         for eid, ent in self._entities.items():
@@ -169,7 +167,7 @@ class GraphProvenance:
         return out
 
     def relations_first_after(self, boundary_pos: int) -> set[tuple[str, str, str]]:
-        """T0 之后才确立的关系键集合（source, target, relation）。
+        """boundary_pos 之后才确立的关系键集合（source, target, relation）。
 
         无溯源记录（first_pos < 0）的关系不在本集合内——保守保留。
         """
@@ -182,7 +180,7 @@ class GraphProvenance:
         return out
 
     def description_at(self, ent_id: str, boundary_chapter: int) -> str:
-        """证据视界内的实体描述：chapter ≤ boundary 的 facet 中最长者。
+        """chapter ≤ boundary_chapter 的描述切面中最长者。
 
         无 facets（旧数据/无章节文本）回退首现描述或空串。
         """
@@ -193,7 +191,7 @@ class GraphProvenance:
         for f in ent.get("facets", []) or []:
             ch = int(f.get("chapter", -1))
             if ch >= 0 and boundary_chapter >= 0 and ch > boundary_chapter:
-                continue  # 未来知识——视界外
+                continue  # boundary 之后的切面
             desc = f.get("description", "") or ""
             if len(desc) > len(best):
                 best = desc
@@ -230,7 +228,7 @@ class DeductionGraphStore:
 
     @property
     def db_dir(self) -> Path:
-        """图库所在目录——provenance.json / story_causality.json 等 sidecar
+        """图库所在目录——provenance.json 等 sidecar
         均落此目录（P4：故事因果 sidecar 与 P1 溯源 sidecar 同址，零 schema 迁移）。"""
         return self._db_path.parent
 

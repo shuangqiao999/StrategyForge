@@ -173,8 +173,8 @@ class StrategicReasoner:
     def _cached_intervention(self, round_number: int) -> str:
         """Fetch external directives, cached per round.
 
-        锚点链路修复：旧版只取最高优先级一条——反事实假设（priority 0.95）
-        在场时会遮蔽推演前目标（0.9）与导演提示，「外部指令」槽位丢失锚点。
+        锚点链路修复：旧版只取最高优先级一条——高优先级指令在场时会
+        遮蔽推演前目标与导演提示，「外部指令」槽位丢失锚点。
         现取前 3 条（preprocessor.retrieve_directives，按内容去重）；
         预处理器不支持批量接口时回退旧的单条接口。
         """

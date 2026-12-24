@@ -1,9 +1,9 @@
-"""章节索引 — 长文本的叙事时序坐标（P1：反事实推演地基）。
+"""章节索引 — 长文本的叙事时序坐标。
 
 长篇小说（如《水浒传》整本收录）需要"这段话出自第几回"的坐标：
   - 分块携带章节元数据（chunk → 回目）
-  - 图谱实体/关系携带首现章节（证据视界过滤的基础）
-  - 分支点选择（"从第 N 回末开始推演"）解析为文本位置
+  - 图谱实体/关系携带首现章节（叙事时序溯源）
+  - 书籍会话据此构建章节索引（章节列表 / 摄入坐标）
 
 本模块只做确定性解析（正则 + 中文数字），不依赖 LLM。
 """
@@ -154,52 +154,3 @@ def annotate_chunks(chunks: list, chapters: list[Chapter]) -> int:
             c.source_title = ch.title
         n += 1
     return n
-
-
-def resolve_branch_point(chapters: list[Chapter],
-                         branch: dict | str | None) -> Chapter | None:
-    """把用户指定的分支点解析为章节。
-
-    支持三种形态：
-      - {"chapter_index": N}          直接序号（0 起）
-      - {"match": "第八十二回"}        标题/回目模糊匹配（包含即命中，唯一才采用）
-      - {"number": 82}                回目数字匹配（第 82 回）
-      - 字符串同 {"match": ...}
-    解析失败返回 None（调用方降级为"全文无分支"）。
-    """
-    if not chapters or not branch:
-        return None
-    if isinstance(branch, str):
-        branch = {"match": branch}
-    if not isinstance(branch, dict):
-        return None
-    idx = branch.get("chapter_index")
-    if idx is not None:
-        try:
-            i = int(idx)
-        except (TypeError, ValueError):
-            i = -1
-        if 0 <= i < len(chapters):
-            return chapters[i]
-        return None
-    num = branch.get("number")
-    if num is not None:
-        try:
-            nv = int(num)
-        except (TypeError, ValueError):
-            nv = -1
-        for ch in chapters:
-            if ch.number == nv:
-                return ch
-        return None
-    match = str(branch.get("match", "") or "").strip()
-    if match:
-        norm = re.sub(r"\s+", "", match)
-        hits = [ch for ch in chapters
-                if norm and norm in re.sub(r"\s+", "", ch.title)]
-        if len(hits) == 1:
-            return hits[0]
-        if len(hits) > 1:
-            # 多命中取序号最靠前（标题包含关系多为子串误命中）
-            return hits[0]
-    return None

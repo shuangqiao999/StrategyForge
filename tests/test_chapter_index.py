@@ -1,9 +1,9 @@
 """P1 叙事时序坐标测试：章节解析 / chunk 位置标注 / 溯源 sidecar / 抽取集成。
 
-反事实推演地基（P1-P4）的第一期：
-- chapter_index：中文回目解析、章节索引、分支点解析
+章节索引与叙事时序坐标（长文本材料能力）：
+- chapter_index：中文回目解析、章节索引
 - chunker：source_pos 真实偏移标注（旧版恒 0 的死元数据）
-- GraphProvenance：实体/关系首现坐标 + 逐章描述切面（证据视界基础）
+- GraphProvenance：实体/关系首现坐标 + 逐章描述切面
 - graph_builder：抽取时记录溯源（chunk 元数据不再丢弃）
 """
 import asyncio
@@ -15,7 +15,6 @@ from strategy_forge.core.chapter_index import (
     chapter_at,
     cn_to_int,
     parse_chapters,
-    resolve_branch_point,
 )
 from strategy_forge.core.chunker import ChunkResult, TextChunker
 
@@ -120,21 +119,6 @@ def test_annotate_chunks_no_chapters_noop():
     chunks = [ChunkResult(index=0, content="x", token_estimate=1)]
     assert annotate_chunks(chunks, []) == 0
     assert chunks[0].chapter_index == -1
-
-
-# ── resolve_branch_point ──
-
-def test_resolve_branch_point_forms():
-    chapters = parse_chapters(_SHUIHU)
-    assert resolve_branch_point(chapters, {"chapter_index": 2}).number == 3
-    assert resolve_branch_point(chapters, {"match": "第三回"}).number == 3
-    assert resolve_branch_point(chapters, {"number": 4}).index == 3
-    assert resolve_branch_point(chapters, "第二回").number == 2
-    # 失败形态
-    assert resolve_branch_point(chapters, {"chapter_index": 99}) is None
-    assert resolve_branch_point(chapters, {"match": "第九十九回"}) is None
-    assert resolve_branch_point(chapters, None) is None
-    assert resolve_branch_point([], {"chapter_index": 0}) is None
 
 
 # ── chunker 位置标注 ──
