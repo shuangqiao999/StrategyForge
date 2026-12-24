@@ -85,6 +85,61 @@ interface TokenStats {
   rounds: Record<string, { prompt: number; completion: number; total: number }>;
 }
 
+// ── P1b 集成推演（Ensemble）：同材料 N 次独立运行 + 共识/分布聚合 ──
+// 后端 GET /ensemble/{id} 返回 job 快照；result 为 aggregate_ensemble 产出
+// （runs 概览 / entities 统计 / consensus 共识），叙事模式或失败运行只进
+// runs 概览不参与实体统计。
+
+interface EnsembleRunSummary {
+  run: number;
+  quantified: boolean;
+  winners: string[];
+  eliminated: string[];
+  not_met: string[];
+  summary: string;
+  conclusion: string;
+}
+
+interface EnsembleEntityStat {
+  name: string;
+  runs: number;
+  win_score_mean: number;
+  win_score_min: number;
+  win_score_max: number;
+  win_score_spread: number;
+  success_rate: number;
+  elimination_rate: number;
+  stable_winner: boolean;
+  stable_eliminated: boolean;
+}
+
+interface EnsembleConsensus {
+  n_runs: number;
+  stable_winners: string[];
+  stable_eliminated: string[];
+  high_variance: string[];
+  headline?: string;
+  note?: string;
+}
+
+interface EnsembleResult {
+  runs: EnsembleRunSummary[];
+  entities: EnsembleEntityStat[];
+  consensus: EnsembleConsensus;
+  session_ids?: string[];
+  errors?: Array<{ run: number; session_id?: string; status: string; error: string }>;
+  cancelled?: boolean;
+}
+
+interface EnsembleJob {
+  id: string;
+  status: string; // running | complete | failed | cancelled
+  n_runs?: number;
+  progress?: { current_run?: number; total_runs?: number; session_ids?: string[] } | null;
+  result?: EnsembleResult | null;
+  error?: string | null;
+}
+
 // ── Phase Labels ──
 
 const PHASE_LABELS: Record<string, string> = {
@@ -175,6 +230,12 @@ export default function App() {
   const [domain, setDomain] = useState("auto");
   // P2 快速模式（轻量推演档）：轮次≤5、智能体≤8、单动作，省 token
   const [quickMode, setQuickMode] = useState(false);
+  // ── P1b 集成推演：同材料 N 次独立运行 + 共识聚合 ──
+  const [ensRuns, setEnsRuns] = useState(3);
+  const [ensJob, setEnsJob] = useState<EnsembleJob | null>(null);
+  const [ensStarting, setEnsStarting] = useState(false);
+  const [showEnsResult, setShowEnsResult] = useState(false);
+  const ensPollRef = useRef<number | null>(null);
   const [rounds, setRounds] = useState(10);
   const [roundMode, setRoundMode] = useState<"preset" | "custom">("preset");
   // 修复（第二轮审计 P2-17）：引擎设置里的"默认轮数"旧版是死配置——
@@ -681,6 +742,71 @@ export default function App() {
     }
   }, [selectedId, fetchSessions]);
 
+  // ── P1b 集成推演：发起 / 取消 / 轮询 ──
+  // 轮询与优化器同模式（setInterval + ref 清理）；每 tick 顺带刷新会话
+  // 列表，让子会话（ensemble 每次运行创建的独立会话）实时出现在左侧列表。
+  const pollEnsemble = useCallback((id: string) => {
+    if (ensPollRef.current) window.clearInterval(ensPollRef.current);
+    ensPollRef.current = window.setInterval(async () => {
+      try {
+        const r = await fetch(`${API_BASE}/ensemble/${id}`);
+        if (!r.ok) return;
+        const job: EnsembleJob = await r.json();
+        setEnsJob(job);
+        fetchSessions();
+        if (job.status !== "running" && ensPollRef.current) {
+          window.clearInterval(ensPollRef.current);
+          ensPollRef.current = null;
+        }
+      } catch { /* 后端瞬时不可达，留给下一 tick */ }
+    }, 5000);
+  }, [fetchSessions]);
+
+  const handleEnsemble = useCallback(async () => {
+    if (!sourceMaterial.trim()) {
+      alert("请先填写种子材料（集成推演对同一材料跑多次独立推演）");
+      return;
+    }
+    setEnsStarting(true);
+    try {
+      const r = await fetch(`${API_BASE}/ensemble`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: title.trim() || "集成推演",
+          source_material: sourceMaterial,
+          config: { domain, total_rounds: rounds, quick_mode: quickMode },
+          n_runs: ensRuns,
+        }),
+      });
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
+      const data = await r.json();
+      setEnsJob({
+        id: data.ensemble_id, status: "running", n_runs: data.n_runs,
+        progress: { current_run: 0, total_runs: data.n_runs }, result: null,
+      });
+      setShowEnsResult(false);
+      pollEnsemble(data.ensemble_id);
+    } catch (err: any) {
+      alert("发起集成推演失败: " + (err.message || "未知错误"));
+    }
+    setEnsStarting(false);
+  }, [sourceMaterial, title, domain, rounds, quickMode, ensRuns, pollEnsemble]);
+
+  const handleEnsembleCancel = useCallback(async () => {
+    if (!ensJob || ensJob.status !== "running") return;
+    try { await fetch(`${API_BASE}/ensemble/${ensJob.id}/cancel`, { method: "POST" }); } catch { /* ignore */ }
+  }, [ensJob]);
+
+  // 组件卸载时清理集成轮询 interval（与优化器轮询同模式）
+  useEffect(() => () => {
+    if (ensPollRef.current) { window.clearInterval(ensPollRef.current); ensPollRef.current = null; }
+  }, []);
+
   // ── 策略优化器函数 ──
   const addScenario = useCallback(() => {
     setOptScenarios(prev => [...prev, { name: `方案 ${prev.length + 1}`, directive: "", entity_ref: "" }]);
@@ -1081,6 +1207,71 @@ export default function App() {
           >
             {creating ? "创建中..." : "创建推演会话"}
           </button>
+        </div>
+
+        {/* ── P1b 集成推演面板：同材料 N 次独立运行 + 共识聚合 ── */}
+        <div className="mb-4 bg-bg border border-border rounded-[10px] p-4">
+          <div style={{ fontSize: 13, fontWeight: 700, color: "#cbd5e1", marginBottom: 4 }}>🎲 集成推演（共识聚合）</div>
+          <div style={{ fontSize: 11, color: "#64748b", marginBottom: 8, lineHeight: 1.6 }}>
+            对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。
+          </div>
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 8 }}>
+            <select
+              value={ensRuns}
+              onChange={e => setEnsRuns(parseInt(e.target.value))}
+              disabled={ensJob?.status === "running"}
+              style={{ ...inp, height: 28, width: 96, marginBottom: 0 }}
+              title="独立运行次数（2-10）"
+            >
+              {[2, 3, 4, 5, 6, 8, 10].map(n => <option key={n} value={n}>{n} 次</option>)}
+            </select>
+            {ensJob?.status === "running" ? (
+              <button
+                onClick={handleEnsembleCancel}
+                style={{ ...btn, flex: 1, background: "#7f1d1d", color: "#fecaca", border: "1px solid #b91c1c" }}
+                title="取消后聚合已完成的运行（部分结果）"
+              >
+                取消（聚合已完成部分）
+              </button>
+            ) : (
+              <button
+                onClick={handleEnsemble}
+                disabled={ensStarting || !sourceMaterial.trim()}
+                style={{ ...btn, flex: 1, background: "#1d4ed8", color: "#fff", border: "none", opacity: ensStarting || !sourceMaterial.trim() ? 0.5 : 1 }}
+                title="按当前种子材料与配置发起集成推演"
+              >
+                {ensStarting ? "发起中..." : "发起集成推演"}
+              </button>
+            )}
+          </div>
+          {ensJob?.status === "running" && (
+            <div style={{ fontSize: 12, color: "#93c5fd", lineHeight: 1.6 }}>
+              ⏳ 第 {(ensJob.progress?.current_run ?? 0)}/{ensJob.n_runs ?? ensJob.progress?.total_runs ?? "?"} 次运行中
+              {(() => {
+                const sids = ensJob.progress?.session_ids;
+                const last = sids && sids.length > 0 ? sids[sids.length - 1] : null;
+                return last ? (
+                  <span style={{ color: "#64748b" }}>（子会话见左侧列表：{last.slice(0, 8)}）</span>
+                ) : null;
+              })()}
+            </div>
+          )}
+          {ensJob && (ensJob.status === "complete" || ensJob.status === "cancelled") && ensJob.result && (
+            <div style={{ fontSize: 12, lineHeight: 1.6 }}>
+              <div style={{ color: ensJob.status === "cancelled" ? "#fbbf24" : "#4ade80", marginBottom: 6 }}>
+                {ensJob.status === "cancelled" ? "⏹ 已取消（部分结果）" : "✅ 聚合完成"}
+                {ensJob.result.consensus?.headline ? `：${ensJob.result.consensus.headline}` : ""}
+              </div>
+              <button onClick={() => setShowEnsResult(true)} style={{ ...btn, width: "100%" }}>
+                查看聚合详情
+              </button>
+            </div>
+          )}
+          {ensJob?.status === "failed" && (
+            <div style={{ fontSize: 12, color: "#fca5a5", lineHeight: 1.6 }}>
+              ❌ 任务失败：{ensJob.error || "未知错误"}
+            </div>
+          )}
         </div>
 
         {/* ── 策略优化器面板（高级，默认关闭） ── */}
@@ -2153,6 +2344,146 @@ export default function App() {
           </div>
         )}
       </div>
+
+      {/* ── P1b 集成推演结果模态框 ── */}
+      {showEnsResult && ensJob?.result && (
+        <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowEnsResult(false)}>
+          <div style={{ background: "#0f172a", borderRadius: 12, padding: 20, width: 880, maxWidth: "92vw", maxHeight: "86vh", overflow: "auto", border: "1px solid #334155" }} onClick={e => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
+              <h2 style={{ margin: 0, fontSize: 17, color: "#e2e8f0" }}>
+                🎲 集成推演聚合
+                {ensJob.status === "cancelled" && <span style={{ fontSize: 13, color: "#fbbf24", marginLeft: 8 }}>（已取消——仅聚合已完成运行）</span>}
+              </h2>
+              <button onClick={() => setShowEnsResult(false)} style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 20 }}>✕</button>
+            </div>
+
+            {(() => {
+              const res = ensJob.result!;
+              const c = res.consensus || {} as EnsembleConsensus;
+              const hv = new Set(c.high_variance || []);
+              return (
+                <>
+                  {/* ── 共识摘要 ── */}
+                  <div style={{ background: "#0f172a", border: "1px solid #334155", borderLeft: "3px solid #3b82f6", borderRadius: 8, padding: 12, marginBottom: 14 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8 }}>
+                      ⚖️ 共识（{c.n_runs ?? res.runs?.length ?? "?"} 次运行聚合）
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                      {(c.stable_winners || []).map(w => (
+                        <span key={`ew-${w}`} style={{ background: "#052e16", color: "#4ade80", border: "1px solid #16a34a", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 一致达标</span>
+                      ))}
+                      {(c.stable_eliminated || []).map(w => (
+                        <span key={`ee-${w}`} style={{ background: "#1e293b", color: "#94a3b8", border: "1px solid #475569", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>💀 {w} 一致淘汰</span>
+                      ))}
+                      {(c.high_variance || []).map(w => (
+                        <span key={`ev-${w}`} style={{ background: "#422006", color: "#fde68a", border: "1px solid #a16207", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>⚠ {w} 高方差</span>
+                      ))}
+                      {(c.stable_winners || []).length === 0 && (c.stable_eliminated || []).length === 0 && (c.high_variance || []).length === 0 && (
+                        <span style={{ fontSize: 13, color: "#64748b" }}>无跨运行一致的达标/淘汰方</span>
+                      )}
+                    </div>
+                    {c.headline && <div style={{ fontSize: 13, color: "#cbd5e1", marginBottom: 6 }}>{c.headline}</div>}
+                    {c.note && <div style={{ fontSize: 11, color: "#64748b", lineHeight: 1.6 }}>ℹ️ {c.note}</div>}
+                  </div>
+
+                  {/* ── 实体统计（按 win_score 均值降序，后端已排序） ── */}
+                  {(res.entities || []).length > 0 && (
+                    <div style={{ marginBottom: 14 }}>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8, borderLeft: "3px solid #8b5cf6", paddingLeft: 8 }}>实体分布统计</div>
+                      <div style={{ overflowX: "auto" }}>
+                        <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
+                          <thead>
+                            <tr style={{ color: "#94a3b8", textAlign: "left" }}>
+                              {["实体", "参与运行", "win_score 均值", "极差", "达标率", "淘汰率", "跨运行判定"].map(h => (
+                                <th key={h} style={{ padding: "6px 8px", borderBottom: "1px solid #334155", fontWeight: 600, whiteSpace: "nowrap" }}>{h}</th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {res.entities.map(e => (
+                              <tr key={e.name} style={{ color: "#e2e8f0" }}>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", fontWeight: 600 }}>{e.name}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{e.runs}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{e.win_score_mean.toFixed(3)}<span style={{ color: "#64748b" }}>（{e.win_score_min.toFixed(2)}~{e.win_score_max.toFixed(2)}）</span></td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", color: e.win_score_spread >= 0.15 ? "#fbbf24" : "#94a3b8" }}>{e.win_score_spread.toFixed(3)}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{(e.success_rate * 100).toFixed(0)}%</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{(e.elimination_rate * 100).toFixed(0)}%</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", whiteSpace: "nowrap" }}>
+                                  {e.stable_winner ? <span style={{ color: "#4ade80" }}>🏆 一致达标</span>
+                                    : e.stable_eliminated ? <span style={{ color: "#94a3b8" }}>💀 一致淘汰</span>
+                                    : hv.has(e.name) ? <span style={{ color: "#fbbf24" }}>⚠ 高方差（待验证）</span>
+                                    : <span style={{ color: "#64748b" }}>—</span>}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>
+                        注：win_score 为各胜利指标相对阈值的平均逼近度（0-1 连续分），不是胜负判据——高分≠获胜；达标与否以规则包阈值判定为准。
+                      </div>
+                    </div>
+                  )}
+
+                  {/* ── 各次运行裁决摘要 ── */}
+                  {(res.runs || []).length > 0 && (
+                    <div style={{ marginBottom: 14 }}>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>各次运行裁决</div>
+                      {res.runs.map(r => (
+                        <div key={r.run} style={{ background: "#0f172a", border: "1px solid #1e293b", borderRadius: 8, padding: "8px 12px", marginBottom: 6, fontSize: 12 }}>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 4 }}>
+                            <span style={{ fontWeight: 700, color: "#cbd5e1" }}>第 {r.run} 次</span>
+                            <span style={{ color: r.quantified ? "#4ade80" : "#94a3b8", background: "#1e293b", borderRadius: 4, padding: "1px 6px", fontSize: 11 }}>{r.quantified ? "量化" : "叙事（无裁决）"}</span>
+                            {(r.winners || []).map(w => <span key={`rw-${r.run}-${w}`} style={{ color: "#4ade80" }}>🏆 {w}</span>)}
+                            {(r.eliminated || []).map(w => <span key={`re-${r.run}-${w}`} style={{ color: "#94a3b8" }}>💀 {w}</span>)}
+                            {(r.not_met || []).length > 0 && <span style={{ color: "#64748b" }}>未达标：{r.not_met.join("、")}</span>}
+                          </div>
+                          {(r.summary || r.conclusion) && (
+                            <div style={{ color: "#94a3b8", lineHeight: 1.6, maxHeight: 84, overflow: "auto", whiteSpace: "pre-wrap" }}>
+                              {r.summary || r.conclusion}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* ── 失败/异常运行 ── */}
+                  {(res.errors || []).length > 0 && (
+                    <div style={{ marginBottom: 14 }}>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#fca5a5", marginBottom: 8, borderLeft: "3px solid #ef4444", paddingLeft: 8 }}>未产出报告的运行（不影响其余运行聚合）</div>
+                      {res.errors!.map((er, i) => (
+                        <div key={i} style={{ fontSize: 12, color: "#fca5a5", marginBottom: 4 }}>
+                          第 {er.run} 次（{er.status}）：{er.error || "未知原因"}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* ── 子会话跳转 ── */}
+                  {(res.session_ids || []).length > 0 && (
+                    <div>
+                      <div style={{ fontSize: 12, color: "#64748b", marginBottom: 6 }}>子会话（点击在右侧查看详情）：</div>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                        {res.session_ids!.map((sid, i) => (
+                          <button
+                            key={sid}
+                            onClick={() => { selectSession(sid); setShowEnsResult(false); }}
+                            style={{ ...btn, fontSize: 12 }}
+                            title={sid}
+                          >
+                            运行 {i + 1} · {sid.slice(0, 8)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+        </div>
+      )}
 
       {/* ── Settings Overlay ── */}
       {showSettings && (
