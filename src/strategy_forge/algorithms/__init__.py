@@ -5,11 +5,11 @@ New modules: import and register here to make them available in rules.json pipel
 """
 from .base import AlgorithmModule, ModuleContext, SpatialState, arrays_to_states, states_to_arrays
 from .fsm_module import FiniteStateMachineModule
+from .module_utils import apply_context_results, build_context, build_pipeline
 from .ode_module import ODEModule
 from .opinion_dynamics import OpinionDynamicsModule
 from .physics_module import PhysicsModule
 from .pipeline_engine import PipelineEngine
-from .module_utils import apply_context_results, build_context, build_pipeline
 
 # Module registry: {module_name: module_class}
 MODULE_REGISTRY: dict[str, type[AlgorithmModule]] = {

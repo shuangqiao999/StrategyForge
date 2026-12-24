@@ -52,7 +52,7 @@ class OpinionDynamicsModule(AlgorithmModule):
         self._graph_type = str(params.get("graph_type", "spatial"))
         self._weighted = bool(params.get("weighted", False))
         self._alpha = float(params.get("alpha", 0.5))
-        nr = params.get("norm_range", None)
+        nr = params.get("norm_range")
         if nr is not None and len(nr) == 2:
             self._norm_range = (float(nr[0]), float(nr[1]))
         else:

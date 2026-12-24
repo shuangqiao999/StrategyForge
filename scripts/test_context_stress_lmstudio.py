@@ -8,17 +8,22 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, numpy as np
+import asyncio
+import os
+import sys
+import time
+
+import numpy as np
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 ROUNDS = 20
@@ -27,8 +32,12 @@ N_AGENTS = 40
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 async def test_context_stress():
@@ -93,7 +102,7 @@ async def test_context_stress():
     last5 = np.mean(round_times[-5:])
     ratio = last5 / first5 if first5 > 0 else float("inf")
 
-    print(f"\n  分析:")
+    print("\n  分析:")
     print(f"    前5轮均值: {first5:.1f}s")
     print(f"    后5轮均值: {last5:.1f}s")
     print(f"    增长比: {ratio:.2f}x")

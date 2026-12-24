@@ -1,4 +1,4 @@
-﻿"""Phase 5: Report Generation — analyze simulation results, produce structured report."""
+"""Phase 5: Report Generation — analyze simulation results, produce structured report."""
 from __future__ import annotations
 
 import logging
@@ -324,7 +324,7 @@ def _sample_arc_events(events: list[str], head_n: int = 5,
             trend_scored.append((hits, idx, e))
     trend_scored.sort(key=lambda x: (-x[0], x[1]))
     trend_picked = sorted(trend_scored[:max(3, conflict_n // 3)], key=lambda x: x[1])
-    for _, idx, e in trend_picked:
+    for _, _, e in trend_picked:
         if e not in conflict:
             conflict.append(e)
     # 量化模式（diplomatic_engagement/tech_investment 等）不含冲突关键词，
@@ -347,7 +347,6 @@ def _sample_arc_events(events: list[str], head_n: int = 5,
         deduped: list[str] = [out[0]]
         prev_set = _trigrams(out[0])
         for i in range(1, len(out)):
-            prev = deduped[-1]
             curr = out[i]
             c_set = _trigrams(curr)
             union = len(prev_set | c_set)
@@ -526,7 +525,7 @@ def _build_quantified_summary(
                 _seen.add(k)
 
         segs: list[str] = []
-        for proximity, k, v, th in selected:
+        for _, k, v, th in selected:
             label = _mn(k)
             level = _level_label(v)
             trend = _trend_label(deltas_by_metric.get(k, 0.0))
@@ -575,9 +574,9 @@ async def generate_report(
     rule_engine: Any = None,
 ) -> DeductionReport:
     from strategy_forge.core.config import config
-    from strategy_forge.core.providers import registry as _reg
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
+    from strategy_forge.core.providers import registry as _reg
 
     # Collect key events from all rounds (not just last 5)
     key_events: list[str] = []
@@ -1031,8 +1030,9 @@ async def generate_report(
 
 
 def _parse_report_json(raw: str) -> dict[str, Any]:
-    from ._utils import extract_json
     import logging
+
+    from ._utils import extract_json
     data = extract_json(raw)
     if data is None:
         logger = logging.getLogger(__name__)

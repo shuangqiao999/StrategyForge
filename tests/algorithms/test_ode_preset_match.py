@@ -6,7 +6,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from strategy_forge.algorithms.module_utils import _match_ode_preset
 
-
 ODE_MAP = {
     "fatigue": "fatigue_recovery", "supply": "supply_consumption",
     "pollution": "pollution_spread", "resources": "resource_depletion",

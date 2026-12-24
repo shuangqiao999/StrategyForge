@@ -1,4 +1,4 @@
-﻿"""Strategic Reasoner — multi-candidate generation + heuristic scoring + trust matrix.
+"""Strategic Reasoner — multi-candidate generation + heuristic scoring + trust matrix.
 
 Provides deep strategic reasoning for simulation agents, replacing inline prompt assembly.
 Supports user intervention awareness via LanceDB priority events.
@@ -350,8 +350,7 @@ class StrategicReasoner:
         client: Any = None,
     ) -> dict[str, Any]:
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
-        from strategy_forge.core.llm_client import Message
-        from strategy_forge.core.llm_client import LLMConnectionError
+        from strategy_forge.core.llm_client import LLMConnectionError, Message
 
         # 1. Check for user intervention (cached per round)
         # 回退串中文化：英文固定串夹带在全中文 prompt 中会诱导输出英文
@@ -504,10 +503,10 @@ class StrategicReasoner:
           解析后归一化并裁剪到 max_actions；统一返回时附带 action_type/target/intensity（取主导动作），
           以兼容下游 SimulationAction 构造与叙事。
         """
-        from ._utils import extract_text, extract_json
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
-        from strategy_forge.core.llm_client import Message
-        from strategy_forge.core.llm_client import LLMConnectionError
+        from strategy_forge.core.llm_client import LLMConnectionError, Message
+
+        from ._utils import extract_json, extract_text
 
         actions = rule_engine.actions()
         lookup = rule_engine.action_lookup()

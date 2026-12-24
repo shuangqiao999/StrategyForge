@@ -127,23 +127,20 @@ class AlgorithmModule(ABC):
         """Human-readable summary of what this module does."""
         ...
 
-    def configure(self, params: dict[str, Any]) -> None:
+    def configure(self, params: dict[str, Any]) -> None:  # noqa: B027 — 可选钩子，no-op 默认是有意设计
         """Optional module-specific configuration. Called before execute()."""
         pass
 
     def _validate(self, ctx: ModuleContext) -> bool:
         """Check that all REQUIRED_SIGNALS are present in ctx.metadata."""
-        for sig in self.REQUIRED_SIGNALS:
-            if sig not in ctx.metadata:
-                return False
-        return True
+        return all(sig in ctx.metadata for sig in self.REQUIRED_SIGNALS)
 
     @abstractmethod
     def execute(self, ctx: ModuleContext) -> ModuleContext:
         """Run the algorithm on ctx. Return the (possibly mutated) context."""
         ...
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> None:  # noqa: B027 — 可选钩子，no-op 默认是有意设计
         """Optional cleanup."""
         pass
 
@@ -157,7 +154,7 @@ def states_to_arrays(
     entity_ids: list[str],
 ) -> dict[str, np.ndarray]:
     """Convert EntityState metrics dicts → ModuleContext.arrays.
-    
+
     Missing entities/metrics default to 0.0 to avoid NaN propagation in ODE/physics modules.
     """
     result: dict[str, np.ndarray] = {}

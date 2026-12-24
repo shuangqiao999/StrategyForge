@@ -1,10 +1,9 @@
-﻿"""Phase 3: Agent Factory — deep persona generation from graph + LanceDB retrieval."""
+"""Phase 3: Agent Factory — deep persona generation from graph + LanceDB retrieval."""
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import re
 import uuid
 from collections.abc import Callable
 from string import Template
@@ -105,10 +104,9 @@ async def create_agents_from_graph(
     domain: str = "",
     entity_registry: Any = None,
 ) -> list[DeductionAgentProfile]:
-    from strategy_forge.core.config import config
-    from strategy_forge.core.providers import registry as _reg
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
+    from strategy_forge.core.providers import registry as _reg
 
     # ── 如果传入了 EntityRegistry，直接从中读取 ——
     if entity_registry is not None:
@@ -192,14 +190,14 @@ async def create_agents_from_graph(
 
     expected_keys = {"persona", "background", "goals"}
 
-    _COMPANY_TYPES = {"Company", "Enterprise", "Organization",
+    _company_types = {"Company", "Enterprise", "Organization",
                       "公司", "企业", "组织", "机构"}
     def _entity_role(person: dict) -> str:
         from strategy_forge.core.rule_templates import get_domain_prompt
         etype = (person.get("type") or "").strip()
         # P2-18: 先查域角色映射——地缘/军事域的"北约/联合国"等 Organization
         # 实体应拿到域角色（get_domain_prompt 对未知域回退 _default，几乎总是
-        # 非空）。旧版 _COMPANY_TYPES 命中即 early-return，导致这些实体被安上
+        # 非空）。旧版 _company_types 命中即 early-return，导致这些实体被安上
         # "科技企业"persona。企业角色仅作为 business/tech 域（或无域信息）的
         # 回退，且只在域角色映射缺失时生效。
         domain_role = get_domain_prompt(domain, "agent_domain_role")
@@ -208,7 +206,7 @@ async def create_agents_from_graph(
                 logger.info("[AgentFactory] 领域 %s 角色指南已注入 persona prompt", domain)
                 _entity_role._logged = getattr(_entity_role, "_logged", set()) | {domain}
             return domain_role
-        if etype in _COMPANY_TYPES and (domain in ("business", "tech") or not domain):
+        if etype in _company_types and (domain in ("business", "tech") or not domain):
             return "科技企业或行业参与者"
         return "独立博弈者"
 

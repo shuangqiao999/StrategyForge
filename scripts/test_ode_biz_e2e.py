@@ -11,16 +11,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json as _json
 import os
 import re
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_LLM_BASE"] = "http://127.0.0.1:1234/v1"
@@ -44,7 +43,7 @@ ROUNDS = 5
 async def main():
     print("=" * 60)
     print(f"  ODE+报告+Partner修复验证 (business, {ROUNDS}轮)")
-    print(f"  LLM: qwen/qwen3.5-9b")
+    print("  LLM: qwen/qwen3.5-9b")
     print("=" * 60)
 
     ws = tempfile.mkdtemp(prefix="sf_odebiz_")
@@ -62,7 +61,7 @@ async def main():
 
     # 全流程
     try:
-        result = await engine.start(session.id)
+        await engine.start(session.id)
     except Exception as e:
         print(f"\n!!! 崩溃: {e}")
         import traceback
@@ -77,7 +76,7 @@ async def main():
     if isinstance(report, str):
         report = _json.loads(report)
 
-    logs = engine.get_logs(session.id, limit=200)
+    engine.get_logs(session.id, limit=200)
 
     # ── 验证 ──
     print("\n" + "=" * 60)

@@ -1,14 +1,17 @@
 """E2E test: full pipeline Phase 1-3 with 20K chars, LM Studio qwen3.5-9b.
 Should complete in ~20-30 min with ~20 LLM calls total.
 """
-import sys, os, asyncio, json, time, shutil
+import asyncio
+import os
+import shutil
+import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_EMBED_PROVIDER"] = "lmstudio"
 
-from strategy_forge.core.config import config as _cfg
 from strategy_forge.core.providers import registry
 
 registry._data["llm_provider"] = "lmstudio"
@@ -16,19 +19,19 @@ registry._data["llm_model"] = "qwen/qwen3.5-9b"
 registry._data["embed_provider"] = "lmstudio"
 registry._data["embedding_model_name"] = "text-embedding-embeddinggemma-300m-qat"
 
-from strategy_forge.storage.graph_store import DeductionGraphStore
-from strategy_forge.engine.engine import DeductionEngine
-from strategy_forge.engine.ontology import generate_ontology
-from strategy_forge.engine.preprocessor import DeductionPreprocessor
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.agent_factory import create_agents_from_graph
 from strategy_forge.engine.graph_builder import build_graph
 from strategy_forge.engine.narrative_sorter import sort_narrative_entities
-from strategy_forge.engine.agent_factory import create_agents_from_graph
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.ontology import generate_ontology
+from strategy_forge.engine.preprocessor import DeductionPreprocessor
+from strategy_forge.storage.graph_store import DeductionGraphStore
 
 SOURCE = r"E:\gongxiang\软件\资本论\水浒传.txt"
 
 def load(source_path, max_chars):
-    raw = open(source_path, encoding="utf-8").read()
+    with open(source_path, encoding="utf-8") as f:
+        raw = f.read()
     pos = raw.find("\u7b2c\u4e00\u56de")  # 第一回
     if pos > 0:
         raw = raw[pos:]
@@ -41,14 +44,14 @@ async def main():
     os.makedirs(tmp, exist_ok=True)
 
     print("=" * 60)
-    print(f"E2E: full pipeline Phase 1-3")
+    print("E2E: full pipeline Phase 1-3")
     print(f"Model: {registry.llm_model} | Embed: {registry.embedding_model_name}")
     print(f"Concurrency: {registry.max_concurrent}")
     print("=" * 60)
 
     source = load(SOURCE, 20000)
     print(f"\nText: {len(source):,} chars")
-    
+
     def progress(cur, tot):
         pct = cur * 100 // tot
         elapsed = time.time() - t0

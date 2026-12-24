@@ -42,7 +42,7 @@ def summary():
     if _fail:
         print(f"  FAILED: {_fail} checks failed")
     else:
-        print(f"  ALL PASSED!")
+        print("  ALL PASSED!")
 
 
 # ── 测试素材 ──
@@ -217,10 +217,10 @@ def test_relation_keywords():
 
 # ── 测试3: _build_relationship_context 完整流程 ──
 def test_relationship_context(graph: DeductionGraphStore):
-    from strategy_forge.engine.simulator import SimulationEngine
-    from strategy_forge.engine.models import DeductionAgentProfile
-    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
     from strategy_forge.core.providers import registry as _reg
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.simulator import SimulationEngine
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
 
     # 构建 agent 列表（模拟 tier1 实体）
     agent_data = [
@@ -232,10 +232,6 @@ def test_relationship_context(graph: DeductionGraphStore):
         ("金正恩", "Leader", "朝鲜最高领导人"),
     ]
 
-    entity_types = {
-        "拜登": "Leader", "普京": "Leader", "美国": "Country",
-        "俄罗斯": "Country", "中国": "Country", "金正恩": "Leader",
-    }
 
     agents = []
     for name, etype, desc in agent_data:
@@ -281,7 +277,7 @@ def test_relationship_context(graph: DeductionGraphStore):
     biden_id = _make_id("拜登", "Leader")
     putin_id = _make_id("普京", "Leader")
     us_id = _make_id("美国", "Country")
-    ru_id = _make_id("俄罗斯", "Country")
+    _make_id("俄罗斯", "Country")
 
     score = 0
 
@@ -315,20 +311,20 @@ def test_relationship_context(graph: DeductionGraphStore):
     china_opps = engine._rel_context.get(china_id, {}).get("opponents", [])
     if "朝鲜" in china_allies:
         score += 1
-        print(f"    [OK] China -> ally -> North Korea")
+        print("    [OK] China -> ally -> North Korea")
     else:
         print(f"    [INFO] China allies={china_allies}, opponents={china_opps}")
 
-    check(f"Specific relations correct", score >= 3, f"{score}/4 correct")
+    check("Specific relations correct", score >= 3, f"{score}/4 correct")
 
 
 # ── 测试4: _seed_polarization_relations 极化补全 ──
 def test_polarization_relations(graph: DeductionGraphStore):
     """验证：即使无图谱关系，polarization 互补逻辑也能正确划分阵营。"""
-    from strategy_forge.engine.simulator import SimulationEngine
-    from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
     from strategy_forge.core.providers import registry as _reg
+    from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+    from strategy_forge.engine.simulator import SimulationEngine
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
 
     # 创建 agent（无图谱关系的那些，靠 polarization 区分）
     agent_data = [
@@ -369,8 +365,8 @@ def test_polarization_relations(graph: DeductionGraphStore):
 
     # 验证：同极化应结盟
     trump_id = next((a.entity_id for a in agents if a.name == "特朗普"), "")
-    harris_id = next((a.entity_id for a in agents if a.name == "哈里斯"), "")
-    medved_id = next((a.entity_id for a in agents if a.name == "梅德韦杰夫"), "")
+    next((a.entity_id for a in agents if a.name == "哈里斯"), "")
+    next((a.entity_id for a in agents if a.name == "梅德韦杰夫"), "")
 
     trump_allies = engine._rel_context.get(trump_id, {}).get("allies", [])
     trump_foes = engine._rel_context.get(trump_id, {}).get("opponents", [])

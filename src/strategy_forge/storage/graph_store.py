@@ -74,7 +74,7 @@ class DeductionGraphStore:
     def _check_conn(self) -> None:
         if self._conn is None or self._closed:
             import traceback
-            msg = "[DeductionGraph] Kuzu connection is None (closed=%s)" % self._closed
+            msg = f"[DeductionGraph] Kuzu connection is None (closed={self._closed})"
             logger.error(msg)
             traceback.print_stack()
             raise RuntimeError(msg)
@@ -295,7 +295,7 @@ class DeductionGraphStore:
                 for rel, w, ev, yid in _rows(
                     f"MATCH (a:{self.NODE_TABLE} {{id: $id}})-[r:RELATES]->(y:{self.NODE_TABLE}) "
                     "RETURN r.relation, r.weight, r.evidence, y.id", {"id": aid}):
-                    if yid == cid or yid == aid:
+                    if yid in (cid, aid):
                         continue
                     self._conn.execute(
                         f"MATCH (c:{self.NODE_TABLE} {{id: $cid}}), (y:{self.NODE_TABLE} {{id: $yid}}) "
@@ -307,7 +307,7 @@ class DeductionGraphStore:
                 for rel, w, ev, xid in _rows(
                     f"MATCH (x:{self.NODE_TABLE})-[r:RELATES]->(a:{self.NODE_TABLE} {{id: $id}}) "
                     "RETURN r.relation, r.weight, r.evidence, x.id", {"id": aid}):
-                    if xid == cid or xid == aid:
+                    if xid in (cid, aid):
                         continue
                     self._conn.execute(
                         f"MATCH (x:{self.NODE_TABLE} {{id: $xid}}), (c:{self.NODE_TABLE} {{id: $cid}}) "
@@ -432,12 +432,12 @@ class DeductionGraphStore:
             lbl = f"{metric}{amount:+.0f}" if amount is not None else (metric or "")
             links.append({"source": eid, "target": tid, "type": "CAUSED", "label": lbl})
         # 硬上限：预防极端数据量导致前端力导图卡死
-        MAX_NODES = 5000
+        max_nodes = 5000
         node_list = list(nodes.values())
-        if len(node_list) > MAX_NODES:
-            node_list = node_list[:MAX_NODES]
+        if len(node_list) > max_nodes:
+            node_list = node_list[:max_nodes]
             keep_ids = {n["id"] for n in node_list}
-            links = [l for l in links if l["source"] in keep_ids and l["target"] in keep_ids]
+            links = [link for link in links if link["source"] in keep_ids and link["target"] in keep_ids]
         return {"nodes": node_list, "links": links}
 
     def export_graph_data(self) -> dict[str, Any]:

@@ -8,7 +8,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -42,17 +46,21 @@ def banner(t):
 
 def check(name, cond, detail=""):
     global PASS, FAIL
-    if cond: PASS += 1; print(f"  \u2713 {name} {detail}")
-    else: FAIL += 1; print(f"  \u2717 {name} FAILED {detail}")
+    if cond:
+        PASS += 1
+        print(f"  \u2713 {name} {detail}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {name} FAILED {detail}")
 
 
 async def test_quick_pipeline():
     banner("轻量全流程: 5轮 geo_strategy (3 agent 直接模拟)")
 
-    from strategy_forge.engine.rule_engine import RuleEngine
-    from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-    from strategy_forge.engine.simulator import SimulationEngine
     from strategy_forge.algorithms.module_utils import build_module_chain
+    from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+    from strategy_forge.engine.rule_engine import RuleEngine
+    from strategy_forge.engine.simulator import SimulationEngine
 
     # Test 1: Agent Factory filtering (via IntelSorter simulation)
     banner("Test 1: Agent Factory 过滤效果")

@@ -6,7 +6,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
 
-from strategy_forge.algorithms.module_utils import build_context, _resolve_competition_groups
+from strategy_forge.algorithms.module_utils import _resolve_competition_groups, build_context
 from strategy_forge.algorithms.ode_module import _competitive_logistic
 
 

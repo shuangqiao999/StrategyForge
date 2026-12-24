@@ -172,16 +172,16 @@ def extract_named_entities(
         # 寻找同现别名: 2-3 字, 与该实体有公共字符, 相同 POS 标签
         aliases: set[str] = {entity}
         entity_chars = set(entity)
-        for other, flag in tagged:
+        for other, _flag in tagged:
             if other != entity and len(other) >= 2:
                 other_chars = set(other)
                 shared = entity_chars & other_chars
-                if shared and len(shared) >= 1 and len(entity) >= 3:
-                    if len(other) == 2 and entity.endswith(other):
-                        aliases.add(other)
-                    elif len(other) == 3 and len(entity) == 3:
-                        if shared == entity_chars or shared == other_chars:
-                            aliases.add(other)
+                if (shared and len(shared) >= 1 and len(entity) >= 3) and (
+                    (len(other) == 2 and entity.endswith(other))
+                    or (len(other) == 3 and len(entity) == 3
+                        and shared in (entity_chars, other_chars))
+                ):
+                    aliases.add(other)
         entity_map[entity] = aliases
 
     return entity_map
@@ -244,13 +244,13 @@ def compress_to_keywords(text: str, top_k: int = 20) -> list[str]:
         return extract_keywords(text, top_k=top_k)
 
     # 常见高频虚词停用，防止占据关键词列表头部
-    _STOP_WORDS = frozenset({
+    _stop_words = frozenset({
         "进行", "可以", "提供", "使用", "通过", "需要", "包括",
         "一个", "这个", "这些", "那些", "一些", "其中", "之间",
         "方面", "实现", "显示", "认为", "表示", "以及", "可能",
         "目前", "相关", "主要", "部分", "获得", "具有",
     })
-    content_words = [w for w in content_words if w not in _STOP_WORDS]
+    content_words = [w for w in content_words if w not in _stop_words]
 
     freq = Counter(content_words)
     return [w for w, _ in freq.most_common(top_k)]

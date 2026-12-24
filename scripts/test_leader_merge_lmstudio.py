@@ -9,26 +9,33 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json, re
+import asyncio
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
+from strategy_forge.algorithms.module_utils import build_module_chain
 from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
 from strategy_forge.engine.intel_sorter import sort_entities
-from strategy_forge.engine.rule_engine import RuleEngine
 from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
 from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.algorithms.module_utils import build_module_chain
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 SEED = """特斯拉是一家成立于2003年的美国电动汽车公司。2015年，特斯拉全年交付量为50517辆，营收40.46亿美元，但净亏损8.89亿美元。2016年，特斯拉交付76243辆，营收突破70亿美元，净亏损6.75亿美元。3月Model 3发布后预订量一周超32.5万辆，但产能严重不足。同年6月，特斯拉宣布以约26亿美元收购SolarCity。2017年，特斯拉交付103091辆，营收117.59亿美元，但净亏损扩大至19.62亿美元。Model 3量产地狱爆发。2018年是转折之年，全年交付245491辆，营收214.61亿美元，运营现金流首次转正。Model 3周产5000辆目标达成。同年上海超级工厂宣布动工，标志着全球化产能布局启动。2019年，全年交付367656辆，营收245.78亿美元。上海超级工厂仅用10个月投产。同年发布Model Y。2020年，全年交付499550辆，营收315.36亿美元，首次实现全年盈利7.21亿美元。12月加入标普500指数。
@@ -52,7 +59,8 @@ async def test_intel_leader_relationships():
     dt = time.time() - t0
     check("整理在30s内完成", dt < 30, f"{dt:.1f}s")
 
-    if not result: return result
+    if not result:
+        return result
 
     print(f"\n  整理结果 ({len(result)} 实体):")
     for e in result:
@@ -68,7 +76,7 @@ async def test_intel_leader_relationships():
     if musk and tsla2:
         check("马斯克是特斯拉的子实体", not musk.get("include_in_simulation", True) and musk.get("parent") == "特斯拉",
               f"include={musk.get('include_in_simulation')}, parent={musk.get('parent')}")
-        # Tesla should have Musk listed as sub_entity  
+        # Tesla should have Musk listed as sub_entity
         check("特斯拉的子实体含马斯克", "马斯克" in tsla2.get("sub_entities", []),
               f"subs={tsla2.get('sub_entities', [])}")
 

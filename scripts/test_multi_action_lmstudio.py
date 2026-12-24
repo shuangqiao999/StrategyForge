@@ -68,6 +68,7 @@ def _check_server() -> bool:
 
 def _mk_agent(name: str, persona: str):
     import uuid
+
     from strategy_forge.engine.models import DeductionAgentProfile
     return DeductionAgentProfile(
         entity_id=uuid.uuid4().hex[:8], name=name, persona=persona,

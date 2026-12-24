@@ -1,4 +1,4 @@
-﻿"""Phase 4: Parallel Simulation — multi-agent with dual-path LanceDB memory recall.
+"""Phase 4: Parallel Simulation — multi-agent with dual-path LanceDB memory recall.
 
 Dual-path retrieval:
   Path A (static): retrieval from deduction_chunks table — original source material
@@ -7,6 +7,7 @@ Dual-path retrieval:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import random
@@ -236,8 +237,8 @@ _REL_FOE_KW = ("敌", "对立", "对抗", "对手", "竞争", "冲突", "背叛"
                "betray", "threat", "sanction", "blockade", "contain", "attack")
 
 # 元指令模式：LLM 偶尔把 prompt 中的约束（"禁止/不应/不得…"）当作准则回吐，需在写入前丢弃。
-import re as _re
-_META_INSTRUCTION_RE = _re.compile(r'^(禁止|不应|不得|必须|应该|不要|请勿|严禁|不得)')
+# （顶部已 import re，此处不再重复导入——原 mid-file `import re as _re` 触发 E402）
+_META_INSTRUCTION_RE = re.compile(r'^(禁止|不应|不得|必须|应该|不要|请勿|严禁|不得)')
 
 
 class SimulationEngine:
@@ -341,7 +342,6 @@ class SimulationEngine:
             "社会分裂": 30.0,    # 0=团结 50=分歧 100=对立
         }
         self._spatial_state = None   # cached SpatialState, updated after each module run
-        from strategy_forge.core.config import config
         from strategy_forge.core.providers import registry as _reg
 
         self._max_concurrent = (
@@ -446,7 +446,7 @@ class SimulationEngine:
 
     def _seed_polarization_relations(self, graph_seeded: int) -> None:
         """对无图谱关系的 agent，按 polarization 指标自动划分敌友。
-        
+
         此方法独立于 K-Graph，即使 graph=None 也会执行。
         """
         for a in self.agents:
@@ -531,10 +531,8 @@ class SimulationEngine:
             for fname in ("positions", "velocities", "masses", "radii", "forces"):
                 arr = getattr(sp, fname, None)
                 if arr is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         sp_raw[fname] = np.asarray(arr).tolist()
-                    except Exception:
-                        pass
         return {
             # 修复（P2）：内存上限 200 → 快照全量保存（旧版 [-100:] 恢复即永久丢一半）
             "_event_history": list(self._event_history[-200:]),
@@ -644,7 +642,7 @@ class SimulationEngine:
                                           if isinstance(v, dict)}
         fsm_cmd = saved.get("_fsm_command_states")
         if isinstance(fsm_cmd, list):
-            self._last_fsm_command_states = set(str(c) for c in fsm_cmd)
+            self._last_fsm_command_states = {str(c) for c in fsm_cmd}
         sp_raw = saved.get("_spatial_state")
         if isinstance(sp_raw, dict) and sp_raw:
             try:
@@ -771,8 +769,8 @@ class SimulationEngine:
         """共享双路 LanceDB 召回：Path A 静态原著 + Path B 动态事件。
         叙事和量化模式统一调用本方法，消除 ~40 行重复代码。
         """
-        from strategy_forge.core.providers import registry as _reg
         from strategy_forge.core.config import config as _cfg
+        from strategy_forge.core.providers import registry as _reg
         rk = recall_top_k or _reg.retrieve_top_k
         rc = recall_chars or 300
         pp = self._preprocessor
@@ -1173,9 +1171,8 @@ class SimulationEngine:
             # 取信号量后再查一次取消，便于并发批内尽早短路
             if self._cancel is not None and self._cancel.is_set():
                 return None
-            from strategy_forge.core.config import config
-            from strategy_forge.core.providers import registry as _reg
             from strategy_forge.core.llm_client import LLMConnectionError
+            from strategy_forge.core.providers import registry as _reg
             fails = 0
             max_passes = max(0, _reg.retry_passes)
             while True:
@@ -1194,7 +1191,6 @@ class SimulationEngine:
             *(process_agent(agent) for agent in ordered), return_exceptions=True)
         conn_fails = sum(1 for r in results if isinstance(r, LLMConnectionError))
         if conn_fails > 0:
-            from strategy_forge.core.config import config
             from strategy_forge.core.providers import registry as _reg
             ratio = conn_fails / max(1, len(ordered))
             if ratio >= _reg.sim_fail_threshold:
@@ -1455,6 +1451,7 @@ class SimulationEngine:
         """叙事模式人格反思。mode: default/emotional/strategic/deep/internal。
         返回 True=新增规则，False=无需调整。"""
         from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_text
 
         my_events = [
@@ -1687,6 +1684,7 @@ class SimulationEngine:
     ) -> str | None:
         """D4-phase2: 二阶冷静纠错。对比冲动快照，生成修正。返回修正后准则或 None。"""
         from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_text
         my_events = [
             e for e in self._event_history[-20:]
@@ -1727,6 +1725,7 @@ class SimulationEngine:
         if not current:
             return 0
         from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_text
         history_patterns = self._get_history_patterns(agent.entity_id)
         # 先做效果评估：给每条准则累计 effectiveness
@@ -1796,12 +1795,13 @@ class SimulationEngine:
         env_state = "\n".join(
             f"- {k}: {v:.0f}" for k, v in self._narrative_env.items()
         )
-        from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
+        from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+        from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_json, extract_text
         client = LLMClient()
-        import re as _re
 
-        total_deltas: dict[str, float] = {k: 0.0 for k in self._narrative_env}
+        total_deltas: dict[str, float] = dict.fromkeys(self._narrative_env, 0.0)
         for action in sample:
             agent_name = next((a.name for a in self.agents if a.entity_id == action.agent_id), action.agent_id[:8])
             prompt = (
@@ -2053,7 +2053,7 @@ class SimulationEngine:
                                                          rule_engine.ranges())
 
                 # 第二层：检测反应
-                for eid, d in deltas.items():
+                for eid in deltas:
                     if eid == agent.entity_id or eid not in cloned_states:
                         continue
                     st = cloned_states[eid]
@@ -2241,6 +2241,7 @@ class SimulationEngine:
     ) -> None:
         """更新 agent 对 target_name 的认知判断。"""
         from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_text
         recent = self._get_recent_interactions(agent.entity_id, target_name)
         prompt = (
@@ -2290,6 +2291,7 @@ class SimulationEngine:
         返回新 system_prompt_extra 字符串，或 None（无变化）。
         """
         from strategy_forge.core.llm_client import Message
+
         from ._utils import extract_text
         self._ensure_rule_registry(agent)
         state = self._states.get(agent.entity_id)
@@ -2319,19 +2321,19 @@ class SimulationEngine:
         # 趋势（基于 state.history 的 D2 趋势）
         trend_parts: list[str] = []
         if len(recent_history) >= 6:
-            for m in set(h.get("metric", "") for h in recent_history if h.get("metric")):
+            for m in {h.get("metric", "") for h in recent_history if h.get("metric")}:
                 e = sum(float(h.get("delta", 0)) for h in recent_history[-10:-5] if h.get("metric") == m)
-                l = sum(float(h.get("delta", 0)) for h in recent_history[-5:] if h.get("metric") == m)
-                if abs(e) < 0.5 and abs(l) < 0.5:
+                recent = sum(float(h.get("delta", 0)) for h in recent_history[-5:] if h.get("metric") == m)
+                if abs(e) < 0.5 and abs(recent) < 0.5:
                     continue
                 label = _mn(m, m)
-                if e < -1 and l < -1:
+                if e < -1 and recent < -1:
                     trend_parts.append(f"{label}持续恶化")
-                elif e > 1 and l > 1:
+                elif e > 1 and recent > 1:
                     trend_parts.append(f"{label}持续改善")
-                elif e < -1 and l > 0:
+                elif e < -1 and recent > 0:
                     trend_parts.append(f"{label}触底反弹")
-                elif e > 1 and l < 0:
+                elif e > 1 and recent < 0:
                     trend_parts.append(f"{label}由升转跌")
         trend_summary = "；".join(trend_parts) if trend_parts else "无显著趋势"
 
@@ -2571,7 +2573,7 @@ class SimulationEngine:
         """
         if not force and (self.total_rounds <= 0 or round_number < self.total_rounds):
             return
-        for eid, st in states.items():
+        for _eid, st in states.items():
             if not re_engine.is_alive(st):
                 st.flush_delays()  # 丢弃，不应用
                 continue
@@ -2772,7 +2774,6 @@ class SimulationEngine:
             from strategy_forge.core.llm_client import LLMConnectionError
             fails = 0
             max_passes = max(0, _cr.deduction_llm_retry_passes)
-            last_err = None
             while True:
                 try:
                     if self._cancel is not None and self._cancel.is_set():
@@ -2837,7 +2838,7 @@ class SimulationEngine:
         # 第一遍（顺序）：override / FSM 走确定性动作（纯 Python、含状态消费），
         # command 态标记为 None 待第二遍并发 LLM 决策；plan 与 ordered 索引对齐以保序。
         plan: list[dict[str, Any] | None] = []
-        for i, agent in enumerate(ordered):
+        for _i, agent in enumerate(ordered):
             # ── 用户强制 override：最高优先，跳过 FSM 与 LLM ──
             ov = self._pop_override(agent)
             if ov is not None:
@@ -2897,8 +2898,6 @@ class SimulationEngine:
                     if key:
                         store[key] = p
             raise _PhaseCancelledError()
-        # raw_results kept below for backward compat
-        raw_results = decisions
 
         # ── 前瞻规划：保存本轮真实 LLM 决策为下轮的 Rollout 基线 ──
         if self._enable_rollout:
@@ -2919,7 +2918,7 @@ class SimulationEngine:
         for eid, d in auto_deltas.items():
             if eid in states and re_engine.is_alive(states[eid]):
                 states[eid].apply_deltas(d, round_number, ranges)
-        for eid, st in states.items():
+        for st in states.values():
             delay_d = st.resolve_delays(round_number)
             if delay_d and re_engine.is_alive(st):
                 st.apply_deltas(delay_d, round_number, ranges)
@@ -3290,14 +3289,14 @@ def _bulk_apply_deltas(
     entity_ids = list(states.keys())
     if not entity_ids:
         return
-    N = len(entity_ids)
-    M = len(metric_names)
-    metrics_arr = np.zeros((N, M), dtype=np.float64)
-    deltas_arr = np.zeros((N, M), dtype=np.float64)
-    lo_arr = np.full(M, 0.0, dtype=np.float64)
-    hi_arr = np.full(M, 100.0, dtype=np.float64)
+    n_entities = len(entity_ids)
+    n_metrics = len(metric_names)
+    metrics_arr = np.zeros((n_entities, n_metrics), dtype=np.float64)
+    deltas_arr = np.zeros((n_entities, n_metrics), dtype=np.float64)
+    lo_arr = np.full(n_metrics, 0.0, dtype=np.float64)
+    hi_arr = np.full(n_metrics, 100.0, dtype=np.float64)
 
-    alive_mask = [True] * N
+    alive_mask = [True] * n_entities
     if is_alive_fn is not None:
         for i, eid in enumerate(entity_ids):
             try:

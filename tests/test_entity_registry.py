@@ -2,7 +2,13 @@
 
 用法: python tests/test_entity_registry.py
 """
-import sys, os, asyncio, time, uuid, shutil, argparse
+import argparse
+import asyncio
+import os
+import shutil
+import sys
+import time
+import uuid
 
 # 手动 E2E 脚本：需要 LM Studio + 本地素材，且模块级会改环境变量/全局
 # registry 配置（污染同会话其他测试，P0-6）。直接 `python tests/...` 运行；
@@ -18,6 +24,7 @@ os.environ["FORGE_EMBED_PROVIDER"] = "lmstudio"
 os.environ["FORGE_MAX_CONCURRENT"] = "2"
 
 from strategy_forge.core.providers import registry
+
 registry._data["llm_provider"] = "lmstudio"
 registry._data["llm_model"] = "qwen/qwen3.5-9b"
 registry._data["embed_provider"] = "lmstudio"
@@ -64,7 +71,8 @@ async def test_classify(material: str):
     print(f"  Model: {registry.llm_model}")
     print("=" * 60)
 
-    source = open(source_path, encoding="utf-8").read()
+    with open(source_path, encoding="utf-8") as f:
+        source = f.read()
     print(f"  种子材料: {len(source):,} chars")
 
     session = DeductionSession(id=sid, title="ER测试", source_material=source, total_rounds=2)
@@ -94,7 +102,7 @@ async def test_classify(material: str):
 
     try:
         await orch.run()
-    except Exception as e:
+    except Exception:
         import traceback
         traceback.print_exc()
 

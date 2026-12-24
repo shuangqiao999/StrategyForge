@@ -13,10 +13,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
 import json
+import os
 import re
+import sys
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -36,7 +36,8 @@ os.environ.setdefault("FORGE_MAX_CONCURRENT", "1")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from strategy_forge.core.config import config
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.core.llm_client import Message
 from strategy_forge.engine.ontology import generate_ontology
 from strategy_forge.engine.rule_engine import RuleEngine
 
@@ -163,15 +164,12 @@ async def test_ontology(client: LLMClient, text: str, domain: str) -> TestResult
         for v in check_domain_leak(full_output, domain):
             r.fail(v)
 
-        if domain == "military":
-            if not any("军" in e or "部" in e or "旅" in e or "师" in e or "国家" in e for e in entity_types):
-                r.issues.append("[信息] 军事本体可能过于泛化，未出现军事相关类型")
-        elif domain == "business":
-            if not any("企业" in e or "公司" in e or "市场" in e for e in entity_types):
-                r.issues.append("[信息] 商业本体可能过于泛化，未出现商业相关类型")
-        elif domain == "ecology":
-            if not any("生态" in e or "环境" in e or "政府" in e or "社区" in e for e in entity_types):
-                r.issues.append("[信息] 生态本体可能过于泛化，未出现生态相关类型")
+        if domain == "military" and not any("军" in e or "部" in e or "旅" in e or "师" in e or "国家" in e for e in entity_types):
+            r.issues.append("[信息] 军事本体可能过于泛化，未出现军事相关类型")
+        elif domain == "business" and not any("企业" in e or "公司" in e or "市场" in e for e in entity_types):
+            r.issues.append("[信息] 商业本体可能过于泛化，未出现商业相关类型")
+        elif domain == "ecology" and not any("生态" in e or "环境" in e or "政府" in e or "社区" in e for e in entity_types):
+            r.issues.append("[信息] 生态本体可能过于泛化，未出现生态相关类型")
     except Exception as e:
         r.fail(f"本体生成失败: {e}")
     return r
@@ -180,9 +178,10 @@ async def test_ontology(client: LLMClient, text: str, domain: str) -> TestResult
 async def test_quantified_sim(re_engine: RuleEngine, domain: str) -> TestResult:
     """Phase 4: 量化模拟 — 运行 3 轮并验证动作和叙事无领域泄漏。"""
     r = TestResult("量化模拟")
+    import uuid
+
     from strategy_forge.engine.models import DeductionAgentProfile
     from strategy_forge.engine.simulator import SimulationEngine
-    import uuid
 
     agents_map = {
         "military": [
@@ -238,6 +237,7 @@ async def test_report(client: LLMClient, domain: str) -> TestResult:
     """Phase 5: 报告生成 — 使用实际 _REPORT_PROMPT 模板验证。"""
     r = TestResult("报告生成")
     from string import Template
+
     from strategy_forge.engine.reporter import _REPORT_PROMPT
 
     prompt = Template(_REPORT_PROMPT).substitute(

@@ -1,4 +1,4 @@
-﻿"""Shared utilities for the deduction pipeline."""
+"""Shared utilities for the deduction pipeline."""
 from __future__ import annotations
 
 import json

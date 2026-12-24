@@ -15,16 +15,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json as _json
 import os
 import re
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_LLM_BASE"] = "http://127.0.0.1:1234/v1"
@@ -46,7 +45,7 @@ ROUNDS = 3
 async def main():
     print("=" * 60)
     print(f"  全流程端到端验证 (military, {ROUNDS}轮)")
-    print(f"  LLM: qwen/qwen3.5-9b")
+    print("  LLM: qwen/qwen3.5-9b")
     print("=" * 60)
 
     ws = tempfile.mkdtemp(prefix="sf_final_")
@@ -66,14 +65,14 @@ async def main():
     print("\n启动推演...")
     crash = False
     try:
-        result = await engine.start(session.id)
+        await engine.start(session.id)
     except Exception as e:
         print(f"\n!!! 推演崩溃: {e}")
         import traceback
         traceback.print_exc()
         crash = True
 
-    logs = engine.get_logs(session.id, limit=200)
+    engine.get_logs(session.id, limit=200)
     data = engine.session_store.get(session.id)
     report = data.get("report_json", {}) if data else {}
     if isinstance(report, str):
@@ -116,7 +115,7 @@ async def main():
     checks.append(("conclusion 以'虽然'开头", conclusion.startswith("虽然")))
 
     # 5. 无占位符泄漏
-    has_x_placeholder = bool(
+    bool(
         re.search(r"(?<![a-zA-Z])X(?![a-zA-Z])", summary.replace("X方", ""))
         and "X为" not in summary.replace("某方", "").replace("各方", "")
     )

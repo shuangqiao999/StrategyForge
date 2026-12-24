@@ -11,33 +11,42 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json as _json, re
+import asyncio
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
-from strategy_forge.engine.intel_sorter import sort_entities
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.intel_sorter import sort_entities
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 # Load 大国博弈 text
 SOURCE_PATH = os.path.join(_script, "..", "tests", "fixtures", "geo_sample.txt")
 if os.path.exists(SOURCE_PATH):
-    SOURCE = open(SOURCE_PATH, encoding="utf-8").read()
+    with open(SOURCE_PATH, encoding="utf-8") as f:
+        SOURCE = f.read()
 else:
-    SOURCE = open(r"E:\gongxiang\软件\资本论\大国博弈.txt", encoding="utf-8").read()
+    with open(r"E:\gongxiang\软件\资本论\大国博弈.txt", encoding="utf-8") as f:
+        SOURCE = f.read()
 
 # Typical 37 entity names from 大国博弈
 TYPICAL_ENTITIES = [
@@ -104,7 +113,7 @@ async def test_filtered_simulation(intel_list, active_entities):
 
     r = RuleEngine.from_domain("geo_strategy")
     init_m = dict(r.pack["initial_metrics"])
-    metrics = r.metrics()
+    r.metrics()
 
     # Create agents only from active entities
     active_names = {e["name"] for e in active_entities}
@@ -137,8 +146,10 @@ async def test_filtered_simulation(intel_list, active_entities):
         total_time += dt
 
         for act in result.actions:
-            if "[FSM]" in (act.content or ""): fsm_count += 1
-            else: llm_count += 1
+            if "[FSM]" in (act.content or ""):
+                fsm_count += 1
+            else:
+                llm_count += 1
 
         print(f"  第 {rnd} 轮: {dt:.1f}s | {len(result.actions)} 动作")
         for act in result.actions[:3]:

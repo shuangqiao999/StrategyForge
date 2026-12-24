@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from .base import AlgorithmModule, ModuleContext, SpatialState, arrays_to_states, states_to_arrays
+from .base import AlgorithmModule, ModuleContext, arrays_to_states, states_to_arrays
 from .fsm_module import FiniteStateMachineModule
 from .ode_module import ODEModule
 from .opinion_dynamics import OpinionDynamicsModule
@@ -243,11 +243,11 @@ _VALID_CMPOPS = ("<", ">", "<=", ">=", "==")
 def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
     """Validate FSM transition_rules condition metrics are in the rule pack."""
     # Virtual / control keys that don't need to be in the rule pack metrics list
-    _VIRTUAL_METRICS = frozenset({
+    _virtual_metrics = frozenset({
         "distance_to_enemy", "distance_to_ally", "distance_to_nearest_entity",
         "streak",  # FSM historical condition (not a metric)
     })
-    metrics_set = set(metrics) | _VIRTUAL_METRICS
+    metrics_set = set(metrics) | _virtual_metrics
     for rule in cfg.get("transition_rules", []):
         condition = rule.get("condition", {})
         for metric in condition:
@@ -280,7 +280,7 @@ def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
                 raise ConfigValidationError(
                     f"FSM transition '{rule.get('from','?')} → {rule.get('to','?')}' "
                     f"condition '{metric}' 阈值 {thr!r} 非数值"
-                )
+                ) from None
     # observe_llm_guard 同样走 _match_condition，一并校验（函数级，独立于
     # transition_rules——guard 可单独配置而无转移规则）
     for g in cfg.get("observe_llm_guard", []):
@@ -298,7 +298,7 @@ def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
             except (TypeError, ValueError):
                 raise ConfigValidationError(
                     f"observe_llm_guard 阈值 {thr!r} 非数值"
-                )
+                ) from None
 
 
 def build_module_chain(rule_engine: Any) -> list[AlgorithmModule]:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P2 回归测试：暂停/恢复快照补全（机制态持久化）。
 
 背景（审计）：旧版 get_state 只存"内容态"（事件/情报/人格），漏掉决定
@@ -30,8 +29,7 @@ _REPO_RULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", 
 os.environ["FORGE_RULE_DIR"] = os.path.abspath(_REPO_RULE_DIR)
 
 from strategy_forge.algorithms.base import SpatialState
-from strategy_forge.engine.models import (DeductionAgentProfile, SimulationAction,
-                                          SimulationRound)
+from strategy_forge.engine.models import DeductionAgentProfile, SimulationAction, SimulationRound
 from strategy_forge.engine.simulator import SimulationEngine
 
 

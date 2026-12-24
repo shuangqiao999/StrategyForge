@@ -185,7 +185,7 @@ def _stage_d() -> None:
         print(f"  确定性归因校验: 乙的致衰主因=甲军团 harm={harm}（≈数值真值 {exp_harm}）")
         sub = g.get_causal_subgraph()
         assert any(n["kind"] == "event" for n in sub["nodes"]), sub
-        assert any(l["type"] == "CAUSED" for l in sub["links"]), sub
+        assert any(link["type"] == "CAUSED" for link in sub["links"]), sub
         print(f"  因果摘要/子图 OK: summary={len(summ)} 条, 子图节点={len(sub['nodes'])}, 链接={len(sub['links'])}")
         print("  [OK] 阶段D 通过")
     finally:

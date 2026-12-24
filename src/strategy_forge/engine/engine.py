@@ -1,4 +1,4 @@
-﻿"""Deduction Engine — main entry point.
+"""Deduction Engine — main entry point.
 
 Wires together: session store, Kuzu graph store, orchestrator.
 Created once per Agent (like KnowledgeBaseManager).
@@ -221,6 +221,7 @@ class DeductionEngine:
 
         # Persist token stats
         import json
+
         from strategy_forge.core.token_counter import accumulator
         stats = accumulator.get_session_stats(session_id)
         if stats:

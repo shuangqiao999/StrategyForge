@@ -12,7 +12,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -21,15 +25,19 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import (
-    SimulationEngine,
-    _METRIC_NAME, _build_causal_feedback, _extract_reactions,
-    _compute_delay, _compute_distortion, _distort_event_content,
-    _delta_desc, _delta_dir,
-)
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import (
+    _METRIC_NAME,
+    SimulationEngine,
+    _build_causal_feedback,
+    _compute_delay,
+    _compute_distortion,
+    _delta_desc,
+    _delta_dir,
+    _distort_event_content,
+)
 
 PASS = FAIL = 0
 
@@ -177,15 +185,15 @@ async def test_dispatch_and_deliver():
     engine.reasoner.seed_trust("B1", [], ["Alpha军团"], weight=4.0)
     engine.reasoner.seed_trust("C1", ["Alpha军团"], [], weight=4.0)
 
-    t_A_B = engine.reasoner.get_trust("A1", "Bravo守军")
-    t_A_C = engine.reasoner.get_trust("A1", "Charlie观察")
-    t_C_A = engine.reasoner.get_trust("C1", "Alpha军团")
-    t_C_B = engine.reasoner.get_trust("C1", "Bravo守军")
+    t_a_b = engine.reasoner.get_trust("A1", "Bravo守军")
+    t_a_c = engine.reasoner.get_trust("A1", "Charlie观察")
+    t_c_a = engine.reasoner.get_trust("C1", "Alpha军团")
+    t_c_b = engine.reasoner.get_trust("C1", "Bravo守军")
 
-    check("A→B 敌视(≈-4)", t_A_B < -2, f"trust={t_A_B:.1f}")
-    check("A→C 友信(≈+4)", t_A_C > 2, f"trust={t_A_C:.1f}")
-    check("C→A 友信(≈+4)", t_C_A > 2, f"trust={t_C_A:.1f}")
-    check("C→B 中立(≈0)", abs(t_C_B) < 1.5, f"trust={t_C_B:.1f}")
+    check("A→B 敌视(≈-4)", t_a_b < -2, f"trust={t_a_b:.1f}")
+    check("A→C 友信(≈+4)", t_a_c > 2, f"trust={t_a_c:.1f}")
+    check("C→A 友信(≈+4)", t_c_a > 2, f"trust={t_c_a:.1f}")
+    check("C→B 中立(≈0)", abs(t_c_b) < 1.5, f"trust={t_c_b:.1f}")
 
     # Run 3 rounds to accumulate events
     for rnd in range(1, 4):
@@ -268,7 +276,7 @@ async def test_per_agent_differentiation():
     c_texts = [r.get("content_delivered", "")[:60] for r in ripe_c]
 
     # Different agents should see different events (due to different trust→delays)
-    all_unique = len(set(tuple(a_texts))) > 1 or len(set(tuple(b_texts))) > 1 or \
+    all_unique = len(set(a_texts)) > 1 or len(set(b_texts)) > 1 or \
                  a_texts != b_texts or b_texts != c_texts
     check("3 agent 的事件列表不完全相同", all_unique,
           f"A={len(ripe_a)} B={len(ripe_b)} C={len(ripe_c)}")
@@ -320,7 +328,7 @@ async def main():
         print(f"\n  LM Studio 连接: {base} | 模型: {model}")
     except Exception as e:
         print(f"\n  ⚠ LM Studio 连接失败: {e}")
-        print(f"  跳过 LLM 相关测试")
+        print("  跳过 LLM 相关测试")
         print(f"\n{'=' * 65}")
         print(f"  结果: {PASS} 通过 / {FAIL} 失败 ({PASS + FAIL} 项) [LLM skip]")
         print("=" * 65)

@@ -23,13 +23,13 @@ os.environ.setdefault("FORGE_LLM_MODEL", "qwen/qwen3.5-9b")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from strategy_forge.engine.models import DeductionAgentProfile
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.engine.orchestrator import _PhaseCancelledError
 from strategy_forge.algorithms.module_utils import build_module_chain
 from strategy_forge.algorithms.ode_module import ODEModule
 from strategy_forge.algorithms.physics_module import PhysicsModule
+from strategy_forge.engine.models import DeductionAgentProfile
+from strategy_forge.engine.orchestrator import _PhaseCancelledError
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 
 def banner(text: str) -> None:
@@ -66,7 +66,7 @@ async def test_pause_resume():
     states = {}
     init_metrics = dict(re_engine.pack.get("initial_metrics", {}))
     if not init_metrics:
-        init_metrics = {m: 80.0 for m in metrics}
+        init_metrics = dict.fromkeys(metrics, 80.0)
     for a in agents:
         from strategy_forge.engine.models import EntityState
         state = EntityState(id=a.entity_id, name=a.name, domain="military",
@@ -129,9 +129,9 @@ async def test_pause_resume():
         print(f"  动作数: {len(round2.actions)} (暂停后被取消)")
     except _PhaseCancelledError:
         print("  ✓ _PhaseCancelledError 正确抛出 — 推演已暂停")
-    except asyncio.TimeoutError:
+    except TimeoutError:
         print("  ✗ 超时！取消事件未能在 30s 内中断推演")
-        assert False, "暂停失败: 取消事件未生效"
+        raise AssertionError("暂停失败: 取消事件未生效") from None
 
     t1 = time.time()
     cancel_wait = t1 - t0
@@ -162,7 +162,7 @@ async def test_pause_resume():
 
     # ── 最终状态 ──
     print("\n  --- 最终状态 ---")
-    for eid, st in states.items():
+    for st in states.values():
         alive = st.is_alive(thresholds)
         print(f"    {st.name} [{'存活' if alive else '出局'}]: {', '.join(f'{k}={v:.1f}' for k, v in st.metrics.items())}")
 

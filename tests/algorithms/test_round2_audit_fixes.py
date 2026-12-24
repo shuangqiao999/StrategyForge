@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """第二轮审计（算法模块）回归测试。
 
 覆盖：
@@ -37,7 +36,6 @@ from strategy_forge.algorithms import ModuleContext, SpatialState
 from strategy_forge.algorithms.fsm_module import FiniteStateMachineModule
 from strategy_forge.algorithms.opinion_dynamics import OpinionDynamicsModule
 from strategy_forge.algorithms.physics_module import PhysicsModule
-
 
 # ── 公共辅助 ─────────────────────────────────────────────────────────────────
 
@@ -306,7 +304,10 @@ class TestConditionOperatorSemantics:
         assert FiniteStateMachineModule._match_condition(ctx, 0, {"streak": 2}) is True
 
     def test_validate_rejects_bad_op_and_thr(self):
-        from strategy_forge.algorithms.module_utils import ConfigValidationError, _validate_fsm_config
+        from strategy_forge.algorithms.module_utils import (
+            ConfigValidationError,
+            _validate_fsm_config,
+        )
         bad_op = {"transition_rules": [
             {"from": "a", "to": "b", "condition": {"strength": ["lt", 5]}}]}
         with pytest.raises(ConfigValidationError):
@@ -325,7 +326,10 @@ class TestConditionOperatorSemantics:
         _validate_fsm_config(ok, ["strength"])  # 合法配置不抛
 
     def test_validate_rejects_bad_guard_op(self):
-        from strategy_forge.algorithms.module_utils import ConfigValidationError, _validate_fsm_config
+        from strategy_forge.algorithms.module_utils import (
+            ConfigValidationError,
+            _validate_fsm_config,
+        )
         cfg = {"transition_rules": [],
                "observe_llm_guard": [{"metric": "strength", "op": "lt", "threshold": 10}]}
         with pytest.raises(ConfigValidationError):
@@ -340,7 +344,7 @@ class TestConditionOperatorSemantics:
             pytest.skip("rules.json 不可用")
         with open(repo_rule, encoding="utf-8") as f:
             packs = json.load(f)
-        for dom, pack in packs.items():
+        for _dom, pack in packs.items():
             fsm_cfg = (pack.get("modules") or {}).get("finite_state_machine") or {}
             if fsm_cfg.get("transition_rules"):
                 _validate_fsm_config(fsm_cfg, pack.get("metrics", []))
@@ -535,7 +539,7 @@ class TestOptimizerSameNameScenarios:
 
         def seed_of(name, directive, i):
             dhash = zlib.crc32(directive.encode("utf-8"))
-            return zlib.crc32(f"{base}:{name}:{dhash}:{i}".encode("utf-8")) % (2 ** 31)
+            return zlib.crc32(f"{base}:{name}:{dhash}:{i}".encode()) % (2 ** 31)
 
         assert seed_of("A", "d0", 0) != seed_of("A", "d1", 0)
         assert seed_of("A", "d0", 0) == seed_of("A", "d0", 0)

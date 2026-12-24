@@ -9,7 +9,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -19,17 +23,21 @@ os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 os.environ.setdefault("FORGE_MAX_CONCURRENT", "4")  # 允许用户自己调
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  OK {n} {d}")
-    else: FAIL += 1; print(f"  FAIL {n} {d}")
+    if c:
+        PASS += 1
+        print(f"  OK {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {n} {d}")
 
 
 async def test_simulation_performance():

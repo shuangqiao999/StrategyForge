@@ -11,26 +11,33 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
-from strategy_forge.engine.seed_extractor import extract_seed_metrics
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.seed_extractor import extract_seed_metrics
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 # 真实中文种子材料

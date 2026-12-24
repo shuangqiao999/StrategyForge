@@ -1,4 +1,4 @@
-﻿"""Deduction Orchestrator — five-stage pipeline coordinator with pause/resume."""
+"""Deduction Orchestrator — five-stage pipeline coordinator with pause/resume."""
 from __future__ import annotations
 
 import contextlib

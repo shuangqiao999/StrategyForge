@@ -32,8 +32,9 @@ os.environ["FORGE_LLM_CONNECT_TIMEOUT"] = "10"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 import httpx  # noqa: E402
+
 from strategy_forge.core.llm_client import DeductionLLMClient, LLMConnectionError  # noqa: E402
-from strategy_forge.engine.simulator import ConnectionFailureError          # noqa: E402  # noqa: E402
+from strategy_forge.engine.simulator import ConnectionFailureError  # noqa: E402  # noqa: E402
 
 
 class _FailingHttp:

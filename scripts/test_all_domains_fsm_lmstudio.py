@@ -8,27 +8,33 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time
+import asyncio
+import os
+import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 def make_agents(ids, names, domain):
     return [DeductionAgentProfile(entity_id=eid, name=name, persona="Decision maker",
-            background="Test entity", goals=["maximize influence"]) for eid, name in zip(ids, names)]
+            background="Test entity", goals=["maximize influence"]) for eid, name in zip(ids, names, strict=False)]
 
 
 async def test_domain(domain: str, agent_ids: list, agent_names: list, rounds: int = 2):
@@ -54,10 +60,12 @@ async def test_domain(domain: str, agent_ids: list, agent_names: list, rounds: i
     for rnd in range(1, rounds + 1):
         result = await engine.run_round(rnd)
         for act in result.actions:
-            name = next((a.name for a in agents if a.entity_id == act.agent_id), "?")
+            next((a.name for a in agents if a.entity_id == act.agent_id), "?")
             content = (act.content or "")
-            if "[FSM]" in content: fsm_count += 1
-            else: llm_count += 1
+            if "[FSM]" in content:
+                fsm_count += 1
+            else:
+                llm_count += 1
             actions_seen.add(act.action_type)
 
     print(f"  LLM={llm_count}, FSM={fsm_count}, actions={actions_seen}")

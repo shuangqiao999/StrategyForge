@@ -11,16 +11,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json as _json
 import os
 import re
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_LLM_BASE"] = "http://127.0.0.1:1234/v1"
@@ -54,7 +53,7 @@ def parse_rounds_from_events(key_events: list) -> dict:
 async def main():
     print("=" * 60)
     print(f"  Bug1/2 修复验证 (military, {ROUNDS}轮)")
-    print(f"  LLM: qwen/qwen3.5-9b")
+    print("  LLM: qwen/qwen3.5-9b")
     print("=" * 60)
 
     ws = tempfile.mkdtemp(prefix="sf_bugfix_")
@@ -71,11 +70,11 @@ async def main():
     print(f"会话: {session.id}")
 
     print("\n启动推演...")
-    result = await engine.start(session.id)
+    await engine.start(session.id)
 
     # 获取原始日志检查 FSM 分流
     logs = engine.get_logs(session.id, limit=500)
-    fsm_logs = [l for l in logs if l.get("phase") == "simulation" and "[FSM]" in l.get("message", "")]
+    fsm_logs = [entry for entry in logs if entry.get("phase") == "simulation" and "[FSM]" in entry.get("message", "")]
     print(f"FSM 动作数: {len(fsm_logs)}")
 
     # 获取报告
@@ -105,10 +104,10 @@ async def main():
         print(f"  PASS: key_events 覆盖了 {multi_round} 个非第1轮的轮次")
         bug1_ok = True
     elif len(round_dist) <= 1 and "1" in round_dist:
-        print(f"  INFO: 只有第1轮有事件（可能是模拟本身产出集中在第1轮）")
+        print("  INFO: 只有第1轮有事件（可能是模拟本身产出集中在第1轮）")
         bug1_ok = None  # 不确定
     else:
-        print(f"  FAIL: key_events 轮次分布异常")
+        print("  FAIL: key_events 轮次分布异常")
 
     # ── Bug2 验证: FSM 存活 agent 动作数 ──
     print("\n" + "─" * 50)
@@ -116,15 +115,15 @@ async def main():
     print("─" * 50)
 
     # 检查每轮 LLM 决策次数 vs FSM 决策次数
-    llm_logs = [l for l in logs if l.get("phase") == "simulation"
-                and ("[LLM]" in l.get("message", "") or "决策" in l.get("message", ""))]
+    llm_logs = [entry for entry in logs if entry.get("phase") == "simulation"
+                and ("[LLM]" in entry.get("message", "") or "决策" in entry.get("message", ""))]
     print(f"  LLM 相关日志: {len(llm_logs)} 条")
-    for l in fsm_logs[:5]:
-        print(f"    {l['message'][:100]}")
+    for entry in fsm_logs[:5]:
+        print(f"    {entry['message'][:100]}")
     if fsm_logs:
         print(f"  PASS: FSM 正常运行，{len(fsm_logs)} 次确定性动作")
     else:
-        print(f"  INFO: 无 FSM 动作（可能全部 agent 处于 command 态）")
+        print("  INFO: 无 FSM 动作（可能全部 agent 处于 command 态）")
 
     # ── 报告完整性验证 ──
     print("\n" + "─" * 50)

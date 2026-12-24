@@ -180,7 +180,7 @@ async def update_engine(body: EngineConfigUpdate):
     # retrieve_top_k/两个阈值/retry_passes/三个 timeout 直通入库——
     # sim_fail_threshold=0 任何 agent 故障即中断全部推演、负 timeout
     # 令 httpx 报错、similarity_threshold>1 检索恒空。
-    _CLAMPS = {
+    _clamps = {
         "max_concurrent": (1, 64),
         "max_agents": (1, 10000),
         "chunk_size": (256, 65536),
@@ -195,7 +195,7 @@ async def update_engine(body: EngineConfigUpdate):
         "generation_timeout": (30, 86400),
         "llm_temperature": (0.0, 2.0),
     }
-    for field, (lo, hi) in _CLAMPS.items():
+    for field, (lo, hi) in _clamps.items():
         if field in updates:
             val = updates[field]
             if isinstance(val, bool) or not isinstance(val, (int, float)):

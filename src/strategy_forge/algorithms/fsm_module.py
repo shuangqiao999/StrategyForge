@@ -8,8 +8,8 @@ All other states produce deterministic actions via action_map, bypassing LLM.
 """
 from __future__ import annotations
 
-from typing import Any
 import hashlib
+from typing import Any
 
 import numpy as np
 
@@ -246,7 +246,7 @@ class FiniteStateMachineModule(AlgorithmModule):
     @staticmethod
     def _match_condition(ctx: ModuleContext, idx: int, condition: dict) -> bool:
         """Check if entity idx satisfies all condition thresholds.
-        
+
         Supports virtual spatial metrics:
           - distance_to_enemy / distance_to_ally: computed from ctx.spatial + metadata.
 

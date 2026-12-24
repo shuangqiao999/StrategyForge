@@ -11,15 +11,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_LLM_BASE"] = "http://127.0.0.1:1234/v1"
@@ -42,7 +40,7 @@ ROUNDS = 3
 async def main():
     print("=" * 60)
     print(f"  策略优化器修复验证 (military, {ROUNDS}轮)")
-    print(f"  LLM: qwen/qwen3.5-9b")
+    print("  LLM: qwen/qwen3.5-9b")
     print("=" * 60)
 
     ws = tempfile.mkdtemp(prefix="sf_opt_")
@@ -73,7 +71,7 @@ async def main():
     print(f"\n启动优化（{len(scenarios)} 方案 × 2 次）...")
 
     try:
-        graph = engine.get_graph(session.id)
+        engine.get_graph(session.id)
         result = await optimizer.run_monte_carlo(
             session_id=session.id,
             scenarios=scenarios,
@@ -122,7 +120,7 @@ async def main():
             checks.append((f"cost 范围正确 ({s['name']})", False, f"cost={cost}"))
             break
     else:
-        checks.append(("cost 范围正确", True, f"全部在 [0,1]"))
+        checks.append(("cost 范围正确", True, "全部在 [0,1]"))
 
     # 6. win_ci95 排序（CI 更窄 = 更稳定）
     if len(scenarios_data) >= 2:

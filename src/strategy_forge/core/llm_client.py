@@ -505,7 +505,7 @@ class DeductionLLMClient:
                 duration_ms=elapsed_ms,
             )
             # Auto-accumulate if context is set
-            from .token_counter import _current_session, _current_phase, _current_round, accumulator
+            from .token_counter import _current_phase, _current_round, _current_session, accumulator
             sid = _current_session.get()
             if sid:
                 accumulator.record(sid, _current_phase.get(), _current_round.get(), stats)
@@ -599,7 +599,7 @@ class DeductionLLMClient:
         **kwargs,
     ) -> DeductionLLMResponse:
         """使用 JSON Schema 约束的 chat 调用，根治 JSON 格式错误。
-        
+
         schema_name 可选:
           l1_entities:  Layer1 归一化实体输出
           l2_results:   Layer2 分级判定结果

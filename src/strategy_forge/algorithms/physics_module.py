@@ -11,7 +11,6 @@ import numpy as np
 
 from .base import AlgorithmModule, ModuleContext
 
-
 # ── Spatial hash helpers (lightweight, no extra deps) ──
 
 

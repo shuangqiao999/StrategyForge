@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """推演准确性修复回归测试。
 
 覆盖：
@@ -11,7 +10,6 @@
 7. 种子指标模糊匹配（orchestrator.match_seed_metrics）
 8. rules.json 全领域完整性（win_targets/negative_metrics/elimination/action_map/guard/gravity）
 """
-import copy
 import json
 import os
 import sys
@@ -27,12 +25,10 @@ _REPO_RULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", 
 os.environ["FORGE_RULE_DIR"] = os.path.abspath(_REPO_RULE_DIR)
 
 from strategy_forge.algorithms import ModuleContext, SpatialState
-from strategy_forge.algorithms.base import SpatialState as _SS2
 from strategy_forge.algorithms.fsm_module import FiniteStateMachineModule
 from strategy_forge.algorithms.ode_module import _fatigue_recovery
 from strategy_forge.engine.models import EntityState
 from strategy_forge.engine.rule_engine import RuleEngine
-
 
 # ── 1. ODE 疲劳恢复 floor ─────────────────────────────────────────────────
 
@@ -290,11 +286,11 @@ def test_stale_counter_persists_across_rounds():
 # ── 6. 空间初始化种子确定性 ───────────────────────────────────────────────
 
 def test_spatial_init_seeded_deterministic():
-    s1 = _SS2()
+    s1 = SpatialState()
     s1.init_from_dict(["a", "b", "c"], seed=42)
-    s2 = _SS2()
+    s2 = SpatialState()
     s2.init_from_dict(["a", "b", "c"], seed=42)
-    s3 = _SS2()
+    s3 = SpatialState()
     s3.init_from_dict(["a", "b", "c"], seed=43)
     assert np.array_equal(s1.positions, s2.positions), "同种子必须产生相同初始位置"
     assert not np.array_equal(s1.positions, s3.positions), "不同种子应产生不同位置"
@@ -433,7 +429,10 @@ def test_quantified_round_loop_integration():
     - 同种子两次运行结果完全一致（可复现）
     """
     from strategy_forge.algorithms.module_utils import (
-        apply_context_results, build_context, build_module_chain, rekey_fsm_blob,
+        apply_context_results,
+        build_context,
+        build_module_chain,
+        rekey_fsm_blob,
     )
 
     re = _military_engine()
@@ -667,7 +666,8 @@ def test_bulk_apply_deltas_history_and_dead_lock():
     eng = _engine("military")
     states = {f"e{i}": eng.init_state(f"e{i}", f"unit{i}") for i in range(3)}
     dead = {"e1"}
-    is_alive_fn = lambda st: st.id not in dead
+    def is_alive_fn(st):
+        return st.id not in dead
     deltas = {
         "e0": {"strength": -10},
         "e1": {"strength": -50},   # 死实体：应跳过
@@ -713,9 +713,13 @@ def _make_orch(rule_engine, states, store):
     """构造仅含 _phase4_simulation 所需属性的最小 orchestrator 实例"""
     import asyncio
     from unittest import mock
+
+    from strategy_forge.engine.models import (
+        DeductionAgentProfile,
+        DeductionSession,
+        SimulationRound,
+    )
     from strategy_forge.engine.orchestrator import DeductionOrchestrator
-    from strategy_forge.engine.models import (DeductionSession, DeductionAgentProfile,
-                                              SimulationRound)
 
     captured: dict = {}
 
@@ -756,8 +760,8 @@ def _make_orch(rule_engine, states, store):
     orch._fsm_override_store = None
     orch._round_callback = None
 
-    import strategy_forge.engine.simulator as sim_mod
     import strategy_forge.algorithms.module_utils as mu_mod
+    import strategy_forge.engine.simulator as sim_mod
     with mock.patch.object(sim_mod, "SimulationEngine", FakeEngine), \
          mock.patch.object(mu_mod, "build_module_chain", return_value=[]):
         asyncio.run(orch._phase4_simulation())

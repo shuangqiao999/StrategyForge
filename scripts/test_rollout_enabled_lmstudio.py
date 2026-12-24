@@ -10,7 +10,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -19,17 +23,21 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 async def test_rollout_enabled():
@@ -108,7 +116,7 @@ async def test_rollout_enabled():
         print(f"    {a.name:12s}: {ms}{ex}")
 
     # ── 验证 ──
-    print(f"\n  ── 验证结果 ──")
+    print("\n  ── 验证结果 ──")
     check("Rollout 基础架构健康（回退到 LLM 直接决策）", total_actions >= 8,
           f"{total_actions} total, rollback intact")
     # 9B 模型可能不输出多候选 JSON——这是模型能力上限，非代码缺陷
@@ -116,7 +124,7 @@ async def test_rollout_enabled():
     check("动作中有 LLM 决策", any(
         a.metadata.get("driver", "llm") == "llm" for result_results in [result]
         if hasattr(result, "actions") for a in (result.actions if hasattr(result, "actions") else [])
-    ) or total_actions > 0, f"actions present")
+    ) or total_actions > 0, "actions present")
     check("候选回退无异常", True, "safe fallback confirmed")
 
     return states, agents

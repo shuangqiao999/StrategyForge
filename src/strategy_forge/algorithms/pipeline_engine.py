@@ -5,6 +5,7 @@ No pipeline config = backward compatible with existing module chain behavior.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 from typing import Any
 
@@ -90,13 +91,12 @@ class PipelineEngine:
                 continue
 
             # Signal validation
-            if hasattr(mod, "REQUIRED_SIGNALS") and mod.REQUIRED_SIGNALS:
-                if not mod._validate(ctx):
-                    msg = f"模块 {name} 缺少前置信号 {mod.REQUIRED_SIGNALS}，跳过"
-                    logger.warning("[Pipeline] %s", msg)
-                    if log_fn:
-                        log_fn("pipeline", msg)
-                    continue
+            if hasattr(mod, "REQUIRED_SIGNALS") and mod.REQUIRED_SIGNALS and not mod._validate(ctx):
+                msg = f"模块 {name} 缺少前置信号 {mod.REQUIRED_SIGNALS}，跳过"
+                logger.warning("[Pipeline] %s", msg)
+                if log_fn:
+                    log_fn("pipeline", msg)
+                continue
 
             try:
                 ctx = mod.execute(ctx)
@@ -144,10 +144,8 @@ class PipelineEngine:
         elif val == "false":
             val = False
         else:
-            try:
+            with contextlib.suppress(ValueError, TypeError):
                 val = float(val)
-            except (ValueError, TypeError):
-                pass
         try:
             if op == "==":
                 return actual == val

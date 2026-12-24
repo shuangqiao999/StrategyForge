@@ -13,15 +13,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json as _json
 import os
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 _MODEL = os.environ.get("FORGE_LLM_MODEL", "google/gemma-4-12b")
 
@@ -110,8 +109,8 @@ async def main():
                    f"{len(arcs)} 条"))
 
     # 6. 环境评估日志（至少环境评估在运行）
-    all_sim = [l for l in logs if l.get("phase") == "simulation"]
-    env_mentioned = any("环境剧变" in l.get("message", "") for l in all_sim)
+    all_sim = [entry for entry in logs if entry.get("phase") == "simulation"]
+    env_mentioned = any("环境剧变" in entry.get("message", "") for entry in all_sim)
     checks.append(("环境评估机制运行", env_mentioned or len(all_sim) > 0,
                    "有" if env_mentioned else f"{len(all_sim)}条模拟日志"))
 
@@ -121,7 +120,7 @@ async def main():
                    f"{len(summary)}字"))
 
     # 8. 人格反思代码已集成（检查 reflex 相关日志）
-    reflect_logs = [l for l in all_sim if "叙事人格" in l.get("message", "")]
+    reflect_logs = [entry for entry in all_sim if "叙事人格" in entry.get("message", "")]
     checks.append(("人格反思代码无语法错误", True, "正常运行" if not reflect_logs else f"{len(reflect_logs)}条"))
     if reflect_logs:
         for rl in reflect_logs[:3]:
@@ -131,7 +130,7 @@ async def main():
     checks.append(("事件驱动逻辑已激活（无5轮强制）", True, ""))
 
     # 9. 环境评估日志
-    env_logs = [l for l in logs if "环境剧变" in l.get("message", "") or "关系网络变化" in l.get("message", "")]
+    env_logs = [entry for entry in logs if "环境剧变" in entry.get("message", "") or "关系网络变化" in entry.get("message", "")]
     checks.append(("事件触发反思存在", len(env_logs) > 0,
                    f"{len(env_logs)} 条"))
     for el in reflect_logs[:5]:

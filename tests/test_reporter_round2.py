@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """第二轮审计回归测试：报告生成器（reporter.py）缺陷修复。
 
 覆盖（对应审计条目）：
@@ -26,19 +25,23 @@ os.environ.setdefault("FORGE_EMBED_PROVIDER", "lmstudio")
 _REPO_RULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "rule")
 os.environ["FORGE_RULE_DIR"] = os.path.abspath(_REPO_RULE_DIR)
 
-import pytest
 
-from strategy_forge.engine import reporter
 from strategy_forge.engine.models import (
-    DeductionSession, EntityState, SimulationAction, SimulationRound,
+    DeductionSession,
+    EntityState,
+    SimulationAction,
+    SimulationRound,
 )
 from strategy_forge.engine.reporter import (
-    _build_quantified_summary, _causal_dir_label, _claims_victory,
-    _looks_truncated, _settlement_suffix, compute_objective_verdict,
+    _build_quantified_summary,
+    _causal_dir_label,
+    _claims_victory,
+    _looks_truncated,
+    _settlement_suffix,
+    compute_objective_verdict,
     generate_report,
 )
 from strategy_forge.engine.rule_engine import RuleEngine
-
 
 # ─────────────────────────── 纯函数单元 ───────────────────────────
 
@@ -253,7 +256,7 @@ def test_causal_polarity_via_rule_engine_param(monkeypatch):
     """条目2（主路径）：rule_engine 传入 → 负向指标 delta>0 标削弱侧。"""
     graph = _FakeGraph(causal=[{"source": "阿尔法", "target": "贝塔",
                                 "metric": "fatigue", "amount": 12.0}])
-    calls = _install_fake_llm(monkeypatch, [_GOOD])
+    _install_fake_llm(monkeypatch, [_GOOD])
     logs, log_fn = _logs()
     rep = asyncio.run(generate_report(
         session=_session(), graph=graph, rounds=_rounds_with_deltas(), log_fn=log_fn,
@@ -339,7 +342,7 @@ def test_verdict_contradiction_annotated(monkeypatch):
                "targets": {"strength": 65}}
     bad = ('{"narrative": "阿尔法最终胜出，掌控全局。", "conclusion": "c", '
            '"risk_alerts": [], "recommendations": []}')
-    calls = _install_fake_llm(monkeypatch, [bad])
+    _install_fake_llm(monkeypatch, [bad])
     logs, log_fn = _logs()
     rep = asyncio.run(generate_report(
         session=_session(), graph=None, rounds=_rounds_with_deltas(), log_fn=log_fn,
@@ -357,7 +360,7 @@ def test_verdict_no_contradiction_no_annotation(monkeypatch):
                "targets": {"strength": 65}}
     ok = ('{"narrative": "各方均未达成目标，局势仍存临界变量。", "conclusion": "c", '
           '"risk_alerts": [], "recommendations": []}')
-    calls = _install_fake_llm(monkeypatch, [ok])
+    _install_fake_llm(monkeypatch, [ok])
     logs, log_fn = _logs()
     rep = asyncio.run(generate_report(
         session=_session(), graph=None, rounds=_rounds_with_deltas(), log_fn=log_fn,
@@ -368,7 +371,7 @@ def test_verdict_no_contradiction_no_annotation(monkeypatch):
 
 def test_quant_anomaly_declared_in_summary(monkeypatch):
     """条目11：量化配置已注入但 states 为空 → log warning + summary 明示降级。"""
-    calls = _install_fake_llm(monkeypatch, [_GOOD])
+    _install_fake_llm(monkeypatch, [_GOOD])
     logs, log_fn = _logs()
     rep = asyncio.run(generate_report(
         session=_session(), graph=None, rounds=_rounds_with_deltas(), log_fn=log_fn,

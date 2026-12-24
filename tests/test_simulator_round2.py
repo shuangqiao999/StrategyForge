@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """第二轮审计回归测试：主循环（simulator/orchestrator）修复。
 
 覆盖：

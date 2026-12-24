@@ -6,15 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json as _json
 import os
 import sys
 import tempfile
-import json as _json
 
-try:
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 # 必须在所有 import 前设置环境变量
 os.environ["FORGE_PROVIDER"] = "lmstudio"
@@ -64,7 +63,7 @@ async def main():
     # 运行全流程
     print("\n启动推演流程...")
     try:
-        result = await engine.start(session.id)
+        await engine.start(session.id)
     except Exception as e:
         print(f"\n!!! 推演失败: {e}")
         import traceback

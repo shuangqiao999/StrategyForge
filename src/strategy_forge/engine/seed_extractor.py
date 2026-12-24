@@ -9,7 +9,8 @@ import logging
 import re
 from typing import Any
 
-from ._utils import extract_text as _extract_text, parse_json as _parse_json
+from ._utils import extract_text as _extract_text
+from ._utils import parse_json as _parse_json
 
 logger = logging.getLogger(__name__)
 

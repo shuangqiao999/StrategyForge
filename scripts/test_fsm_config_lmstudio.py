@@ -25,8 +25,8 @@ os.environ.setdefault("FORGE_LLM_MODEL", "google/gemma-4-12b")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from strategy_forge.algorithms.module_utils import ConfigValidationError, build_pipeline
 from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.algorithms.module_utils import build_pipeline, ConfigValidationError
 
 PASS, FAIL = 0, 0
 
@@ -81,8 +81,8 @@ def test_fsm_rules():
         domain, label, expected = item
         re = RuleEngine.from_domain(domain)
         fsm = re.pack["modules"].get("finite_state_machine", {})
-        metrics = set(re.pack.get("metrics", []))
-        actions = set(re.pack.get("actions", []))
+        set(re.pack.get("metrics", []))
+        set(re.pack.get("actions", []))
 
         if isinstance(expected, dict):
             # condition check - check that expected keys exist in ANY rule's condition
@@ -108,9 +108,9 @@ def test_fsm_rules():
 async def test_full_pipeline():
     banner("Test 3: 量化推演全流程 (3 agents × 3 rounds @ 12b)")
 
+    from strategy_forge.algorithms.module_utils import build_module_chain
     from strategy_forge.engine.models import DeductionAgentProfile, EntityState
     from strategy_forge.engine.simulator import SimulationEngine
-    from strategy_forge.algorithms.module_utils import build_module_chain
 
     re = RuleEngine.from_domain("military")
     metrics = re.metrics()

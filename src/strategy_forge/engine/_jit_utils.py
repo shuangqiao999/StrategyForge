@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
 
 import numpy as np
 
@@ -65,9 +64,9 @@ if _HAS_NUMBA:
     def _batch_apply_deltas_jit(
         metrics: np.ndarray, deltas: np.ndarray, lo: np.ndarray, hi: np.ndarray
     ) -> None:
-        N, M = metrics.shape
-        for i in prange(N):
-            for m in range(M):
+        n_rows, n_cols = metrics.shape
+        for i in prange(n_rows):
+            for m in range(n_cols):
                 val = metrics[i, m] + deltas[i, m]
                 if val < lo[m]:
                     val = lo[m]

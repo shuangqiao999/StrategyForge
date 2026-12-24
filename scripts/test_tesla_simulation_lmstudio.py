@@ -9,27 +9,38 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, re, json as _json
+import asyncio
+import json as _json
+import os
+import re
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.algorithms.module_utils import build_module_chain
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
-from strategy_forge.engine.seed_extractor import extract_seed_metrics
 from string import Template
+
+from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.core.llm_client import Message
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.seed_extractor import extract_seed_metrics
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 # Tesla seed material
 SEED = """特斯拉是一家成立于2003年的美国电动汽车和清洁能源公司，总部位于得克萨斯州奥斯汀。其核心业务涵盖电动汽车的设计、制造与销售，以及能源存储和太阳能发电系统的开发。到2015年，特斯拉已确立其在高端电动车市场的领导地位，旗下Model S和Model X两款车型凭借卓越的续航性能、自动驾驶技术以及持续OTA升级能力，在全球范围内赢得了高端消费者的青睐。然而，公司也面临着产能不足、持续亏损、供应链高度依赖单一工厂以及传统汽车巨头加速电动化转型的多重压力。
@@ -100,7 +111,8 @@ async def test_full_simulation(seed_metrics):
         init = dict(init_m)
         overrides = seed_metrics.get(a.name, {})
         for m, v in overrides.items():
-            if m in init: init[m] = float(v)
+            if m in init:
+                init[m] = float(v)
         states[a.entity_id] = EntityState(id=a.entity_id, name=a.name, domain="business",
                                           metrics=init, history=[])
         vals = ", ".join(f"{k}={v:.0f}" for k, v in init.items())
@@ -125,11 +137,14 @@ async def test_full_simulation(seed_metrics):
             name = next((a.name for a in agents if a.entity_id == act.agent_id), "?")
             content = (act.content or "")[:80]
             is_fsm = "[FSM]" in content
-            if is_fsm: fsm_count += 1
-            else: llm_count += 1
+            if is_fsm:
+                fsm_count += 1
+            else:
+                llm_count += 1
             tag = "[FSM]" if is_fsm else "[LLM]"
             events.append(f"[轮{rnd}] {tag} {name}: {act.action_type} — {content}")
-            if rnd <= 2: print(f"    {tag} {name}: {act.action_type} → {content}")
+            if rnd <= 2:
+                print(f"    {tag} {name}: {act.action_type} → {content}")
         print(f"  第 {rnd} 轮: {dt:.1f}s | {len(result.actions)} 动作")
         check(f"第{rnd}轮有动作", len(result.actions) > 0)
 
@@ -150,7 +165,7 @@ async def test_full_simulation(seed_metrics):
         quantified_context=qctx,
         causal_attribution="（无确定性因果数据）",
     )
-    print(f"\n  生成报告...")
+    print("\n  生成报告...")
     t0 = time.time()
     client = LLMClient()
     resp = await client.chat([Message(role="user", content=prompt)],
@@ -164,15 +179,19 @@ async def test_full_simulation(seed_metrics):
     for pat in [r'\{[\s\S]*?\}']:
         m = re.search(pat, str(raw))
         if m:
-            try: data = _json.loads(m.group(0)); break
-            except: pass
+            try:
+                data = _json.loads(m.group(0))
+                break
+            except Exception:
+                pass
     data = data or {}
     narrative = data.get("narrative", "")
 
     if narrative:
         print(f"\n  ═══ 推演报告 ({len(narrative)}字) ═══")
         print(f"  {narrative[:2500]}")
-        if len(narrative) > 2500: print("  ...")
+        if len(narrative) > 2500:
+            print("  ...")
 
     # Quality checks
     check("报告生成成功", len(narrative) > 200)

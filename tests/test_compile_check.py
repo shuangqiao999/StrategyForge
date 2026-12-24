@@ -1,24 +1,27 @@
 """针对性编译测试：验证本次重构所有模块可正常导入 + 新方法存在。"""
-import sys, os
+import os
+import sys
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_EMBED_PROVIDER"] = "lmstudio"
 
 from strategy_forge.core.providers import registry
+
 registry._data["llm_provider"] = "lmstudio"
 registry._data["embed_provider"] = "lmstudio"
 
 def test_all_imports():
     """验证所有本次改动的模块可编译导入。"""
-    from strategy_forge.engine.graph_builder import build_graph, _parse_extraction, _EXTRACT_PROMPT
-    from strategy_forge.engine.simulator import SimulationEngine
-    from strategy_forge.engine.preprocessor import DeductionPreprocessor
-    from strategy_forge.engine.agent_factory import create_agents_from_graph
-    from strategy_forge.engine.narrative_sorter import sort_narrative_entities
-    from strategy_forge.engine.intel_sorter import sort_entities
-    from strategy_forge.engine.orchestrator import DeductionOrchestrator
     from strategy_forge.core.rule_templates import get_domain_prompt
+    from strategy_forge.engine.agent_factory import create_agents_from_graph
+    from strategy_forge.engine.graph_builder import _EXTRACT_PROMPT, _parse_extraction, build_graph
+    from strategy_forge.engine.intel_sorter import sort_entities
+    from strategy_forge.engine.narrative_sorter import sort_narrative_entities
+    from strategy_forge.engine.orchestrator import DeductionOrchestrator
+    from strategy_forge.engine.preprocessor import DeductionPreprocessor
+    from strategy_forge.engine.simulator import SimulationEngine
     print("  [OK] All module imports")
 
     # 验证共享方法存在
@@ -37,9 +40,10 @@ def test_all_imports():
     print("  [OK] All 8 domains have intel rules + examples")
 
     # 验证死代码 _last_reflection_round 已删除
-    init_code = open(
+    with open(
         os.path.join(os.path.dirname(__file__), "..", "src", "strategy_forge", "engine", "simulator.py"),
-        encoding="utf-8").read()
+        encoding="utf-8") as f:
+        init_code = f.read()
     lines_with_reflection_round = [i + 1 for i, line in enumerate(init_code.splitlines())
                                     if '_last_reflection_round:' in line and '_n' not in line]
     assert not lines_with_reflection_round, f"Dead code still at lines: {lines_with_reflection_round}"
@@ -52,9 +56,10 @@ def test_all_imports():
         ("narrative_sorter.py", "narrative_sorter"),
         ("preprocessor.py", "preprocessor"),
     ]:
-        code = open(
+        with open(
             os.path.join(os.path.dirname(__file__), "..", "src", "strategy_forge", "engine", fname),
-            encoding="utf-8").read()
+            encoding="utf-8") as f:
+            code = f.read()
         # Should not have "sem = asyncio.Semaphore" in these files
         if "sem = asyncio.Semaphore(max(1, _reg.max_concurrent))" in code:
             print(f"  [WARN] {mod_name}: local semaphore still present (false positive possible)")

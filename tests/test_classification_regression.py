@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P1-B2 回归测试：实体分类流水线（mock LLM 固定输出，全离线）。
 
 背景（审计）：6 个坏文件防护的「国防部/总统变成 agent」类回归无任何自动化
@@ -35,11 +34,13 @@ _REPO_RULE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", 
 os.environ["FORGE_RULE_DIR"] = os.path.abspath(_REPO_RULE_DIR)
 
 from strategy_forge.core.llm_client import DeductionLLMClient
-from strategy_forge.engine.entity_registry import (EntityRegistry, RegisteredEntity,
-                                                   _fallback_classify,
-                                                   _is_fallback_dept_name,
-                                                   build_registry)
-
+from strategy_forge.engine.entity_registry import (
+    EntityRegistry,
+    RegisteredEntity,
+    _fallback_classify,
+    _is_fallback_dept_name,
+    build_registry,
+)
 
 # ── 测试基础设施 ────────────────────────────────────────────────────────────
 

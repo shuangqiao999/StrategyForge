@@ -6,7 +6,10 @@ Verifies:
   3. Specific entities jieba misses but LLM finds: "北约", "G7", "OECD", "霍尔木兹海峡"
   4. Full graph build + agent creation with merged entities
 """
-import asyncio, os, sys, shutil, time
+import os
+import shutil
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -23,9 +26,9 @@ sys.path.insert(0, "src")
 
 from strategy_forge.core.config import config
 from strategy_forge.engine.preprocessor import DeductionPreprocessor, _merge_entity_dicts
-from strategy_forge.engine.rule_engine import RuleEngine
 
-SOURCE = open(r"E:\gongxiang\软件\资本论\大国博弈.txt", encoding="utf-8").read()
+with open(r"E:\gongxiang\软件\资本论\大国博弈.txt", encoding="utf-8") as f:
+    SOURCE = f.read()
 
 
 def main():
@@ -98,7 +101,7 @@ def main():
 
     print(f"\n{'=' * 50}")
     print(f"  LLM improvement: +{improvement} entities discovered")
-    print(f"  All tests complete")
+    print("  All tests complete")
     print(f"{'=' * 50}")
     return 0
 

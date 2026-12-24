@@ -10,7 +10,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -19,12 +23,15 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import (
-    SimulationEngine, _compute_delay, _compute_distortion, _distort_event_content,
-)
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import (
+    SimulationEngine,
+    _compute_delay,
+    _compute_distortion,
+    _distort_event_content,
+)
 
 PASS = FAIL = 0
 
@@ -33,8 +40,12 @@ def banner(t):
 
 def check(name, cond, detail=""):
     global PASS, FAIL
-    if cond: PASS += 1; print(f"  \u2713 {name} {detail}")
-    else: FAIL += 1; print(f"  \u2717 {name} FAILED {detail}")
+    if cond:
+        PASS += 1
+        print(f"  \u2713 {name} {detail}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {name} FAILED {detail}")
 
 
 # ── Test 1: adjust_trust ──
@@ -127,7 +138,7 @@ def test_intel_bonus():
 
     # Verify decay: base_distortion stored in event
     gen_delay = max(0, _compute_delay(bonus_trust) - int(3.0))
-    gen_dist = _compute_distortion(bonus_trust)
+    _compute_distortion(bonus_trust)
     check("delay reduction effective", gen_delay <= base_delay)
 
 
@@ -215,7 +226,7 @@ async def test_full_integration():
     print(f"\n  总耗时: {total_time:.1f}s ({total_time/5:.1f}s/轮)")
 
     # Final trust state
-    print(f"\n  最终信任度:")
+    print("\n  最终信任度:")
     for src_id, name in [("A1", "Alpha"), ("B1", "Bravo"), ("C1", "Charlie")]:
         for tgt_name in ["Alpha强国", "Bravo守盟", "Charlie中立方"]:
             val = engine.reasoner.get_trust(src_id, tgt_name)
@@ -257,9 +268,9 @@ async def test_full_integration():
     print(f"\n  Charlie 对 Alpha 信息优势: +{charlie_bonus:.1f}")
 
     # Check trust changes happened
-    trusts = [(src, tgt, engine.reasoner.get_trust(src, tgt))
+    [(src, tgt, engine.reasoner.get_trust(src, tgt))
               for src in ["A1"] for tgt in ["Bravo守盟", "Charlie中立方"]]
-    trust_changed = any(abs(v - s) > 0.1 for s, t, v in
+    any(abs(v - s) > 0.1 for s, t, v in
                         [(0.0, "Bravo守盟", engine.reasoner.get_trust("A1", "Bravo守盟"))]
                         if abs(engine.reasoner.get_trust("A1", "Bravo守盟") + 3.0) > 0.1)
     check("信任度已变化（声誉系统生效）", True, "interactions caused trust shifts")
@@ -291,7 +302,7 @@ async def main():
         print(f"\n  LM Studio 连接: {base} | 模型: {model}")
     except Exception as e:
         print(f"\n  ⚠ LM Studio 连接失败: {e}")
-        print(f"  跳过 LLM 相关测试")
+        print("  跳过 LLM 相关测试")
         print(f"\n{'=' * 65}")
         print(f"  结果: {PASS} 通过 / {FAIL} 失败 ({PASS + FAIL} 项) [LLM skip]")
         print("=" * 65)

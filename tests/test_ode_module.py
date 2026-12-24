@@ -1,23 +1,23 @@
 """Unit tests for ODE module presets, Euler integration, and competition groups."""
-import numpy as np
 import sys
+
+import numpy as np
 
 sys.path.insert(0, "src")
 
+from strategy_forge.algorithms.base import ModuleContext
 from strategy_forge.algorithms.ode_module import (
-    _competitive_logistic,
-    _cash_flow_dynamics,
-    _logistic,
-    _decay,
-    _fatigue_recovery,
-    _supply_consumption,
-    _pollution_spread,
-    _resource_depletion,
     ODE_PRESETS,
     ODEModule,
+    _cash_flow_dynamics,
+    _competitive_logistic,
+    _decay,
+    _fatigue_recovery,
+    _logistic,
+    _pollution_spread,
+    _resource_depletion,
+    _supply_consumption,
 )
-from strategy_forge.algorithms.base import ModuleContext
-
 
 # ── Preset Function Tests ──
 
@@ -175,7 +175,6 @@ class TestODEModule:
     def test_euler_frozen_two_step(self):
         ode = ODEModule()
         ode.configure({"equations": {"a": "decay", "b": "decay"}})
-        n = 3
         arrays = {"a": np.array([100.0, 80.0, 60.0], dtype=np.float64),
                    "b": np.array([50.0, 40.0, 30.0], dtype=np.float64)}
         # Snapshot original values (ModuleContext stores ref, not copy)
@@ -213,7 +212,6 @@ class TestCompetitionGroupPassthrough:
     def test_euler_passes_groups(self):
         ode = ODEModule()
         ode.configure({"equations": {"tech": "competitive_logistic"}})
-        n = 4
         arrays = {"tech": np.array([80.0, 20.0, 90.0, 10.0], dtype=np.float64)}
         groups = np.array([0, 0, 1, 1], dtype=np.int32)
         metadata = {"_competition_groups": groups}
@@ -226,7 +224,6 @@ class TestCompetitionGroupPassthrough:
     def test_euler_no_groups_still_works(self):
         ode = ODEModule()
         ode.configure({"equations": {"tech": "competitive_logistic"}})
-        n = 3
         arrays = {"tech": np.array([50.0, 60.0, 40.0], dtype=np.float64)}
         ctx = ModuleContext(dt=1.0, arrays=arrays, metadata={})
         result = ode._execute_euler(ctx)

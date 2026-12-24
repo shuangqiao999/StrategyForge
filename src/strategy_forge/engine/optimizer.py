@@ -14,15 +14,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import logging
 import math
 import random
 import statistics
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
 from string import Template
-from typing import Any, Callable
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -132,13 +134,13 @@ class StrategyOptimizer:
         cancel_event: asyncio.Event | None = None,
         progress_cb: Callable[[int, int, str, SimulationOutcome], None] | None = None,
     ) -> dict[str, Any]:
-        from strategy_forge.core.config import config
-        from strategy_forge.core.providers import registry as _reg
-        from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
-        from strategy_forge.core.token_counter import _current_session, _current_phase
-        from strategy_forge.engine.simulator import SimulationEngine
-        from strategy_forge.engine.models import DeductionAgentProfile
         import json as _json
+
+        from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+        from strategy_forge.core.providers import registry as _reg
+        from strategy_forge.core.token_counter import _current_phase, _current_session
+        from strategy_forge.engine.models import DeductionAgentProfile
+        from strategy_forge.engine.simulator import SimulationEngine
 
         # 设置 token 统计上下文
         _current_session.set(session_id)
@@ -242,10 +244,8 @@ class StrategyOptimizer:
                     st = rule_engine.init_state(a.entity_id, a.name)
                     for m, v in (_matched_seed.get(a.name, {}) or {}).items():
                         if m in st.metrics:
-                            try:
+                            with contextlib.suppress(TypeError, ValueError):
                                 st.metrics[m] = max(0.0, min(100.0, float(v)))
-                            except (TypeError, ValueError):
-                                pass
                     base_states[a.entity_id] = st
                 olog(f"量化模式: 领域={rule_engine.domain}，{len(base_states)} 个量化实体，胜负由数值阈值判定")
         except Exception as e:
@@ -274,7 +274,7 @@ class StrategyOptimizer:
             # 方案对比失去意义。
             directive = str(sc.get("directive", "") or "").strip()
             dhash = zlib.crc32(directive.encode("utf-8"))
-            seed = zlib.crc32(f"{base_seed}:{sc.get('name', '')}:{dhash}:{i}".encode("utf-8")) % (2**31)
+            seed = zlib.crc32(f"{base_seed}:{sc.get('name', '')}:{dhash}:{i}".encode()) % (2**31)
             temp = round(random.Random(seed).uniform(0.3, 0.7), 2)
             async with sem:
                 if cancel_event is not None and cancel_event.is_set():
@@ -403,15 +403,16 @@ class StrategyOptimizer:
                     rep_rounds = []
                     for rnd in range(1, total_rounds + 1):
                         rep_rounds.append(await rep_sim.run_round(rnd))
-                    from strategy_forge.engine.reporter import generate_report, compute_objective_verdict
+                    from strategy_forge.engine.reporter import (
+                        compute_objective_verdict,
+                        generate_report,
+                    )
                     session.current_round = total_rounds
                     # 修复（E6）：代表性报告同样注入客观裁决，避免"方案评分用
                     # judge()、报告结论靠 LLM 自由发挥"的口径分裂
                     _rep_verdict = None
-                    try:
+                    with contextlib.suppress(Exception):
                         _rep_verdict = compute_objective_verdict(rule_engine, rep_states)
-                    except Exception:
-                        pass
                     rep = await generate_report(
                         session=session, graph=graph, rounds=rep_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
@@ -498,7 +499,8 @@ class StrategyOptimizer:
         self, client: Any, win_condition: str, directive: str, actions: list[Any],
     ) -> SimulationOutcome:
         from strategy_forge.core.llm_client import Message
-        from ._utils import extract_text, extract_json
+
+        from ._utils import extract_json, extract_text
 
         events = "\n".join(
             f"- {getattr(a, 'agent_id', '')[:8]} {getattr(a, 'action_type', '')}: "

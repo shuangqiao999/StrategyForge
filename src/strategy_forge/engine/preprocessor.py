@@ -1,10 +1,10 @@
-﻿"""Deduction Engine Preprocessor — semantic chunking + LanceDB indexing + hybrid retrieval.
+"""Deduction Engine Preprocessor — semantic chunking + LanceDB indexing + hybrid retrieval.
 
 Embedding calls use synchronous HTTP (requests); LLM entity discovery uses async.
 """
 from __future__ import annotations
 
-import asyncio
+import contextlib
 import logging
 import os
 import re
@@ -34,7 +34,6 @@ class PreprocessResult:
 
 class DeductionPreprocessor:
     def __init__(self, workspace_root: str | Path, session_id: str) -> None:
-        from strategy_forge.core.config import config
 
         ws = Path(workspace_root)
         self.workspace_root = ws
@@ -105,6 +104,7 @@ class DeductionPreprocessor:
 
     def _init_lancedb(self) -> None:
         import lancedb
+
         from strategy_forge.core.config import config
         lance_dir = str(config.deduction_data_dir / "lancedb")
         Path(lance_dir).mkdir(parents=True, exist_ok=True)
@@ -350,10 +350,8 @@ class DeductionPreprocessor:
                      .vector(query_vec).text(query_text))
             else:
                 q = self._event_table.search(query_vec).metric("cosine")
-            try:
+            with contextlib.suppress(Exception):
                 q = q.where(where_clause)
-            except Exception:
-                pass
             raw = q.limit(fetch_k).to_list()
         except Exception:
             # 混合检索若因索引/版本异常失败，兜底回退纯向量

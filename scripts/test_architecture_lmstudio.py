@@ -10,7 +10,10 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, numpy as np, json
+import asyncio
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
@@ -19,17 +22,21 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 # ── Test 1: Trend perception ──
@@ -116,8 +123,8 @@ async def test_causal_feedback():
 def test_spatial_fsm():
     banner("Test 3: 空间FSM (distance_to_enemy)")
 
+    from strategy_forge.algorithms import ModuleContext
     from strategy_forge.algorithms.fsm_module import FiniteStateMachineModule
-    from strategy_forge.algorithms import ModuleContext, SpatialState
 
     ctx = ModuleContext(round_number=1)
     ctx.spatial.init_from_dict(['e1','e2','e3'],
@@ -150,7 +157,7 @@ async def test_full_pipeline_5rounds():
 
     re = RuleEngine.from_domain("military")
     init_m = dict(re.pack.get("initial_metrics", {}))
-    metrics = re.metrics()
+    re.metrics()
 
     agents = [
         DeductionAgentProfile(entity_id="A1", name="Alpha军团", persona="精锐闪电战先锋",
@@ -168,7 +175,7 @@ async def test_full_pipeline_5rounds():
 
     modules = build_module_chain(re)
     print(f"  模块: {[m.name for m in modules]}")
-    print(f"  FSM规则: military (含distance_to_enemy)")
+    print("  FSM规则: military (含distance_to_enemy)")
 
     engine = SimulationEngine(agents=agents, graph=None, total_rounds=5,
         log_fn=lambda p,m: None, rule_engine=re, states=states,
@@ -193,8 +200,10 @@ async def test_full_pipeline_5rounds():
             name = next((a.name for a in agents if a.entity_id == act.agent_id), "?")
             content = (act.content or "")[:70]
             is_fsm = "[FSM]" in content
-            if is_fsm: fsm_actions += 1
-            else: llm_actions += 1
+            if is_fsm:
+                fsm_actions += 1
+            else:
+                llm_actions += 1
             if rnd <= 3 or name != "?":
                 tag = "[FSM]" if is_fsm else "[LLM]"
                 print(f"    {tag} {name}: {act.action_type} → {content}")
@@ -202,7 +211,7 @@ async def test_full_pipeline_5rounds():
         # Track FSM states
         fs = getattr(engine, '_last_fsm_states', None)
         if fs:
-            state_str = ", ".join(f"{a.name}={s}" for a, s in zip(agents, fs) if s)
+            state_str = ", ".join(f"{a.name}={s}" for a, s in zip(agents, fs, strict=False) if s)
             if state_str not in state_transitions:
                 state_transitions.append(state_str)
 

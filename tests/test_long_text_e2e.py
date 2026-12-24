@@ -2,7 +2,11 @@
 Tests only Phase 1-3 (ontology→graph→agents), skips simulation.
 Validates: chunk batching, entity frequency ranking, sorter batching, agent count.
 """
-import sys, os, asyncio, json, time
+import asyncio
+import contextlib
+import os
+import sys
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -20,21 +24,20 @@ registry._data["embedding_model_name"] = "text-embedding-embeddinggemma-300m-qat
 registry._data["llm_base_url"] = ""
 registry._data["embed_base_url"] = ""
 registry._data["llm_api_key"] = ""
-from strategy_forge.storage.graph_store import DeductionGraphStore
-from strategy_forge.storage.session_store import SessionStore
-from strategy_forge.engine.engine import DeductionEngine
-from strategy_forge.engine.ontology import generate_ontology
-from strategy_forge.engine.preprocessor import DeductionPreprocessor
+from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.agent_factory import create_agents_from_graph
 from strategy_forge.engine.graph_builder import build_graph
 from strategy_forge.engine.narrative_sorter import sort_narrative_entities
-from strategy_forge.engine.agent_factory import create_agents_from_graph
-from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+from strategy_forge.engine.ontology import generate_ontology
+from strategy_forge.engine.preprocessor import DeductionPreprocessor
+from strategy_forge.storage.graph_store import DeductionGraphStore
 
 SOURCE_PATH = r"E:\gongxiang\软件\资本论\水浒传.txt"
 TEST_CHARS = 80_000  # ~8万 chars, enough entity diversity for validation
 
 def load_text(path: str, max_chars: int) -> str:
-    raw = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
     pos = raw.find("第一回")
     if pos > 0:
         raw = raw[pos:]
@@ -55,7 +58,7 @@ async def main():
     print(f"\n文本: {len(source):,} 字符 (水浒传片段)")
     print(f"LLM 并发: {registry.max_concurrent}")
 
-    import tempfile, shutil
+    import tempfile
     tmp = tempfile.mkdtemp(prefix="forge_test_")
     # Clean up any previous LanceDB tables from same session name
     from strategy_forge.core.config import config as _cfg
@@ -64,11 +67,9 @@ async def main():
     db_lance = lancedb.connect(lance_dir)
     for t in list(db_lance.table_names()):
         if "test_session" in t:
-            try:
+            with contextlib.suppress(Exception):
                 db_lance.drop_table(t)
-            except Exception:
-                pass
-    db_path = os.path.join(tmp, "test.db")
+    os.path.join(tmp, "test.db")
 
     # ── Phase 1: Ontology ──
     log("阶段1: 本体生成...")

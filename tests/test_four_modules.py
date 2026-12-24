@@ -1,14 +1,15 @@
 """Unit tests for OpinionDynamicsModule, PhysicsModule, PipelineEngine, FSM."""
 import sys
+
 import numpy as np
 
 sys.path.insert(0, "src")
 
+from strategy_forge.algorithms.base import AlgorithmModule, ModuleContext, SpatialState
+from strategy_forge.algorithms.fsm_module import FiniteStateMachineModule
 from strategy_forge.algorithms.opinion_dynamics import OpinionDynamicsModule
 from strategy_forge.algorithms.physics_module import PhysicsModule
 from strategy_forge.algorithms.pipeline_engine import PipelineEngine
-from strategy_forge.algorithms.fsm_module import FiniteStateMachineModule
-from strategy_forge.algorithms.base import ModuleContext, SpatialState, AlgorithmModule
 
 
 def _make_ctx(n: int = 4, **extra_arrays) -> ModuleContext:
@@ -113,7 +114,7 @@ class TestPhysicsSpeedClamp:
         sp.velocities = np.array([[100, 0, 0], [0, 200, 0], [0, 0, 50]], dtype=np.float64)
         sp.forces = np.zeros((n, 3), dtype=np.float64)
         sp.masses = np.ones(n, dtype=np.float64)
-        ctx = ModuleContext(dt=0.1, spatial=sp)
+        ModuleContext(dt=0.1, spatial=sp)
         m._step_dynamics(sp, 0.1)
         speeds = np.linalg.norm(sp.velocities, axis=1)
         assert np.all(speeds <= 10.0 + 1e-2)

@@ -158,21 +158,21 @@ class RuleEngine:
 
     # ── 构造 ──
     @classmethod
-    def from_domain(cls, domain: str) -> "RuleEngine":
+    def from_domain(cls, domain: str) -> RuleEngine:
         tpl = get_template(domain)
         if tpl is None:
             raise ValueError(f"未知领域规则包: {domain}")
         return cls(tpl)
 
     @classmethod
-    def from_custom(cls, data: dict[str, Any]) -> "RuleEngine":
+    def from_custom(cls, data: dict[str, Any]) -> RuleEngine:
         return cls(data)
 
     @staticmethod
     def _with_defaults(pack: dict[str, Any]) -> dict[str, Any]:
         p = dict(pack)
         p.setdefault("metrics", list(p.get("initial_metrics", {}).keys()))
-        p.setdefault("initial_metrics", {m: 50.0 for m in p["metrics"]})
+        p.setdefault("initial_metrics", dict.fromkeys(p["metrics"], 50.0))
         p.setdefault("metric_ranges", {})
         p.setdefault("thresholds", {})
         p.setdefault("actions", ["observe"])
@@ -358,7 +358,7 @@ class RuleEngine:
         if isinstance(od, dict) and isinstance(od.get("target_metrics"), list):
             kept = [m for m in od["target_metrics"] if _ok(m)]
             if len(kept) != len(od["target_metrics"]):
-                removed.append(f"modules.opinion_dynamics.target_metrics 剔除幽灵项")
+                removed.append("modules.opinion_dynamics.target_metrics 剔除幽灵项")
                 od["target_metrics"] = kept
 
         # ── 空壳清理：效应被清洗光的条目整体移除（继承自祖先域的死配置，
@@ -387,7 +387,7 @@ class RuleEngine:
 
     def action_catalog(self) -> str:
         """供决策 prompt 使用的可选动作说明。"""
-        _TARGET_HINTS: dict[str, str] = {
+        _target_hints: dict[str, str] = {
             "partner": "提示：partner 应选择同行业或已知供应链/战略投资关系的实体，不应跨行业随机结盟",
             "diplomacy": "提示：diplomacy 应选择利益相关的可对话方（对手、盟国、冲突方），而非无关第三方",
         }
@@ -397,8 +397,8 @@ class RuleEngine:
             eff = self.pack["self_effects"].get(a, {})
             desc = ", ".join(f"{k}{v:+.0f}" for k, v in eff.items()) or "无直接消耗"
             line = f"- {a}（自身效应: {desc}）"
-            if a in _TARGET_HINTS:
-                line += f"\n  {_TARGET_HINTS[a]}"
+            if a in _target_hints:
+                line += f"\n  {_target_hints[a]}"
             lines.append(line)
         return "\n".join(lines)
 
@@ -461,10 +461,10 @@ class RuleEngine:
                 if op == ">=" and not (mv >= val):
                     ok = False
                     break
-                if op == "==" and not (mv == val):
+                if op == "==" and mv != val:
                     ok = False
                     break
-                if op == "!=" and not (mv != val):
+                if op == "!=" and mv == val:
                     ok = False
                     break
             if ok:
@@ -671,10 +671,7 @@ class RuleEngine:
             threshold = float(elim.get("threshold_score", 30.0))
             if score < threshold:
                 return False
-            for m, floor in hard.items():
-                if state.get_metric(m) <= float(floor):
-                    return False
-            return True
+            return all(state.get_metric(m) > float(floor) for m, floor in hard.items())
         return state.is_alive(self.pack["thresholds"])
 
     # ── 缺省健康度（无结构化胜利条件时使用）──
@@ -741,8 +738,9 @@ class RuleEngine:
     # ── 领域识别（LLM） ──
     @staticmethod
     async def detect_domain(text: str, chat_client: Any, confidence_floor: float = 0.6) -> str:
-        from ._utils import extract_text, extract_json
         from strategy_forge.core.llm_client import Message
+
+        from ._utils import extract_json, extract_text
 
         options = "\n".join(
             f"- {d['domain']}: {d.get('name', d['domain'])}" for d in list_domains())

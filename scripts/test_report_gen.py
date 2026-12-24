@@ -1,5 +1,10 @@
 """Quick test: 1-2 round quantified deduction → report generation via LM Studio 9B."""
-import asyncio, os, sys, time, tempfile, shutil, uuid
+import asyncio
+import os
+import shutil
+import sys
+import time
+import uuid
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -15,18 +20,22 @@ if not os.path.exists(os.path.join(_test_data, "rule", "rules.json")):
 
 sys.path.insert(0, "src")
 
-from strategy_forge.engine.models import DeductionAgentProfile
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.engine.ontology import generate_ontology
-from strategy_forge.storage.graph_store import DeductionGraphStore
-from strategy_forge.engine.preprocessor import DeductionPreprocessor
-from strategy_forge.engine.graph_builder import build_graph
-from strategy_forge.engine.agent_factory import create_agents_from_graph
-from strategy_forge.engine.reporter import generate_report
 from strategy_forge.algorithms.module_utils import build_module_chain
 from strategy_forge.core.config import config
-from strategy_forge.core.token_counter import _current_session, _current_phase, _current_round, accumulator
+from strategy_forge.core.token_counter import (
+    _current_phase,
+    _current_round,
+    _current_session,
+    accumulator,
+)
+from strategy_forge.engine.agent_factory import create_agents_from_graph
+from strategy_forge.engine.graph_builder import build_graph
+from strategy_forge.engine.ontology import generate_ontology
+from strategy_forge.engine.preprocessor import DeductionPreprocessor
+from strategy_forge.engine.reporter import generate_report
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
+from strategy_forge.storage.graph_store import DeductionGraphStore
 
 SOURCE = """三国演义第一回：宴桃园豪杰三结义 斩黄巾英雄首立功
 
@@ -36,7 +45,7 @@ SOURCE = """三国演义第一回：宴桃园豪杰三结义 斩黄巾英雄首�
 
 榜文行到涿县，引出涿县中一个英雄。那人不甚好读书；性宽和，寡言语，喜怒不形于色；素有大志，专好结交天下豪杰；生得身长七尺五寸，两耳垂肩，双手过膝，目能自顾其耳，面如冠玉，唇若涂脂；中山靖王刘胜之后，汉景帝阁下玄孙，姓刘名备，字玄德。
 
-玄德见他形貌异常，问其姓名。其人曰："某姓张名飞，字翼德。世居涿郡，颇有庄田，卖酒屠猪，专好结交天下豪杰。恰才见公看榜而叹，故此相问。"玄德曰："我本汉室宗亲，姓刘，名备。今闻黄巾倡乱，有志欲破贼安民，恨力不能，故长叹耳。" 
+玄德见他形貌异常，问其姓名。其人曰："某姓张名飞，字翼德。世居涿郡，颇有庄田，卖酒屠猪，专好结交天下豪杰。恰才见公看榜而叹，故此相问。"玄德曰："我本汉室宗亲，姓刘，名备。今闻黄巾倡乱，有志欲破贼安民，恨力不能，故长叹耳。"
 
 正饮间，见一大汉，推着一辆车子，到店门首歇了，入店坐下，便唤酒保："快斟酒来吃，我待赶入城去投军。"玄德看其人：身长九尺，髯长二尺；面如重枣，唇若涂脂；丹凤眼，卧蚕眉，相貌堂堂，威风凛凛。玄德就邀他同坐，叩其姓名。其人曰："吾姓关名羽，字云长，河东解良人也。因本处势豪倚势凌人，被吾杀了，逃难江湖，五六年矣。今闻此处招军破贼，特来应募。"玄德遂以己志告之，云长大喜。同到张飞庄上，共议大事。"""
 
@@ -102,7 +111,7 @@ async def main():
     print("\n--- Phase 5: Report ---")
     _current_phase.set("report")
 
-    from strategy_forge.engine.models import DeductionSession, SessionStatus, DeductionPhase
+    from strategy_forge.engine.models import DeductionSession
     mock_session = DeductionSession(
         id=sid, title="三英结义", source_material=SOURCE,
     )

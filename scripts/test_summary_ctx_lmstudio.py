@@ -8,24 +8,31 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, numpy as np
+import asyncio
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 # ── Test 1: Detailed mode for N<=30 ──
@@ -33,9 +40,9 @@ async def test_detailed_mode():
     banner("Test 1: N<=30 详细模式 (per-entity line)")
     re = RuleEngine.from_domain("military")
     init_m = dict(re.pack.get("initial_metrics", {}))
-    N = 5
+    n = 5
     agents = [DeductionAgentProfile(entity_id=f"E{i}", name=f"Agent_{i}",
-                persona=f"Unit {i}", background="test", goals=["survive"]) for i in range(N)]
+                persona=f"Unit {i}", background="test", goals=["survive"]) for i in range(n)]
     states = {a.entity_id: EntityState(id=a.entity_id, name=a.name, domain="military",
                 metrics=dict(init_m), history=[]) for a in agents}
     modules = build_module_chain(re)
@@ -52,9 +59,9 @@ async def test_summary_mode():
     banner("Test 2: N>30 摘要模式 (bucket+global avg)")
     re = RuleEngine.from_domain("military")
     init_m = dict(re.pack.get("initial_metrics", {}))
-    N = 35
+    n = 35
     agents = [DeductionAgentProfile(entity_id=f"E{i}", name=f"Agent_{i}",
-                persona=f"Unit {i}", background="test", goals=["survive"]) for i in range(N)]
+                persona=f"Unit {i}", background="test", goals=["survive"]) for i in range(n)]
     states = {a.entity_id: EntityState(id=a.entity_id, name=a.name, domain="military",
                 metrics=dict(init_m), history=[]) for a in agents}
     modules = build_module_chain(re)

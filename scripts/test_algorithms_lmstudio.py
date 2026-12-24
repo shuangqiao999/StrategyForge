@@ -2,7 +2,7 @@
 
 验证项:
   1. ODE 模块：supply/fatigue 连续平滑演化（非跳跃式）
-  2. Physics 模块：3D 坐标初始化 + 重力下落 + 碰撞分离  
+  2. Physics 模块：3D 坐标初始化 + 重力下落 + 碰撞分离
   3. Token 统计：全程记录且数值 > 0
   4. 量化推演：3 agent × 3 轮军事领域全流程
   5. 上下文变量传播：token_counter 成功捕获 sid/phase
@@ -24,19 +24,19 @@ os.environ.setdefault("FORGE_LLM_MODEL", "qwen/qwen3.5-9b")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
+from strategy_forge.algorithms import ModuleContext, SpatialState
+from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.algorithms.ode_module import ODEModule
+from strategy_forge.algorithms.physics_module import PhysicsModule
+from strategy_forge.core.token_counter import (
+    _current_phase,
+    _current_round,
+    _current_session,
+    accumulator,
+)
 from strategy_forge.engine.models import DeductionAgentProfile
 from strategy_forge.engine.rule_engine import RuleEngine
 from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.algorithms import ModuleContext, SpatialState
-from strategy_forge.algorithms.ode_module import ODEModule
-from strategy_forge.algorithms.physics_module import PhysicsModule
-from strategy_forge.algorithms.module_utils import build_module_chain
-from strategy_forge.core.token_counter import (
-    _current_session,
-    _current_phase,
-    _current_round,
-    accumulator,
-)
 
 
 def banner(text: str) -> None:
@@ -271,7 +271,7 @@ async def main():
             print(f"    ✗ {f}")
         return 1
     else:
-        print(f"  全部 5 项通过 ✓")
+        print("  全部 5 项通过 ✓")
         return 0
 
 

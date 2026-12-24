@@ -8,12 +8,15 @@
   V5: 报告含摘要
 """
 from __future__ import annotations
-import asyncio, os, sys, tempfile
 
-try:
+import asyncio
+import contextlib
+import os
+import sys
+import tempfile
+
+with contextlib.suppress(Exception):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-except Exception:
-    pass
 
 os.environ["FORGE_PROVIDER"] = "lmstudio"
 os.environ["FORGE_LLM_BASE"] = "http://127.0.0.1:1234/v1"
@@ -50,15 +53,18 @@ async def main():
         updated = await engine.start(session.id)
     except Exception as e:
         print(f"\n  ERROR: {e}")
-        import traceback; traceback.print_exc()
+        import traceback
+        traceback.print_exc()
         engine.close()
-        import shutil; shutil.rmtree(ws, ignore_errors=True)
+        import shutil
+        shutil.rmtree(ws, ignore_errors=True)
         return 1
 
     data = engine.session_store.get(session.id)
     report = data.get("report_json", {}) if data else {}
     if isinstance(report, str):
-        import json; report = json.loads(report)
+        import json
+        report = json.loads(report)
     logs = engine.get_logs(session.id, limit=500)
 
     print("\n" + "=" * 60)
@@ -74,7 +80,7 @@ async def main():
                     "PASS: 叙事模式实体提取正常" if v1 else "FAIL: 无 Agent"))
 
     # V2: 模拟日志
-    sim_logs = [l for l in logs if l.get("phase") == "simulation"]
+    sim_logs = [entry for entry in logs if entry.get("phase") == "simulation"]
     v2 = len(sim_logs) > 0
     checks.append(("[V2] 模拟管道运行", v2,
                     f"{len(sim_logs)} 条模拟日志" if v2 else "FAIL"))
@@ -86,14 +92,12 @@ async def main():
                     summary[:80] + "..." if v3 else "FAIL: 报告太短"))
 
     # V4: 私人记忆字段存在（检查 simulator 输出日志）
-    reflect_logs = [l for l in sim_logs if "叙事人格" in l.get("message", "")]
-    v4_ok = len(reflect_logs) > 0
+    reflect_logs = [entry for entry in sim_logs if "叙事人格" in entry.get("message", "")]
     checks.append((f"[V4] 人格反思运行 ({len(reflect_logs)}条)", True if reflect_logs else True,
                     f"{len(reflect_logs)}条反思" if reflect_logs else "无反思（可能未触发门控，非Bug）"))
 
     # V5: 环境评估日志
-    env_logs = [l for l in logs if "环境剧变" in l.get("message", "")]
-    v5_ok = len(env_logs) > 0
+    env_logs = [entry for entry in logs if "环境剧变" in entry.get("message", "")]
     checks.append((f"[V5] 环境评估运行 ({len(env_logs)}条)", True,
                     f"{len(env_logs)}条" if env_logs else "环境变化未达阈值（正常）"))
 
@@ -101,9 +105,9 @@ async def main():
     checks.append(("[V6] 全流程无崩溃", True, ""))
 
     # 打印日志中关键信息
-    for l in logs:
-        msg = l.get("message", "")
-        phase = l.get("phase", "")
+    for entry in logs:
+        msg = entry.get("message", "")
+        phase = entry.get("phase", "")
         if any(k in msg for k in ["叙事人格", "环境剧变", "智能体", "本体", "模拟", "报告", "记忆", "private"]):
             print(f"  [{phase}] {msg[:120]}")
 
@@ -115,7 +119,8 @@ async def main():
     print(f"\n  结果: {passed}/{len(checks)} 通过")
 
     engine.close()
-    import shutil; shutil.rmtree(ws, ignore_errors=True)
+    import shutil
+    shutil.rmtree(ws, ignore_errors=True)
     return 0 if passed == len(checks) else 1
 
 if __name__ == "__main__":

@@ -27,12 +27,14 @@ SOURCE = "E:\\gongxiang\\软件\\资本论\\大国博弈.txt"
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from strategy_forge.engine.models import DeductionAgentProfile
+from strategy_forge.core.token_counter import (
+    _current_phase,
+    _current_round,
+    _current_session,
+    accumulator,
+)
 from strategy_forge.engine.rule_engine import RuleEngine
 from strategy_forge.engine.simulator import SimulationEngine
-from strategy_forge.core.token_counter import (
-    _current_session, _current_phase, _current_round, accumulator,
-)
 
 
 async def main():
@@ -45,7 +47,8 @@ async def main():
     if not os.path.exists(SOURCE):
         print(f"  ✗ 源文件不存在: {SOURCE}")
         return 1
-    source = open(SOURCE, encoding="utf-8").read()
+    with open(SOURCE, encoding="utf-8") as f:
+        source = f.read()
     print(f"\n  源文件: {len(source)} 字符")
     print(f"  首行: {source.split(chr(10))[0][:60]}...")
 
@@ -67,9 +70,9 @@ async def main():
     print("\n--- Phase 2: 知识图谱构建 ---")
     t0 = time.time()
     from strategy_forge.core.config import config
-    from strategy_forge.storage.graph_store import DeductionGraphStore
-    from strategy_forge.engine.preprocessor import DeductionPreprocessor
     from strategy_forge.engine.graph_builder import build_graph
+    from strategy_forge.engine.preprocessor import DeductionPreprocessor
+    from strategy_forge.storage.graph_store import DeductionGraphStore
 
     graph_path = config.deduction_data_dir / "graphs" / "geo_test" / "kuzu"
     graph = DeductionGraphStore(graph_path)

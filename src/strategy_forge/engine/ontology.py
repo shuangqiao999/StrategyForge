@@ -1,8 +1,8 @@
-﻿"""Phase 1: Ontology Generation — LLM defines entity/relation types from source material."""
+"""Phase 1: Ontology Generation — LLM defines entity/relation types from source material."""
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import logging
 import re
 from string import Template

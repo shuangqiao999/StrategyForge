@@ -2,7 +2,12 @@
 No LLM calls — validates jieba extraction, chunk coverage, frequency ranking,
 and the agent_factory fallback threshold computation. Completes in <30 seconds.
 """
-import sys, os, re, math, statistics, time
+import math
+import os
+import re
+import statistics
+import sys
+import time
 
 # 手动验证脚本：import 即读取 15 万字符素材并跑 jieba 全量提取（P0-6 副作用）。
 # 直接 `python tests/test_pipeline_fast.py` 运行；pytest 收集时模块级跳过。
@@ -12,14 +17,15 @@ if __name__ != "__main__":
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from strategy_forge.core.tokenizer import extract_named_entities
 from strategy_forge.core.chunker import TextChunker
+from strategy_forge.core.tokenizer import extract_named_entities
 
 SOURCE_PATH = r"E:\gongxiang\软件\资本论\水浒传.txt"
 TEST_CHARS = 150_000
 
 def load_text(path, max_chars):
-    raw = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
     pos = raw.find("第一回")
     if pos > 0:
         raw = raw[pos:]

@@ -6,8 +6,7 @@ without requiring any caller signature changes.
 from __future__ import annotations
 
 import contextvars
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 
 @dataclass

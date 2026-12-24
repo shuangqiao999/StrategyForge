@@ -1,8 +1,9 @@
 """Smoke test for algorithm modules."""
 import numpy as np
+
 from strategy_forge.algorithms import ModuleContext, SpatialState
-from strategy_forge.algorithms.physics_module import PhysicsModule
 from strategy_forge.algorithms.ode_module import ODEModule
+from strategy_forge.algorithms.physics_module import PhysicsModule
 
 # ── Test collision resolution ──
 ctx = ModuleContext(round_number=1)

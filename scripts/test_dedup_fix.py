@@ -1,12 +1,14 @@
 """Test alias-based deduplication + entity extraction with min_freq=1 + candidate[:200].
 
 Verifies:
-  1. min_freq=1 picks up single-occurrence entities (like "G7", "北约")  
+  1. min_freq=1 picks up single-occurrence entities (like "G7", "北约")
   2. candidate[:200] includes all low-freq entities in LLM prompts
   3. alias_map deduplication merges "特朗普"/"美国（特朗普）" correctly
   4. alias_map does NOT merge unrelated entities like "美国"/"美国国防部"
 """
-import asyncio, os, sys, shutil, time, uuid
+import os
+import shutil
+import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -22,7 +24,6 @@ shutil.copy2("data/rule/rules.json", os.path.join(_test, "rule", "rules.json"))
 sys.path.insert(0, "src")
 
 from strategy_forge.core.config import config
-from strategy_forge.storage.graph_store import DeductionGraphStore
 from strategy_forge.engine.preprocessor import DeductionPreprocessor
 
 
@@ -37,8 +38,8 @@ def main():
     banner("Test 1: entity_aliases field on PreprocessResult")
 
     pp = DeductionPreprocessor(config.project_root, "dedup_test")
-    SOURCE = "美国制裁伊朗 俄罗斯支持中国 特朗普发动贸易战 北约召开峰会 G7发布声明 阿联酋调解冲突"
-    pp.preprocess(SOURCE)
+    source = "美国制裁伊朗 俄罗斯支持中国 特朗普发动贸易战 北约召开峰会 G7发布声明 阿联酋调解冲突"
+    pp.preprocess(source)
 
     result = pp.result
     assert result is not None, "PreprocessResult is None"
@@ -100,8 +101,6 @@ def main():
     print("  ✓ Unrelated entities preserved")
 
     banner("Test 3: candidate_names includes low-freq entities")
-    from strategy_forge.engine.graph_builder import _EXTRACT_PROMPT
-    from string import Template
 
     all_aliases = {**result.high_freq_entities, **result.low_freq_entities}
     candidate_names = list(all_aliases.keys())

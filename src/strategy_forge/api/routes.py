@@ -1,10 +1,11 @@
-﻿"""StrategyForge API routes — REST + SSE streaming.
+"""StrategyForge API routes — REST + SSE streaming.
 
 All endpoints under /api/forge/.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -53,14 +54,14 @@ def _extract_text_from_file(file_path: str, suffix: str) -> str:
             reader = PdfReader(file_path)
             return "\n".join(p.extract_text() or "" for p in reader.pages)[:_EXTRACT_CAP]
         except ImportError:
-            raise HTTPException(501, "PDF 解析依赖 PyPDF2 缺失（请检查安装完整性）")
+            raise HTTPException(501, "PDF 解析依赖 PyPDF2 缺失（请检查安装完整性）") from None
     if suffix == ".docx":
         try:
             from docx import Document
             doc = Document(file_path)
             return "\n".join(p.text for p in doc.paragraphs)[:_EXTRACT_CAP]
         except ImportError:
-            raise HTTPException(501, "DOCX 解析依赖 python-docx 缺失（请检查安装完整性）")
+            raise HTTPException(501, "DOCX 解析依赖 python-docx 缺失（请检查安装完整性）") from None
     raise HTTPException(400, f"Unsupported file type: {suffix}")
 
 
@@ -122,12 +123,10 @@ async def upload_source_file(file: UploadFile = File(...)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(500, f"文本提取失败: {e}")
+        raise HTTPException(500, f"文本提取失败: {e}") from e
     finally:
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-        except OSError:
-            pass
     # 截断必须显式上报：推演材料不完整时前端要能告知用户
     truncated = len(full_text) > _MATERIAL_CAP
     text = full_text[:_MATERIAL_CAP]
@@ -178,7 +177,7 @@ async def delete_session(session_id: str, request: Request):
     try:
         engine.delete_session(session_id)
     except ValueError as e:
-        raise HTTPException(409, str(e))
+        raise HTTPException(409, str(e)) from e
     # Cleanup accumulator to free memory
     from strategy_forge.core.token_counter import accumulator
     accumulator.remove_session(session_id)
@@ -266,7 +265,7 @@ async def start_deduction(session_id: str, request: Request):
         logger.exception("[StrategyForge] start failed")
         if cancels.get(session_id) is cancel_event:
             cancels.pop(session_id, None)
-        raise HTTPException(500, str(e))
+        raise HTTPException(500, str(e)) from e
 
 
 async def _run_deduction(engine, session_id: str, cancel_event, cancels: dict):
@@ -539,7 +538,7 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
         engine.log(session_id, "intervene", f"用户干预: {req.content}")
         return {"session_id": session_id, "injected": True, "round_number": round_num}
     except Exception as e:
-        raise HTTPException(500, f"干预注入失败: {e}")
+        raise HTTPException(500, f"干预注入失败: {e}") from e
 
 
 @router.post("/session/{session_id}/fsm-override")
@@ -653,7 +652,7 @@ async def upload_rules(body: RulesUpload, request: Request):
     try:
         rule = json.loads(body.content)
     except json.JSONDecodeError:
-        raise HTTPException(400, "content 无效 JSON")
+        raise HTTPException(400, "content 无效 JSON") from None
     if "domain" not in rule:
         rule["domain"] = dom
     from strategy_forge.core.config import config
@@ -813,10 +812,8 @@ async def stream_deduction(session_id: str, request: Request):
         ev.clear()
 
         while True:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(ev.wait(), timeout=5.0)
-            except TimeoutError:
-                pass
             ev.clear()
 
             # 修复（P2）：会话在推演中被删除时立即退出——旧版 `if session and ...`
@@ -828,7 +825,7 @@ async def stream_deduction(session_id: str, request: Request):
 
             # ── push new log entries ──
             logs = engine.get_logs(session_id, limit=0)
-            new_logs = [l for l in logs if l.get("id", 0) > last_log_id]
+            new_logs = [entry for entry in logs if entry.get("id", 0) > last_log_id]
             for log_entry in new_logs:
                 lid = log_entry.get("id", 0)
                 last_log_id = max(last_log_id, lid)

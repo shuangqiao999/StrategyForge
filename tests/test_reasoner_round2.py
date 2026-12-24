@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """第二轮审计修复回归测试（strategic_reasoner / narrative_sorter / llm_client / rule_templates）。
 
 全部离线可跑（-m "not llm" 基线内）：不依赖真实 LLM，chat_fn/client 均为桩。
@@ -11,7 +10,6 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-
 
 # ══════════════════════════════════════════════════════════════════════════
 # 1. strategic_reasoner：中文关键词提取（不依赖 LLM，直测函数）
@@ -28,7 +26,7 @@ def test_match_keywords_chinese_extraction():
     # 语义关键词应在列（jieba 切分 + cut_for_search 子词）
     assert any(k in ("粮食", "粮食安全", "安全", "能源") for k in kws), f"关键词缺失: {kws}"
     # 旧版行为对照：整句 split 后只有一个元素（永远无法命中候选内容）
-    assert len("必须优先保障粮食安全和能源供应通道".split()) == 1
+    assert len(["必须优先保障粮食安全和能源供应通道"]) == 1
 
 
 def test_match_keywords_edge_cases():
@@ -344,7 +342,7 @@ def test_extract_content_list_blocks():
 
 def test_extract_content_missing_choices_raises_with_snippet():
     """网关 200+error 体 → 带响应片段的明确异常，不再裸 KeyError。"""
-    from strategy_forge.core.llm_client import _extract_content, LLMResponseError
+    from strategy_forge.core.llm_client import LLMResponseError, _extract_content
 
     data = {"error": {"message": "gateway exploded upstream"}}
     with pytest.raises(LLMResponseError) as ei:
@@ -353,7 +351,7 @@ def test_extract_content_missing_choices_raises_with_snippet():
 
 
 def test_extract_content_missing_message_raises():
-    from strategy_forge.core.llm_client import _extract_content, LLMResponseError
+    from strategy_forge.core.llm_client import LLMResponseError, _extract_content
 
     with pytest.raises(LLMResponseError):
         _extract_content({"choices": [{}]})

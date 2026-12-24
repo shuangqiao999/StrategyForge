@@ -11,10 +11,8 @@ Requires:
 """
 from __future__ import annotations
 
-import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 import requests
@@ -153,7 +151,7 @@ class TestPipeline:
         s = requests.get(f"{API_BASE}/session/{_sid}").json()
         status = s["status"]
         print(f"    Done: {s['entity_count']} entities, {s['agent_count']} agents, {s['current_round']} rounds, status={status}")
-        assert status in ("complete", "failed"), f"Still running after 10min"
+        assert status in ("complete", "failed"), "Still running after 10min"
         # Don't assert complete — report/graph tests will verify data
 
     def test_08_graph(self):
@@ -180,7 +178,7 @@ class TestPipeline:
         r = requests.get(f"{API_BASE}/session/{_sid}/logs")
         logs = r.json()
         assert len(logs) >= 5
-        phases = {l["phase"] for l in logs}
+        phases = {entry["phase"] for entry in logs}
         for p in ("ontology", "graph", "agents", "simulation", "report"):
             assert p in phases, f"Missing phase: {p}"
         print(f"    {len(logs)} log entries, phases: {sorted(phases)}")

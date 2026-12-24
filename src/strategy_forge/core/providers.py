@@ -219,19 +219,22 @@ class ProviderRegistry:
 
     @property
     def embedding_api_base(self) -> str:
-        r = self.resolve_for_embedding(); return r.get("api_base", "")
+        r = self.resolve_for_embedding()
+        return r.get("api_base", "")
     @embedding_api_base.setter
     def embedding_api_base(self, v: str) -> None: self._data["embed_base_url"] = v
 
     @property
     def embedding_api_key(self) -> str:
-        r = self.resolve_for_embedding(); return r.get("api_key", "")
+        r = self.resolve_for_embedding()
+        return r.get("api_key", "")
     @embedding_api_key.setter
     def embedding_api_key(self, v: str) -> None: self._data["embed_api_key"] = v
 
     @property
     def embedding_model_name(self) -> str:
-        r = self.resolve_for_embedding(); return r.get("model_name", "")
+        r = self.resolve_for_embedding()
+        return r.get("model_name", "")
     @embedding_model_name.setter
     def embedding_model_name(self, v: str) -> None: self._data["embedding_model_name"] = v
 
@@ -338,8 +341,8 @@ class ProviderRegistry:
         """SSRF 基础防护：拒绝非 http(s) 协议与云 metadata 地址（169.254.0.0/16 等）。
         本机/LAN 地址（LM Studio、vLLM 局域网部署）属合法用途，予以放行。
         返回错误消息；None 表示通过。"""
-        from urllib.parse import urlparse
         import ipaddress
+        from urllib.parse import urlparse
         try:
             p = urlparse(base_url)
         except ValueError:
@@ -361,11 +364,14 @@ class ProviderRegistry:
 
     @staticmethod
     async def list_models(base_url: str, api_key: str) -> dict:
-        if not base_url: return {"error": "未配置 API 地址", "models": []}
+        if not base_url:
+            return {"error": "未配置 API 地址", "models": []}
         guard_err = ProviderRegistry._guard_base_url(base_url)
-        if guard_err: return {"error": guard_err, "models": []}
+        if guard_err:
+            return {"error": guard_err, "models": []}
         headers: dict[str, str] = {}
-        if api_key: headers["Authorization"] = f"Bearer {api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         try:
             async with httpx.AsyncClient(timeout=30.0) as c:
                 r = await c.get(f"{base_url.rstrip('/')}/models", headers=headers)
@@ -376,11 +382,14 @@ class ProviderRegistry:
 
     @staticmethod
     async def test_connection(base_url: str, api_key: str) -> dict:
-        if not base_url: return {"ok": False, "status": 0, "error": "未配置 API 地址"}
+        if not base_url:
+            return {"ok": False, "status": 0, "error": "未配置 API 地址"}
         guard_err = ProviderRegistry._guard_base_url(base_url)
-        if guard_err: return {"ok": False, "status": 0, "error": guard_err}
+        if guard_err:
+            return {"ok": False, "status": 0, "error": guard_err}
         headers: dict[str, str] = {}
-        if api_key: headers["Authorization"] = f"Bearer {api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         try:
             async with httpx.AsyncClient(timeout=10.0) as c:
                 r = await c.get(f"{base_url.rstrip('/')}/models", headers=headers)
@@ -399,10 +408,14 @@ class ProviderRegistry:
 
 def _friendly(e: Exception) -> str:
     m = str(e).lower()
-    if "connect" in m or "refused" in m: return "无法连接服务商，请检查地址"
-    if "401" in m: return "API Key无效"
-    if "404" in m: return "不支持模型列表查询，请手动输入"
-    if "timeout" in m: return "请求超时"
+    if "connect" in m or "refused" in m:
+        return "无法连接服务商，请检查地址"
+    if "401" in m:
+        return "API Key无效"
+    if "404" in m:
+        return "不支持模型列表查询，请手动输入"
+    if "timeout" in m:
+        return "请求超时"
     return str(e)[:150]
 
 def _mask_key(k: str) -> str:

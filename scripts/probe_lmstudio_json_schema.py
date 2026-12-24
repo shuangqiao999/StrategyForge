@@ -6,6 +6,7 @@ httpx.get + exit(1) 会中断 pytest 收集（P0-6），移至 scripts/。
 用法: python scripts/probe_lmstudio_json_schema.py
 """
 import json
+
 import httpx
 
 LMSTUDIO_URL = "http://127.0.0.1:1234/v1/chat/completions"
@@ -128,7 +129,7 @@ try:
                 print("  ⚠️ schema 未强制约束，LLM 仍输出了额外字段")
             else:
                 print("  ✅ strict schema 生效，额外字段被禁止")
-        except:
+        except Exception:
             print(f"  输出: {content[:200]}")
     else:
         error = r.json().get("error", {}).get("message", "") if r.text else ""

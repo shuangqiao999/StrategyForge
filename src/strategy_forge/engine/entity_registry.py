@@ -98,7 +98,7 @@ def _load_alias_json() -> dict:
             if env_dir:
                 path = Path(env_dir) / "entity_alias.json"
         if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return _json.load(f)
     except Exception as e:
         logger.warning("[EntityRegistry] 加载 entity_alias.json 失败: %s", e)
@@ -199,7 +199,7 @@ class EntityRegistry:
              if e.tier in (1, 2) and e.decision == "KEEP"],
             key=lambda e: -e.freq)
 
-    def _mark_discard(self, entity: "RegisteredEntity", reason: str) -> bool:
+    def _mark_discard(self, entity: RegisteredEntity, reason: str) -> bool:
         """统一弃用：置 DISCARD/tier=3 并回写 tier 计数（Layer3 降级后 tier1/tier2 列表同步）。"""
         if entity.decision == "DISCARD":
             return False
@@ -250,12 +250,17 @@ def _extract_balanced(text: str, opener: str, closer: str) -> str | None:
     for i in range(start, len(text)):
         ch = text[i]
         if in_str:
-            if esc: esc = False
-            elif ch == "\\": esc = True
-            elif ch == '"': in_str = False
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
             continue
-        if ch == '"': in_str = True
-        elif ch == opener: depth += 1
+        if ch == '"':
+            in_str = True
+        elif ch == opener:
+            depth += 1
         elif ch == closer:
             depth -= 1
             if depth == 0:
@@ -1116,9 +1121,7 @@ def _is_fallback_dept_name(name: str) -> bool:
         return False
     if any(n.endswith(s) for s in _FALLBACK_DEPT_SUFFIXES):
         return True
-    if n.endswith("司"):
-        return True
-    return False
+    return bool(n.endswith("司"))
 
 
 def _fallback_classify(
@@ -1171,7 +1174,7 @@ def _fallback_classify(
         elif e.freq >= 8:
             e.decision = "KEEP"
             e.tier = 2
-            e.reason = f"兜底(高频≥8)"
+            e.reason = "兜底(高频≥8)"
             registry.kept += 1
             registry.tier2_count += 1
         else:
@@ -1201,7 +1204,7 @@ def _layer3_cache_key(registry: EntityRegistry, domain: str = "", source: str = 
         parts.append(f"{e.name}|{e.type}|{e.freq}")
     raw = ";".join(parts)
     src_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12] if source else ""
-    return hashlib.md5(f"{domain}|{src_hash}|{raw}".encode("utf-8")).hexdigest()
+    return hashlib.md5(f"{domain}|{src_hash}|{raw}".encode()).hexdigest()
 
 
 def _load_alias_dict(domain: str) -> dict[str, set[str]]:
@@ -1217,7 +1220,7 @@ def _load_alias_dict(domain: str) -> dict[str, set[str]]:
                 path = Path(env_dir) / "entity_alias.json"
         if not path.exists():
             return {}
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = _json.load(f)
     except Exception:
         return {}
@@ -1299,7 +1302,7 @@ def _load_layer3_config(domain: str) -> dict:
 
     for path in config_paths:
         if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 if isinstance(data, dict):
                     domain_cfg = data.get(domain, {})
@@ -1969,12 +1972,12 @@ async def build_registry(
     # P1-3: Layer1 结果缓存 (domain加入cache key防止跨域误复用)
     l1_cache_enabled = bool(l3cfg.get("l1_cache_enabled", True))
     if l1_cache_enabled and source_material:
-        l1_key = hashlib.md5(f"{source_material}|{domain}".encode("utf-8")).hexdigest()
+        l1_key = hashlib.md5(f"{source_material}|{domain}".encode()).hexdigest()
         cached_l1 = _layer1_normalize_cache.get(l1_key)
         if cached_l1:
             normalized = list(cached_l1)  # type: list[dict]
             if log_fn:
-                log_fn("agents", f"Layer1 缓存命中: 跳过归一化")
+                log_fn("agents", "Layer1 缓存命中: 跳过归一化")
 
     if use_llm and normalized is None:
         try:
@@ -1988,7 +1991,7 @@ async def build_registry(
                 )
             # 写 L1 缓存
             if l1_cache_enabled and source_material and normalized:
-                l1_key = hashlib.md5(f"{source_material}|{domain}".encode("utf-8")).hexdigest()
+                l1_key = hashlib.md5(f"{source_material}|{domain}".encode()).hexdigest()
                 _layer1_normalize_cache.set(l1_key, normalized)
         except Exception as e:
             logger.warning("[Layer1] 归一化失败: %s, 回退到去重", e)
@@ -2329,7 +2332,8 @@ async def _layer1_shard_pipeline(
 
 # ── 调试入口 ──
 if __name__ == "__main__":
-    import sys, os, asyncio
+    import asyncio
+    import sys
     from pathlib import Path
     if len(sys.argv) < 2:
         print("用法: python -m strategy_forge.engine.entity_registry <session_db> <graph_dir>")

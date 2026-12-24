@@ -3,7 +3,14 @@
 用法: python tests/test_full_pipeline.py
 环境要求: LM Studio 运行中 (127.0.0.1:1234), gemma-4-12b / qwen3.5-9b
 """
-import sys, os, asyncio, time, uuid, shutil, json, re
+import asyncio
+import json
+import os
+import re
+import shutil
+import sys
+import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
@@ -34,14 +41,15 @@ async def main():
     os.makedirs(tmp, exist_ok=True)
 
     print("=" * 70)
-    print(f"  StrategyForge 全流程测试")
+    print("  StrategyForge 全流程测试")
     print(f"  Model: {registry.llm_model}")
     print(f"  Embed: {registry.embedding_model_name}")
     print(f"  Concurrency: {registry.max_concurrent}")
     print(f"  Session: {sid}")
     print("=" * 70)
 
-    source = open(SOURCE, encoding="utf-8").read()
+    with open(SOURCE, encoding="utf-8") as f:
+        source = f.read()
     print(f"\n  源文本: {len(source):,} chars ({len(source.encode('utf-8'))} bytes)")
 
     session = DeductionSession(
@@ -85,7 +93,7 @@ async def main():
 
     # ── 从日志提取各阶段耗时 ──
     phase_times: dict[str, float] = {}
-    for elapsed, phase, msg in log_lines:
+    for _elapsed, phase, msg in log_lines:
         if phase == "orchestrator" and "耗时" in msg:
             m = re.match(r"阶段 (\w+) 耗时 ([\d.]+)s", msg)
             if m:
@@ -120,25 +128,24 @@ async def main():
                     key_events["sorter_roles"] = int(m.group(1))
             if "pool=0 实体" in msg:
                 key_events["entity_drive_zero"] = True
-        if phase == "agents":
-            if "智能体工厂完成" in msg:
-                m = re.search(r"(\d+) 个", msg)
-                if m and int(m.group(1)) > 0:
-                    key_events["agents_gen_ok"] = True
-        if phase == "simulation":
-            if "个动作" in msg and "0 个" not in msg:
-                key_events["sim_has_actions"] = True
+        if phase == "agents" and "智能体工厂完成" in msg:
+            m = re.search(r"(\d+) 个", msg)
+            if m and int(m.group(1)) > 0:
+                key_events["agents_gen_ok"] = True
+        if phase == "simulation" and "个动作" in msg and "0 个" not in msg:
+            key_events["sim_has_actions"] = True
 
     # ── 日志证据 ──
     print("\n" + "=" * 70)
     print("  日志关键事件")
     print("=" * 70)
     for _, phase, msg in log_lines:
-        if phase in ("graph", "agents", "simulation", "report"):
-            if any(kw in msg for kw in ("故事编辑", "实体驱动", "pool=", "智能体工厂完成",
-                                         "情报过滤", "频率兜底", "类型过滤", "模拟完成",
-                                         "报告生成完成", "失败", "崩溃", "error")):
-                print(f"    {msg}")
+        if phase in ("graph", "agents", "simulation", "report") and any(
+            kw in msg for kw in ("故事编辑", "实体驱动", "pool=", "智能体工厂完成",
+                                 "情报过滤", "频率兜底", "类型过滤", "模拟完成",
+                                 "报告生成完成", "失败", "崩溃", "error")
+        ):
+            print(f"    {msg}")
 
     # ── 检查点 ──
     issues = []
@@ -166,13 +173,13 @@ async def main():
             print(f"  [OK] 实体驱动返回空但分块顺带补救 → {g_entities} 实体 (正常)")
         else:
             issues.append("实体驱动+分块顺带均 0 → prompt 问题或 LM Studio 不可用")
-            print(f"  [FAIL] 实体驱动 0 + 分块顺带 0")
+            print("  [FAIL] 实体驱动 0 + 分块顺带 0")
 
     # 3. 叙事 sorter
     if key_events["sorter_ran"]:
         print(f"  [OK] 叙事 sorter: {key_events['sorter_roles']} 角色 + {g_entities - key_events['sorter_roles']} 背景")
     else:
-        print(f"  [WARN] 叙事 sorter 无输出 → intel_list 为空, 退化为类型过滤")
+        print("  [WARN] 叙事 sorter 无输出 → intel_list 为空, 退化为类型过滤")
         # 这不一定是 bug——gemma 可能不兼容 sorter prompt
 
     # 4. 智能体
@@ -214,7 +221,7 @@ async def main():
         print(f"  [INFO] Token: {total_tokens:,}")
 
     # ── 耗时汇总 ──
-    print(f"\n  各阶段耗时:")
+    print("\n  各阶段耗时:")
     for pn in ("ontology", "quantify", "graph", "agents", "simulation", "report"):
         t = phase_times.get(pn)
         if t is not None:

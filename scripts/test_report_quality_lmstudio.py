@@ -12,7 +12,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -21,19 +25,23 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
 from strategy_forge.engine.reporter import _build_quantified_summary, _level_label, _trend_label
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d="") -> None:
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 # ── Test 1: _build_quantified_summary ──
@@ -128,11 +136,9 @@ async def test_full_report():
     print(f"  总耗时: {total_time:.1f}s ({total_time/5:.1f}s/轮)")
 
     # Now generate report using the reporter directly
-    from strategy_forge.engine.reporter import generate_report
-    rounds_list = [result]  # We only have last round; that's fine for testing
-
     # Build a simple mock session
-    from strategy_forge.engine.models import DeductionSession, SessionStatus, DeductionPhase
+    from strategy_forge.engine.models import DeductionPhase, DeductionSession, SessionStatus
+    from strategy_forge.engine.reporter import generate_report
     mock_session = DeductionSession(
         id="test-session",
         title="大国博弈推演测试",
@@ -197,7 +203,7 @@ async def test_full_report():
     check("有结论", bool(report.conclusion), f"length={len(report.conclusion)}")
 
     # Print excerpts
-    print(f"\n  ── 报告摘要（前300字）──")
+    print("\n  ── 报告摘要（前300字）──")
     print(f"  {summary[:300]}...")
     print(f"\n  ── 风险预警（{risk_count}条）──")
     for r in report.risk_alerts[:3]:
@@ -205,7 +211,7 @@ async def test_full_report():
     print(f"\n  ── 策略建议（{rec_count}条）──")
     for r in report.recommendations[:3]:
         print(f"  • {r[:120]}")
-    print(f"\n  ── 结论 ──")
+    print("\n  ── 结论 ──")
     print(f"  {report.conclusion[:200]}...")
 
 
@@ -234,7 +240,7 @@ async def main():
         print(f"\n  LM Studio 连接: {base} | 模型: {model}")
     except Exception as e:
         print(f"\n  ⚠ LM Studio 连接失败: {e}")
-        print(f"  跳过 LLM 相关测试")
+        print("  跳过 LLM 相关测试")
         print(f"\n{'=' * 65}")
         print(f"  结果: {PASS} 通过 / {FAIL} 失败 ({PASS + FAIL} 项) [LLM skip]")
         print("=" * 65)

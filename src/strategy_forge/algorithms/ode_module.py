@@ -34,16 +34,16 @@ def _decay(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
 
 def _logistic(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
     """Logistic growth w/ configurable carrying capacity: dy/dt = rate*y*(1-y/K)
-    
+
     Reads K from ctx['_carrying_capacity'] or defaults to ctx['_metric_range_hi'].
     Falls back to 100.0 as absolute default.
     """
-    K = float(ctx.get("_carrying_capacity",
+    k = float(ctx.get("_carrying_capacity",
               ctx.get("_metric_range_hi", 100.0)))
-    if K <= 0:
-        K = 100.0
+    if k <= 0:
+        k = 100.0
     rate = float(ctx.get("_logistic_rate", 0.03))
-    return rate * values * (1.0 - values / K)
+    return rate * values * (1.0 - values / k)
 
 
 def _fatigue_recovery(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
@@ -54,11 +54,11 @@ def _fatigue_recovery(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndar
     Rate configurable via ctx['_fatigue_rate']; K via ctx['_carrying_capacity'];
     floor via ctx['_fatigue_floor']."""
     rate = float(ctx.get("_fatigue_rate", 0.05))
-    K = float(ctx.get("_carrying_capacity", 100.0))
+    k = float(ctx.get("_carrying_capacity", 100.0))
     floor = float(ctx.get("_fatigue_floor", 0.15))
     dy = np.zeros_like(values)
     mask = values > 0
-    taper = np.maximum(floor, 1.0 - values[mask] / K) if K > 0 else np.ones_like(values[mask])
+    taper = np.maximum(floor, 1.0 - values[mask] / k) if k > 0 else np.ones_like(values[mask])
     dy[mask] = -rate * np.sqrt(values[mask]) * taper
     return dy
 
@@ -99,24 +99,24 @@ def _resource_depletion(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.nd
 
 def _competitive_logistic(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
     """Tech/talent competition: logistic growth + diffusion + crowding.
-    
+
     - Leaders (>group_mean) lose advantage through knowledge spillover
     - Laggards (<group_mean) gain from absorption of frontier tech
     - Crowding effect prevents all entities converging to 100
     - Supports _competition_groups: int array (n,) partitioning entities into
       independent competition pools. When absent, all entities compete in one global pool.
     """
-    K = float(ctx.get("_carrying_capacity", 100))
+    k = float(ctx.get("_carrying_capacity", 100))
     rate = float(ctx.get("_logistic_rate", 0.06))
     diffusion_rate = float(ctx.get("_diffusion_rate", 0.015))
     comp = float(ctx.get("_competition_factor", 0.3))
-    groups = ctx.get("_competition_groups", None)
+    groups = ctx.get("_competition_groups")
 
     if groups is None:
         global_mean = float(ctx.get("_global_mean", np.mean(values)))
-        growth = rate * values * (1.0 - values / K)
+        growth = rate * values * (1.0 - values / k)
         diffusion = diffusion_rate * (global_mean - values)
-        crowding = comp * values * np.abs(values - global_mean) / K
+        crowding = comp * values * np.abs(values - global_mean) / k
         return growth + diffusion - crowding
 
     result = np.zeros_like(values)
@@ -125,18 +125,18 @@ def _competitive_logistic(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.
         gv = values[mask]
         if len(gv) == 0:
             continue
-        gK = float(ctx.get("_carrying_capacity", K))
+        gk = float(ctx.get("_carrying_capacity", k))
         actual_mean = np.mean(gv)
-        growth = rate * gv * (1.0 - gv / gK)
+        growth = rate * gv * (1.0 - gv / gk)
         diffusion = diffusion_rate * (actual_mean - gv)
-        crowding = comp * gv * np.abs(gv - actual_mean) / gK
+        crowding = comp * gv * np.abs(gv - actual_mean) / gk
         result[mask] = growth + diffusion - crowding
     return result
 
 
 def _cash_flow_dynamics(values: np.ndarray, ctx: dict[str, np.ndarray]) -> np.ndarray:
     """Cash flow with base recovery + scale protection from supply chain & tech + R&D monetization.
-    
+
     _rnd_monetization models the revenue feedback from high R&D (licensing, tech premiums).
     Defaults to 0 for backward compatibility."""
     rate = float(ctx.get("_decay_rate", 0.01))

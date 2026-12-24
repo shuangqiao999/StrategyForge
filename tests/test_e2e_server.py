@@ -1,5 +1,9 @@
 """E2E test via run.py server + LM Studio. 10 rounds, 维东国之变."""
-import subprocess, time, requests, sys, os
+import subprocess
+import sys
+import time
+
+import requests
 
 # 手动 E2E 脚本：需要 run.py 服务器 + LM Studio + 本地素材，不属于 pytest
 # 离线基线。直接 `python tests/test_e2e_server.py` 运行；pytest 收集时模块级
@@ -16,8 +20,10 @@ proc = subprocess.Popen([sys.executable, "run.py", "--port", "8000"],
 time.sleep(12)
 
 try:
-    r = requests.get(f"{API}/domains", timeout=5); r.raise_for_status()
-    source = open(TEXT, encoding="utf-8").read()
+    r = requests.get(f"{API}/domains", timeout=5)
+    r.raise_for_status()
+    with open(TEXT, encoding="utf-8") as f:
+        source = f.read()
     t0 = time.time()
     r = requests.post(f"{API}/session", json={"title":"test","source_material":source,"config":{"domain":"narrative","total_rounds":10}})
     sid = r.json()["id"]
@@ -32,13 +38,16 @@ try:
         if cr != last_round:
             print(f"  R{cr}/10  status={st}  t={time.time()-t0:.0f}s", flush=True)
             last_round = cr
-        if st in ("complete", "failed", "paused"): break
+        if st in ("complete", "failed", "paused"):
+            break
     elapsed = time.time() - t0
     s = requests.get(f"{API}/session/{sid}").json()
     print(f"\nStatus={s['status']} rounds={s['current_round']}/{s['total_rounds']} agents={s.get('agent_count',0)} time={elapsed:.0f}s")
-    if s.get("error"): print(f"Error: {s['error'][:200]}")
+    if s.get("error"):
+        print(f"Error: {s['error'][:200]}")
     t = requests.get(f"{API}/session/{sid}/tokens").json().get("stats",{})
     print(f"Tokens: {t.get('total_tokens',0)}")
     print("PASS" if s['status']=='complete' else "NOTE: not complete")
 finally:
-    proc.terminate(); proc.wait()
+    proc.terminate()
+    proc.wait()

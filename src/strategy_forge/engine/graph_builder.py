@@ -1,4 +1,4 @@
-﻿"""Phase 2: GraphRAG — entity-driven extraction with hybrid retrieval.
+"""Phase 2: GraphRAG — entity-driven extraction with hybrid retrieval.
 
 Supports two modes:
   - With preprocessor: high-freq entities → LanceDB retrieval → targeted LLM extract

@@ -10,7 +10,10 @@
 用法（项目根目录）：
     python scripts/test_engine_config.py
 """
-import sys, os, tempfile, shutil
+import os
+import shutil
+import sys
+import tempfile
 
 _script_dir = os.path.dirname(os.path.abspath(__file__))
 # 隔离数据目录到临时目录：避免测试写入仓库 data/（FORGE_DATA_DIR 须在导入
@@ -23,16 +26,21 @@ PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  OK {n} {d}")
-    else: FAIL += 1; print(f"  FAIL {n} {d}")
+    if c:
+        PASS += 1
+        print(f"  OK {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  FAIL {n} {d}")
 
 
 def test_engine_config_api():
     banner("Test 1: GET /engine 返回完整性")
 
-    from fastapi.testclient import TestClient
-    from strategy_forge.api.config_routes import router
     from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from strategy_forge.api.config_routes import router
     app = FastAPI()
     app.include_router(router)
     client = TestClient(app)
@@ -113,9 +121,10 @@ def test_engine_config_api():
 def test_bool_serialization():
     banner("Test 2: Bool 配置项序列化验证")
 
-    from fastapi.testclient import TestClient
-    from strategy_forge.api.config_routes import router
     from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from strategy_forge.api.config_routes import router
     app = FastAPI()
     app.include_router(router)
     client = TestClient(app)

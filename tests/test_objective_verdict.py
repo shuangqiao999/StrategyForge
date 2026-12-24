@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """E6 回归测试：客观裁决注入（compute_objective_verdict + prompt 占位符）。
 
 背景：judge() 此前唯一调用方是优化器，主报告的 LLM 胜负结论与阈值判定

@@ -7,6 +7,7 @@ Results are merged and returned as a single intel_list-compatible structure.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -131,9 +132,9 @@ async def sort_narrative_entities(
                 samples.append(f"[文本样本·第{idx+1}/{n}块]\n{chunks[idx][:1200]}")
         text_overview = "\n\n---\n\n".join(samples)
     elif len(source) > max_source_chars:
-        L = len(source)
-        samples = [source[:3000], source[L//4: L//4+3000],
-                   source[L//2: L//2+3000], source[3*L//4: 3*L//4+3000]]
+        src_len = len(source)
+        samples = [source[:3000], source[src_len//4: src_len//4+3000],
+                   source[src_len//2: src_len//2+3000], source[3*src_len//4: 3*src_len//4+3000]]
         text_overview = "\n\n---\n\n".join(f"[位置{i}]\n{s}" for i, s in enumerate(samples))
     else:
         text_overview = source[:max_source_chars]
@@ -149,16 +150,15 @@ async def sort_narrative_entities(
 
     from strategy_forge.core.config import config
     from strategy_forge.core.llm_client import Message
-    from ._utils import extract_text as _extract_text, parse_json as _parse_json
-    from strategy_forge.core.providers import registry as _reg
+
+    from ._utils import extract_text as _extract_text
+    from ._utils import parse_json as _parse_json
 
     def _warn(msg: str) -> None:
         """优先经调用方 log_fn 告警（前端可见），未提供时退回 logger。"""
         if log_fn is not None:
-            try:
+            with contextlib.suppress(Exception):
                 log_fn("graph", msg)
-            except Exception:
-                pass
         logger.warning("[NarrativeSorter] %s", msg)
 
     async def _sort_one_batch(batch_names: list[str]) -> list[dict[str, Any]]:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """P2 回归测试：_intel_exposed 内部标记泄漏 + history 语义统一。
 
 背景（审计）：intel_gather 的 target_effects 含 `_intel_exposed` 标记（交互层

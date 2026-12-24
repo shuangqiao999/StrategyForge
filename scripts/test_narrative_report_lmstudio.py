@@ -9,24 +9,32 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, re
+import asyncio
+import os
+import re
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script = os.path.dirname(os.path.abspath(__file__))
 os.environ["FORGE_DATA_DIR"] = os.path.join(_script, "..", "data")
 sys.path.insert(0, os.path.join(_script, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 # ── Test 1: Run 5-round simulation ──
@@ -66,9 +74,11 @@ async def test_run_simulation():
         check(f"第{rnd}轮完成", len(result.actions) > 0)
 
     # Generate report via LLM
-    from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient, Message
-    from strategy_forge.engine.reporter import _REPORT_PROMPT, _build_quantified_summary
     from string import Template
+
+    from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+    from strategy_forge.core.llm_client import Message
+    from strategy_forge.engine.reporter import _REPORT_PROMPT, _build_quantified_summary
 
     qctx = _build_quantified_summary([], states)
     client = LLMClient()
@@ -85,7 +95,7 @@ async def test_run_simulation():
         causal_attribution="（无确定性因果数据）",
     )
 
-    print(f"\n  生成报告...")
+    print("\n  生成报告...")
     t0 = time.time()
     try:
         resp = await client.chat([Message(role="user", content=prompt)],
@@ -106,7 +116,8 @@ async def test_run_simulation():
             try:
                 data = _json.loads(m.group(0))
                 break
-            except: pass
+            except Exception:
+                pass
     if not data:
         data = {}
 
@@ -130,8 +141,8 @@ def test_narrative_quality(report_data, states, events, re_engine):
     print(f"\n  ─── 叙事报告全文 ({len(narrative)}字) ───")
     print(f"  {narrative[:2000]}")
     if len(narrative) > 2000:
-        print(f"  ... (截断显示)")
-    print(f"  ───")
+        print("  ... (截断显示)")
+    print("  ───")
 
     # Quality checks
     check("字数在合理范围(200-3000字)", 200 <= len(narrative) <= 4000,

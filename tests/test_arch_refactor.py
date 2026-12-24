@@ -9,7 +9,13 @@
 
 用法: python tests/test_arch_refactor.py
 """
-import sys, os, asyncio, time, uuid, json, shutil
+import asyncio
+import contextlib
+import os
+import shutil
+import sys
+import time
+import uuid
 
 # 手动 E2E 脚本：需要 LM Studio + 本地素材（E:\...\大国博弈.txt），且模块级
 # 会改环境变量/全局 registry 配置（P0-6）。直接 `python tests/...` 运行；
@@ -32,13 +38,13 @@ registry._data["embed_provider"] = "lmstudio"
 registry._data["embedding_model_name"] = "text-embedding-embeddinggemma-300m-qat"
 registry._data["max_concurrent"] = "2"
 
-from strategy_forge.engine.models import DeductionSession
-from strategy_forge.engine.orchestrator import DeductionOrchestrator
 # 修复（P0-6）：_classify_one 已在 18e8042 架构重构中删除（旧代码规则分类被
 # Layer1/Layer2/Layer3 体系取代），死导入会导致脚本模式 ImportError。
 # 原离线分类单测 test_classification_logic 随之移除；针对新分类体系的回归
 # 测试重建列入后续批次。
 from strategy_forge.engine.entity_registry import build_registry
+from strategy_forge.engine.models import DeductionSession
+from strategy_forge.engine.orchestrator import DeductionOrchestrator
 from strategy_forge.storage.graph_store import DeductionGraphStore
 from strategy_forge.storage.session_store import SessionStore
 
@@ -59,7 +65,8 @@ async def test_full_pipeline(rounds=3):
     print(f"  Session: {sid}")
     print("=" * 60)
 
-    source = open(SOURCE, encoding="utf-8").read()
+    with open(SOURCE, encoding="utf-8") as f:
+        source = f.read()
     print(f"\n  种子材料: {len(source):,} chars")
 
     session = DeductionSession(id=sid, title="架构重构测试", source_material=source, total_rounds=rounds)
@@ -120,17 +127,17 @@ async def test_full_pipeline(rounds=3):
     print(f"  {'OK' if checks[-1][1] else 'XX'} agent数量(<100): {checks[-1][2]}")
 
     # 5. 代码规则过滤日志
-    has_filter_log = any("代码规则过滤" in l for l in log_lines)
+    has_filter_log = any("代码规则过滤" in line for line in log_lines)
     checks.append(("代码规则日志", has_filter_log, "OK" if has_filter_log else "未找到"))
     print(f"  {'OK' if checks[-1][1] else 'XX'} 代码规则日志: {checks[-1][2]}")
 
     # 6. 注册中心日志
-    has_registry_log = any("注册中心" in l for l in log_lines)
+    has_registry_log = any("注册中心" in line for line in log_lines)
     checks.append(("注册中心日志", has_registry_log, "OK" if has_registry_log else "未找到"))
     print(f"  {'OK' if checks[-1][1] else 'XX'} 注册中心日志: {checks[-1][2]}")
 
     # 7. 没有 sorter active/passive 旧日志
-    has_old_sorter_log = any("核心博弈者" in l for l in log_lines)
+    has_old_sorter_log = any("核心博弈者" in line for line in log_lines)
     checks.append(("无旧sorter日志", not has_old_sorter_log, "OK" if not has_old_sorter_log else "仍有旧格式"))
     print(f"  {'OK' if checks[-1][1] else 'XX'} 无旧sorter日志: {checks[-1][2]}")
 
@@ -166,7 +173,8 @@ async def test_determinism():
     print("  确定性测试：两次运行 agent 列表对比")
     print("=" * 60)
 
-    source = open(SOURCE, encoding="utf-8").read()
+    with open(SOURCE, encoding="utf-8") as f:
+        source = f.read()
 
     agents_list = []
     for i, sid in enumerate([sid1, sid2]):
@@ -179,10 +187,8 @@ async def test_determinism():
         store.create(sid, f"确定性测试{i+1}", source, {"domain": "narrative", "total_rounds": 1})
 
         orch = DeductionOrchestrator(session=session, graph=graph, session_store=store)
-        try:
+        with contextlib.suppress(Exception):
             await orch.run()
-        except Exception:
-            pass
 
         ent_registry = build_registry(graph)
         agents = sorted(e.name for e in ent_registry.get_kept())
@@ -199,7 +205,7 @@ async def test_determinism():
             shutil.rmtree(tmp, ignore_errors=True)
             return True
         else:
-            print(f"\n  WARN 两次均为 0 agents（推演未生成实体，LM Studio 可能未连接）")
+            print("\n  WARN 两次均为 0 agents（推演未生成实体，LM Studio 可能未连接）")
             shutil.rmtree(tmp, ignore_errors=True)
             return False
     else:

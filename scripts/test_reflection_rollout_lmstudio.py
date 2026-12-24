@@ -10,7 +10,11 @@
 """
 from __future__ import annotations
 
-import asyncio, os, sys, time, json
+import asyncio
+import json
+import os
+import sys
+import time
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 _script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -19,17 +23,21 @@ os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
 sys.path.insert(0, os.path.join(_script_dir, "..", "src"))
 
-from strategy_forge.engine.rule_engine import RuleEngine
-from strategy_forge.engine.models import DeductionAgentProfile, EntityState
-from strategy_forge.engine.simulator import SimulationEngine
 from strategy_forge.algorithms.module_utils import build_module_chain
+from strategy_forge.engine.models import DeductionAgentProfile, EntityState
+from strategy_forge.engine.rule_engine import RuleEngine
+from strategy_forge.engine.simulator import SimulationEngine
 
 PASS = FAIL = 0
 def banner(t): print(f"\n{'='*65}\n  {t}\n{'='*65}")
 def check(n, c, d=""):
     global PASS, FAIL
-    if c: PASS += 1; print(f"  \u2713 {n} {d}")
-    else: FAIL += 1; print(f"  \u2717 {n} FAILED {d}")
+    if c:
+        PASS += 1
+        print(f"  \u2713 {n} {d}")
+    else:
+        FAIL += 1
+        print(f"  \u2717 {n} FAILED {d}")
 
 
 async def test_full_pipeline():
@@ -86,7 +94,7 @@ async def test_full_pipeline():
     print(f"\n  总耗时: {total_time:.1f}s ({total_time/8:.1f}s/轮)")
 
     # ── 验证人格动态化 ──
-    print(f"\n  ── 人格演化记录 ──")
+    print("\n  ── 人格演化记录 ──")
     for ch in all_personality_changes:
         print(f"    {ch}")
 
@@ -113,7 +121,7 @@ async def test_full_pipeline():
     check("反应规则存在", len(engine._REACTION_RULES) > 3, f"{len(engine._REACTION_RULES)} rules")
 
     # 最终态势
-    print(f"\n  ── 最终态势 ──")
+    print("\n  ── 最终态势 ──")
     for a in agents:
         st = states[a.entity_id]
         ms = ", ".join(f"{k}={v:.0f}" for k, v in sorted(st.metrics.items())[:6])

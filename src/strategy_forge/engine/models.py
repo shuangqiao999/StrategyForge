@@ -4,11 +4,11 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class DeductionPhase(str, Enum):
+class DeductionPhase(StrEnum):
     ONTOLOGY = "ontology"
     GRAPH = "graph"
     AGENTS = "agents"
@@ -18,7 +18,7 @@ class DeductionPhase(str, Enum):
     FAILED = "failed"
 
 
-class SessionStatus(str, Enum):
+class SessionStatus(StrEnum):
     CREATED = "created"
     ONTOLOGY_RUNNING = "ontology_running"
     GRAPH_RUNNING = "graph_running"
