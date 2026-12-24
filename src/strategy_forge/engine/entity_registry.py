@@ -1356,9 +1356,13 @@ def _log_variance(
         "merge_count": len(merges),
         "merge_pairs": [
             # 用归一化解析（兼容 source/target 与 keep/discard 两种 schema），
-            # 旧版只读 keep/discard → prompt schema 下恒记 "?"←"" 掩盖失效
-            (lambda k, ds, _r: f"{k}←{','.join(ds)}")(*_normalize_merge_item(m)[:2])
-            for m in merges if isinstance(m, dict)
+            # 旧版只读 keep/discard → prompt schema 下恒记 "?"←"" 掩盖失效。
+            # 注意解包完整 3 元组 (keep, discards, reason)——旧版 lambda 只传
+            # [:2] 而签名要 3 参 → merges 非空时必 TypeError 崩掉阶段3。
+            "{}←{}".format(keep, ",".join(discards))
+            for keep, discards, _reason in map(
+                _normalize_merge_item, (m for m in merges if isinstance(m, dict))
+            )
         ],
         "notes": notes,
         "domain": domain,

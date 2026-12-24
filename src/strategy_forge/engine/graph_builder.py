@@ -230,6 +230,14 @@ async def _extract_from_chunks(
     texts = [(c if isinstance(c, str) else c.content) for c in chunks]
     results = await asyncio.gather(*(_extract_one(i, t) for i, t in enumerate(texts)))
 
+    # 先聚合再写库：多块抽取对同一实体会给出多条描述，它们是互补 facet 而非
+    # 纠正。旧版逐块 upsert_entity 直接写库（后写覆盖），高频实体先出现的丰富
+    # 描述会被后一块的一句短描述覆盖（如《大国博弈》中国 12 次提及只剩最后一
+    # 句静态贸易描述），导致 L2 分级误判、人设生成单薄。现先按实体 ID 聚合
+    # 「信息量最大的描述」再统一写库，保证累积不丢信息。
+    best_entities: dict[str, dict] = {}   # ent_id → {name, type, description}
+    pending_relations: list[tuple] = []  # (sid, tid, relation, evidence)
+
     for i, (entities, relations, kind) in enumerate(results):
         if kind == "failed":
             failed_chunks += 1
@@ -241,29 +249,41 @@ async def _extract_from_chunks(
             empty_chunks += 1
             log_fn("graph", f"  块 {i+1}/{len(chunks)}: 0 实体（无博弈实体）")
             continue
-        # kind == "ok"：写库
+        # kind == "ok"：聚合实体（保留最长描述 / 非空类型），暂不写库
         for ent in entities:
             # P1-3: 写库前别名归一——同一实体的不同写法（如"华府"/"美国"）
             # 经反向索引归一到标准名，避免分裂成两个实体 ID。
             name = rev_alias.get(ent.get("entity", ""), ent.get("entity", ""))
             ent_id = _make_id(name, "")
-            graph.upsert_entity(ent_id, name, ent.get("type", ""),
-                                ent.get("description", ""))
+            desc = ent.get("description", "") or ""
+            etype = ent.get("type", "") or ""
             total_entities += 1
+            cur = best_entities.get(ent_id)
+            if cur is None:
+                best_entities[ent_id] = {"name": name, "type": etype, "description": desc}
+            else:
+                if len(desc) > len(cur["description"]):
+                    cur["description"] = desc
+                if etype and not cur["type"]:
+                    cur["type"] = etype
         for rel in relations:
             # 关系端点同样归一，防止"华府→美国"与"美国→华盛顿"端点分裂
             sname = rev_alias.get(rel.get("source", ""), rel.get("source", ""))
             tname = rev_alias.get(rel.get("target", ""), rel.get("target", ""))
-            sid = _make_id(sname, "")
-            tid = _make_id(tname, "")
-            graph.upsert_relation(sid, tid, rel.get("relation", ""),
-                                  evidence=rel.get("evidence", ""))
+            pending_relations.append((_make_id(sname, ""), _make_id(tname, ""),
+                                      rel.get("relation", ""), rel.get("evidence", "")))
             total_relations += 1
         _report = f"  块 {i+1}/{len(chunks)}: {len(entities)} 实体, {len(relations)} 关系"
         if relations:
             _sample = [r.get("relation","?") for r in relations[:5]]
             _report += f" | 关系采样: {_sample}"
         log_fn("graph", _report)
+
+    # 统一写库：先实体（upsert_relation 校验端点存在性，实体必须先注册），后关系。
+    for ent_id, info in best_entities.items():
+        graph.upsert_entity(ent_id, info["name"], info["type"], info["description"])
+    for sid, tid, rel, ev in pending_relations:
+        graph.upsert_relation(sid, tid, rel, evidence=ev)
 
     # 抽取失败显性化：有块被丢弃时 prominent 提示（旧版仅单行 warning，
     # 主内容块被丢弃时图谱残缺/过浅，管线却照常推进）

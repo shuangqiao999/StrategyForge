@@ -283,6 +283,34 @@ def test_variance_log_is_bounded_deque():
         er._layer3_variance_log.extend(saved)
 
 
+def test_log_variance_merge_pairs_survive_nonempty_merges():
+    """回归: merge_pairs 在 merges 非空时不得抛 TypeError。
+
+    旧版 lambda 签名要 3 参却只解包 [:2] → 合并非空即崩、阶段3 整体失败
+    （《大国博弈》auto 域实机运行死于此，0 智能体）。现解包完整 3 元组，
+    且兼容 prompt schema (source/target) 与旧 schema (keep/discard)。
+    """
+    import strategy_forge.engine.entity_registry as er
+
+    saved = list(er._layer3_variance_log)
+    try:
+        er._layer3_variance_log.clear()
+        merges = [
+            {"source": "华府", "target": "美国", "reason": "同一实体"},   # prompt schema
+            {"keep": "UK", "discard": ["Britain"], "reason": "同一实体"},  # 旧 schema
+            "not a dict",                                                    # 非 dict 忽略
+        ]
+        er._log_variance(10, [{"name": "X", "reason": "降级"}], merges, "note",
+                         "geo_strategy")
+        entry = er._layer3_variance_log[-1]
+        assert entry["merge_count"] == 3
+        assert entry["merge_pairs"] == ["美国←华府", "UK←Britain"]
+        assert entry["downgrade_names"] == ["X"]
+    finally:
+        er._layer3_variance_log.clear()
+        er._layer3_variance_log.extend(saved)
+
+
 # ══════════════════════════════════════════════════════════════════
 # P1-3: graph_builder 别名归一 / prompt 矛盾 / _UNKNOWN
 # ══════════════════════════════════════════════════════════════════
@@ -474,6 +502,38 @@ def test_parse_extraction_splits_dict_and_list():
     assert len(e2) == 1 and len(r2) == 1
     e3, r3 = _parse_extraction("not json at all")
     assert e3 == [] and r3 == []
+
+
+def test_extract_accumulates_longest_description_across_chunks():
+    """多块抽取同一实体：保留信息量最大的描述（不被后块短描述覆盖）。
+
+    回归《大国博弈》中国实体根因——旧版逐块 upsert（后写覆盖）使先出现的丰富
+    描述被后块一句静态短描述覆盖，导致 L2 分级误判、人设生成单薄。现 _extract
+    _from_chunks 先按实体 ID 聚合最长描述再统一写库。
+    """
+    from strategy_forge.engine.graph_builder import _extract_from_chunks
+
+    rich = "与俄罗斯举行联合海军巡航，坚定支持多边冲突解决机制"
+    p0 = ('{"entities": ['
+          '{"entity": "中国", "type": "国家", "description": "' + rich + '"},'
+          '{"entity": "美国", "type": "国家", "description": "增加兵力部署"}'
+          '], "relations": [{"source": "中国", "target": "美国",'
+          ' "relation": "对抗", "evidence": "e0"}]}')
+    p1 = ('{"entities": [{"entity": "中国", "type": "国家",'
+          ' "description": "最大贸易对象"}], "relations": []}')
+    client = _FakeSeqClient([p0, p1])
+    graph = _FakeGraph()
+    stats = asyncio.run(_extract_from_chunks(
+        client=client, chunks=["a", "b"], graph=graph, log_fn=_noop_log,
+        entity_types=["国家"], relation_types=["对抗"]))
+    # 同一实体去重（中国跨 2 块 → 1 节点）；描述取块0 的更长版本
+    by_name = {e[1]: e for e in graph.entities}
+    assert len(graph.entities) == 2          # 中国 + 美国
+    assert by_name["中国"][3] == rich        # 最长描述保留，未被"最大贸易对象"覆盖
+    # 关系仍写入（实体先注册、关系后写，端点存在性满足）
+    assert len(graph.relations) == 1
+    # stats 按出现次数计（中国×2 + 美国×1 = 3），写库去重为 2 节点
+    assert stats["entities"] == 3
 
 
 # ══════════════════════════════════════════════════════════════════
