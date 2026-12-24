@@ -102,13 +102,25 @@ jobs:
           prefix-key: "release-windows-avx2-bmi2"
 
       - name: 安装 UPX
-        shell: bash
+        shell: pwsh
         run: |
-          curl -L -o upx.zip https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-win64.zip
-          unzip -o upx.zip
-          mkdir -p $HOME/bin && cp upx-4.2.4-win64/upx.exe $HOME/bin/
-          echo "$HOME/bin" >> $GITHUB_PATH
-          upx --version
+          $ErrorActionPreference = "Stop"
+          # 修复（release 首跑 windows_build 失败）：原 bash 步骤三处隐患——
+          #   1) 末尾 `upx --version` 在同一步内执行，而 $GITHUB_PATH 只对
+          #      后续步骤生效，本步 PATH 尚无 upx → command not found 恒败；
+          #   2) bash 的 $HOME 为 msys 风格路径，写入 $GITHUB_PATH 后后续
+          #      pwsh 步骤（PyInstaller）无法识别，upx 实际不被拾取；
+          #   3) unzip 在 Windows runner 不保证存在。
+          # 改 pwsh + Windows 原生路径，末尾以全路径验证二进制可用性。
+          $zip = Join-Path $env:RUNNER_TEMP "upx.zip"
+          curl.exe -fL --retry 3 -o $zip "https://github.com/upx/upx/releases/download/v4.2.4/upx-4.2.4-win64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "curl download failed (exit $LASTEXITCODE)" }
+          Expand-Archive -Path $zip -DestinationPath (Join-Path $env:RUNNER_TEMP "upx-tmp") -Force
+          $bin = Join-Path $env:GITHUB_WORKSPACE "upx-bin"
+          New-Item -ItemType Directory -Force -Path $bin | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP "upx-tmp\upx-4.2.4-win64\upx.exe") (Join-Path $bin "upx.exe") -Force
+          Add-Content $env:GITHUB_PATH $bin
+          & (Join-Path $bin "upx.exe") --version
 
       - name: 安装 Python 依赖 (含 numba)
         run: |
