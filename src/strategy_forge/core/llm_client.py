@@ -342,6 +342,7 @@ _JSON_SCHEMAS: dict[str, dict] = {
             "target": {"type": "string"},
             "intensity": {"type": "number"},
             "rationale": {"type": "string"},
+            "visibility": {"type": "string", "enum": ["public", "private"]},
         },
         "required": ["action_type"]
     },
@@ -357,6 +358,7 @@ _JSON_SCHEMAS: dict[str, dict] = {
                         "action_type": {"type": "string"},
                         "weight": {"type": "number"},
                         "target": {"type": "string"},
+                        "visibility": {"type": "string", "enum": ["public", "private"]},
                     },
                     "required": ["action_type", "weight"]
                 }
@@ -406,6 +408,7 @@ _JSON_SCHEMAS: dict[str, dict] = {
             "action": {"type": "string"},
             "target": {"type": "string"},
             "content": {"type": "string"},
+            "visibility": {"type": "string", "enum": ["public", "private"]},
         },
         "required": ["action"]
     },

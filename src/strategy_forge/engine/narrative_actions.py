@@ -80,6 +80,27 @@ def is_secret_action(action_type: str, content: str = "") -> bool:
 
     以 action_type 为主判据，content 前 40 字为辅（覆盖 action_type 是
     通用枚举如 collaborate 但内容实为密会的情况）。
+
+    注意：关键词判定是词元级兜底——依赖 LLM 恰好用了这些词。语义级判定
+    应走决策输出的显式 visibility 声明（resolve_visibility）。
     """
     text = f"{action_type or ''} {(content or '')[:40]}"
     return any(kw in text for kw in _SECRET_ACTION_KW)
+
+
+# 决策 LLM 显式声明的合法值（其余一律视为未声明，回退关键词判定）
+_DECLARED_VISIBILITY = {"public", "private"}
+
+
+def resolve_visibility(action_type: str, content: str = "",
+                       declared: object = None) -> str:
+    """解析事件可见性：显式声明优先，关键词判定兜底。返回 "public"/"private"。
+
+    declared 是决策 LLM 对行动性质的语义级声明（它理解行动意图，比词元
+    匹配可靠）：显式 public/private 直接采信；未声明或非法值时回退
+    is_secret_action 关键词判定。
+    """
+    d = str(declared or "").strip().lower()
+    if d in _DECLARED_VISIBILITY:
+        return d
+    return "private" if is_secret_action(action_type, content) else "public"

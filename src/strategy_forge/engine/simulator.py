@@ -61,6 +61,52 @@ def _delta_dir(v: float) -> str:
     return "增长" if v > 0 else "消耗" if v < 0 else "持平"
 
 
+def _event_visible_to(e: dict, entity_id: str, name: str = "") -> bool:
+    """事件可见性判定：私密事件仅参与者（行动者或 participants 名单）可见。
+
+    participants 为 "|" 连接名单（simulator 写入格式），按分隔符拆分后精确
+    比对——子串匹配会让 observer="美国" 误中 "美国国防部"，造成私密事件
+    越权泄漏（与 preprocessor P2-9 同款教训）。
+    """
+    if (e.get("visibility", "") or "public") != "private":
+        return True
+    if entity_id and e.get("agent") == entity_id:
+        return True
+    parts = {p.strip() for p in (e.get("participants", "") or "").split("|") if p.strip()}
+    return bool(entity_id and entity_id in parts) or bool(name and name in parts)
+
+
+def _render_other_entity_line(
+    st_name: str, st_domain: str, st_metrics: dict[str, float],
+    public_metrics: set[str], recent_events: list[dict],
+    dist: float | None, tom_judgment: str,
+) -> str:
+    """渲染"你对该方的认知"单行（信息差原则：不含他方真实指标）。
+
+    只含公开可观察信息：规则包声明的公开指标、公开行动（私密事件不渲染）、
+    空间距离（直接观察可及）、ToM 认知（可能错误——这正是信息差的价值）。
+    旧版 to_prompt_context() 全量指标 + 多轮趋势 = 全知视角：事件层守得
+    再严，一抬头看到对方血条，信息差即被绕过。
+    """
+    line = f"{st_name}({st_domain})" if st_domain else st_name
+    if public_metrics:
+        pm = ", ".join(
+            f"{_mn(k, k)}={v:.1f}"
+            for k, v in (st_metrics or {}).items()
+            if k in public_metrics and not k.startswith("_"))
+        if pm:
+            line += f": {pm}"
+    pub = [e for e in recent_events if (e.get("visibility", "") or "public") != "private"]
+    if pub:
+        line += ("  近期公开行动: "
+                 + "; ".join(e.get("content", "")[:40] for e in pub[-2:]))
+    if dist is not None:
+        line += f"  距离: {dist:.0f}m"
+    if tom_judgment:
+        line += f"  你对TA的认知: {tom_judgment}"
+    return line
+
+
 def _build_causal_feedback(
     actor_id: str, actor_name: str, action: str, target_id: str, target_name: str,
     my_deltas: dict[str, float], target_deltas: dict[str, float],
@@ -83,16 +129,14 @@ def _build_causal_feedback(
             items.append(f"{label}{desc}{_delta_dir(v)}({v:+.0f})")
         if items:
             parts.append("自身 — " + "，".join(items[:4]))
-    # 目标影响
+    # 目标影响：只给方向、不给精确数值——行动者只能"估计"自己行动对目标的
+    # 效果（类似战场损伤评估），不能实时看到对方真实状态变化。精确数值是
+    # 全知视角，会绕过信息差机制（回归测试 test_causal_feedback_blurs_target 守着）
     if target_id and target_id != actor_id and target_deltas:
-        items = []
-        for k, v in target_deltas.items():
-            if v < 0:
-                label = _mn(k, k)
-                desc = _delta_desc(v)
-                items.append(f"{label}{desc}{_delta_dir(v)}({v:+.0f})")
-        if items:
-            parts.append(f"对{target_name} — " + "，".join(items[:3]))
+        downs = [k for k, v in target_deltas.items() if v < 0]
+        if downs:
+            labels = "、".join(_mn(k, k) for k in downs[:3])
+            parts.append(f"对{target_name} — 你的行动似乎削弱了TA的{labels}（基于有限观察的估计）")
     # 连锁反应（auto effects）
     if auto_deltas:
         items = []
@@ -207,6 +251,7 @@ $recent_events
 - 不得重复近期动态事件中你已做过的相同行动（如果有）
 - observe 仅在没有明确威胁且局势不明时才使用——如核心目标未达成，应选择低风险主动行动而非观察
 - 行动内容必须是该角色在现实中可能采取的具体措施（30-100字）
+- 若你的行动属隐蔽性质（秘密接触/情报渗透/暗中施压等），在输出 JSON 中加 "visibility": "private"——该行动仅你与对象可见；公开行动无需填写此字段
 
 ## 正确示例
 {"action": "compete", "target": "竞品X", "content": "A公司宣布旗舰产品全系降价8%，同时开放核心设施给第三方合作伙伴，以价格优势和生态扩张挤压对手利润空间——这一举动与其'成本控制优先'的策略一脉相承。"}
@@ -800,8 +845,12 @@ class SimulationEngine:
             except Exception as e:
                 logger.warning("[Simulator] 动态召回失败 %s: %s", agent.name, e)
         elif not self._persist_events:
+            # 蒙特卡洛隔离模式的内存召回：同样走可见性判定——旧版按名字
+            # 子串匹配，他人私密事件提到该 agent 即泄漏（与 LanceDB 路径
+            # 的 observer 过滤对齐）
             mem = [e for e in self._event_history[-20:]
-                   if agent.name in e.get("content", "") or e.get("agent") == agent.entity_id]
+                   if e.get("agent") == agent.entity_id
+                   or _event_visible_to(e, agent.entity_id, agent.name)]
             if mem:
                 dynamic_text = "\n".join(f"- {e.get('content', '')[:80]}" for e in mem[-3:])
         return static_text or "无特定背景", dynamic_text or "无近期模拟事件"
@@ -1211,8 +1260,11 @@ class SimulationEngine:
                 _actor_name = getattr(
                     next((a for a in self.agents if a.entity_id == action.agent_id), None),
                     "name", action.agent_id[:8])
-                from .narrative_actions import is_secret_action
-                _secret = is_secret_action(action.action_type, action.content)
+                # 可见性解析：决策 LLM 的显式声明优先（语义级），关键词兜底
+                from .narrative_actions import resolve_visibility
+                _secret = resolve_visibility(
+                    action.action_type, action.content,
+                    (action.metadata or {}).get("visibility")) == "private"
                 _participants = "|".join(filter(None, [
                     _actor_name, action.agent_id, str(action.target_id or "")]))
                 self._append_event({
@@ -1241,8 +1293,9 @@ class SimulationEngine:
                 # ★ 动态事件写入 LanceDB (下一轮决策即可语义召回)
                 if self._preprocessor is not None:
                     try:
-                        from .narrative_actions import is_secret_action as _isa
-                        _sec = _isa(action.action_type, action.content)
+                        from .narrative_actions import resolve_visibility as _rv
+                        _sec = _rv(action.action_type, action.content,
+                                   (action.metadata or {}).get("visibility")) == "private"
                         _an = getattr(
                             next((a for a in self.agents if a.entity_id == action.agent_id), None),
                             "name", action.agent_id[:8])
@@ -1845,13 +1898,10 @@ class SimulationEngine:
         self, client: Any, agent: DeductionAgentProfile, round_number: int
     ) -> SimulationAction | None:
         from strategy_forge.core.config import config
-        # ── 近期事件（可见性过滤：私密事件仅参与者可见）──
+        # ── 近期事件（可见性过滤：私密事件仅参与者可见；统一走
+        # _event_visible_to 精确分词比对，防子串误中泄漏）──
         def _visible_to_agent(e: dict) -> bool:
-            if (e.get("visibility", "") or "public") != "private":
-                return True
-            parts = e.get("participants", "") or ""
-            return (agent.name in parts or agent.entity_id in parts
-                    or e.get("agent") == agent.entity_id)
+            return _event_visible_to(e, agent.entity_id, agent.name)
 
         visible_history = [e for e in self._event_history if _visible_to_agent(e)]
         recent = visible_history[-max(1, config.deduction_sim_recent_events):]
@@ -1916,26 +1966,29 @@ class SimulationEngine:
                   "relationship_context": self._rel_context.get(agent.entity_id, {}).get("summary", "")}
 
         # ── D6.3: 对手镜像博弈视角 ──
+        # 认知化：只基于公开可观察信息（公开立场/公开行动）做推测——
+        # 旧版渲染对方演化出的行为准则（system_prompt_extra，推演经历塑造的
+        # 私有信念）+ 未过滤事件流，等于把对手内心直接摊给玩家
         if "relationship_context" in world:
             rel_ctx = self._rel_context.get(agent.entity_id, {})
             opponents = rel_ctx.get("opponents", [])
             allies = rel_ctx.get("allies", [])
             key_targets = opponents[:3] + allies[:1]  # 前3对手 + 1盟友
             if key_targets:
-                mirror_parts = ["## 对手视角预判（站在对方立场思考）"]
+                mirror_parts = ["## 对手视角预判（基于你公开可得的观察进行推测——你并不真正知道对方的想法）"]
                 for target_id in key_targets:
                     tgt = next((a for a in self.agents if a.entity_id == target_id), None)
                     if not tgt:
                         continue
                     tgt_events = [e for e in self._event_history[-10:]
-                                  if e.get("agent") == target_id]
-                    tgt_recent = "; ".join(e.get("content", "")[:50] for e in tgt_events[-3:]) or "无记录"
+                                  if e.get("agent") == target_id
+                                  and _event_visible_to(e, agent.entity_id, agent.name)]
+                    tgt_recent = "; ".join(e.get("content", "")[:50] for e in tgt_events[-3:]) or "无公开记录"
                     mirror_parts.append(
                         f"### {tgt.name}\n"
-                        f"人格: {tgt.persona[:80] if tgt.persona else '未知'}\n"
-                        f"行为准则: {tgt.system_prompt_extra or '未知'}\n"
-                        f"近三轮行动: {tgt_recent}\n"
-                        f"→ 站在 {tgt.name} 的角度预判：如果 TA 推测到你的意图，TA 会如何反制？"
+                        f"已知公开立场: {tgt.persona[:80] if tgt.persona else '未知'}\n"
+                        f"近期公开行动: {tgt_recent}\n"
+                        f"→ 基于以上公开信息推测：如果 {tgt.name} 推测到你的意图，TA 会如何反制？"
                     )
                 world["recent_events"] = context_text + "\n\n" + "\n".join(mirror_parts)
         try:
@@ -1980,12 +2033,16 @@ class SimulationEngine:
                 return None
 
         from datetime import datetime
+        _declared_vis = str(action_data.get("visibility", "") or "").strip().lower()
         return SimulationAction(
             agent_id=agent.entity_id,
             action_type=action_data.get("action", "observe"),
             target_id=action_data.get("target", ""),
             content=action_data.get("content", f"{agent.name}观察着周围环境"),
             timestamp=datetime.now().isoformat(),
+            # 决策 LLM 的显式 visibility 声明（语义级隐私判定），
+            # 事件记录层优先采信，未声明时回退关键词判定
+            metadata={"visibility": _declared_vis} if _declared_vis else {},
         )
 
     # ── 量化模式：决策 → 快照交互解算 → 批量应用 → 阈值淘汰 → 可选解读 ──
@@ -2409,6 +2466,15 @@ class SimulationEngine:
             for a_id in alive_ids:
                 if a_id == actor_id:
                     continue
+                # 可见性过滤：私密事件仅分发给参与者——否则知识传播系统
+                # 就是私密事件的泄漏通道（"延迟+失真"不等于隐私，失真后
+                # 照样泄漏事件本身）。行动者自己经 own_events 路径获取。
+                if (evt.get("visibility", "") or "public") == "private":
+                    _parts = {p.strip() for p in (evt.get("participants", "") or "").split("|")
+                              if p.strip()}
+                    _a_name = next((a.name for a in self.agents if a.entity_id == a_id), "")
+                    if a_id not in _parts and _a_name not in _parts:
+                        continue
                 # Trust lookup: matrix is indexed by [entity_id][name]; seed_trust stores
                 # by source entity_id → target name. We need observer's entity_id (a_id)
                 # looking at actor's name.
@@ -2617,11 +2683,14 @@ class SimulationEngine:
         alive_id_to_idx = {eid: i for i, eid in enumerate(alive_ids)} if alive_ids else {}
 
         def others_ctx(self_id: str) -> str:
-            # B1: 只渲染 Top-K 最相关他方(盟友/对手>最近>最危急)，其余合并为全局摘要，
+            # B1: 只渲染 Top-K 最相关他方(盟友/对手>最近>最危急)，其余仅计数量，
             # 把每 agent prompt 的他方块从 O(N) 降到 O(K)，消除 O(N^2) 与逐轮膨胀。
+            # 认知化渲染：他方块只含"公开可观察信息 + 你的认知"——
+            # 公开指标（规则包声明）、公开行动、空间距离、ToM 判断；
+            # 不渲染他方真实指标/趋势/聚合值（全知视角绕过信息差）。
             from strategy_forge.core.config import config as _c
             topk = max(1, int(getattr(_c, "deduction_sim_others_topk", 10)))
-            metrics_list = re_engine.metrics()
+            public_metrics = re_engine.public_metrics()
             idx_self = alive_id_to_idx.get(self_id)
             sp = self._spatial_state
             rel = getattr(self, "_rel_context", {}).get(self_id, {}) or {}
@@ -2650,44 +2719,21 @@ class SimulationEngine:
 
             def _detail(a) -> str:
                 st = states[a.entity_id]
-                line = st.to_prompt_context()
-                hist = getattr(st, "history", []) or []
-                if len(hist) >= 6:
-                    by_round: dict[int, dict[str, float]] = {}
-                    for entry in hist:
-                        if isinstance(entry, dict):
-                            r = entry.get("round", 0)
-                            metric = entry.get("metric", "")
-                            val = entry.get("new", entry.get("value", 0))
-                            if r and metric:
-                                by_round.setdefault(r, {})[metric] = float(val)
-                    rounds = sorted(by_round.keys())
-                    if len(rounds) >= 2:
-                        first, last = by_round[rounds[0]], by_round[rounds[-1]]
-                        trend_parts = []
-                        for metric in metrics_list:
-                            v0, v1 = first.get(metric, 0), last.get(metric, 0)
-                            if v0 > 0 and abs(v1 - v0) > 3.0:
-                                trend_parts.append(f"{metric}{'↑' if v1 > v0 else '↓'}{abs(v1-v0):.0f}")
-                        if trend_parts:
-                            line += f"  多轮趋势: {', '.join(trend_parts)}"
-                d = _dist(a)
-                if d is not None:
-                    line += f"  距离: {d:.0f}m"
-                return line
+                # 认知化渲染（纯函数 _render_other_entity_line 可单测）：
+                # 公开指标/公开行动/距离/ToM——不含他方真实指标与趋势
+                return _render_other_entity_line(
+                    st.name, getattr(st, "domain", ""), st.metrics or {},
+                    public_metrics,
+                    [e for e in self._event_history[-10:]
+                     if e.get("agent") == a.entity_id],
+                    _dist(a),
+                    (self._target_models.get(a.entity_id, {}) or {}).get(st.name, ""),
+                )
 
             lines = [_detail(a) for a in shown]
             if rest:
-                arr = np.stack([
-                    np.array([states[a.entity_id].metrics.get(m, 0.0) for m in metrics_list],
-                             dtype=np.float64) for a in rest]) if metrics_list else None
-                if arr is not None and arr.size:
-                    avgs, mins, maxs = arr.mean(0), arr.min(0), arr.max(0)
-                    stat = ", ".join(f"{m}: avg={avgs[i]:.0f} [{mins[i]:.0f}-{maxs[i]:.0f}]"
-                                     for i, m in enumerate(metrics_list))
-                    lines.append(f"其余 {len(rest)} 方（全局）: {stat}")
-                else:
-                    lines.append(f"其余 {len(rest)} 方")
+                # 不渲染全局指标聚合——聚合值同样泄露他方状态（全知视角）
+                lines.append(f"其余 {len(rest)} 方（未深入观察，状态未知）")
             return "\n".join(lines) or "（无其他参与方）"
 
         def env_context() -> str:
@@ -2761,9 +2807,12 @@ class SimulationEngine:
             items: list[str] = []
             for k in ripe[-8:]:
                 items.append(f"• [{k['round_occurred']}] {k['content_delivered']}")
-            # 补充 agent 自身相关的事件（来自 _event_history）
+            # 补充 agent 可见的他人事件（走统一可见性判定：私密事件仅
+            # 参与者可见）。旧版 "a.name in content" 子串匹配会让他人私密
+            # 事件只要提到该 agent 的名字就泄漏给他（哪怕他不是参与者）
             own_events = [e for e in self._event_history[-5:]
-                          if e.get("agent") == a.entity_id or a.name in e.get("content", "")]
+                          if e.get("agent") == a.entity_id
+                          or _event_visible_to(e, a.entity_id, a.name)]
             for e in own_events:
                 text = e.get("content", "")[:80]
                 items.append(f"• [R{e.get('round','?')}] {text}")
@@ -3070,6 +3119,16 @@ class SimulationEngine:
             if alloc:
                 meta["budget"] = dec.get("budget", dec.get("intensity", 0.5))
                 meta["allocation"] = alloc
+            # 可见性解析（显式声明优先，关键词兜底）+ 参与者名单。
+            # 旧版量化模式事件不带 visibility/participants——私密行动在
+            # 量化模式完全无隐私（知识传播/向量召回一律当公开事件处理）
+            from .narrative_actions import resolve_visibility as _rv_q
+            _q_vis = _rv_q(dec["action_type"], content, dec.get("visibility"))
+            _q_target = str(dec.get("target", "") or "").strip()
+            _q_tid = getattr(self, "_name_to_id", {}).get(_q_target, "")
+            _q_parts = "|".join(filter(None, [nm, actor, _q_tid or _q_target]))
+            if _q_vis == "private":
+                meta["visibility"] = "private"
             sim_round.actions.append(SimulationAction(
                 agent_id=actor, action_type=dec["action_type"],
                 target_id=dec.get("target", ""), content=content,
@@ -3088,7 +3147,8 @@ class SimulationEngine:
                         self._preprocessor.add_event_memory,
                         content=content, agent_id=actor,
                         round_number=round_number,
-                        event_type=dec["action_type"], priority=0.5)
+                        event_type=dec["action_type"], priority=0.5,
+                        visibility=_q_vis, participants=_q_parts)
                 except Exception as e:
                     logger.debug("[Simulator] 量化事件写入 LanceDB 失败: %s", e)
             # B+因果链: 量化轮写 Event 节点 + ACTED 边 + TARGETS/CAUSED(确定性数值归因)
@@ -3113,6 +3173,10 @@ class SimulationEngine:
                 "agent": actor, "agent_name": nm, "action": dec["action_type"],
                 "content": content + evt_suffix,
                 "round": round_number,
+                # 与叙事路径对齐：事件历史带可见性+参与者，供
+                # _event_visible_to / 知识传播 / 他方认知渲染过滤
+                "visibility": _q_vis,
+                "participants": _q_parts,
             })
 
         # ── 信息传播：将本轮事件按信任度分发至各 agent 知识队列 ──

@@ -184,11 +184,21 @@ class RuleEngine:
         # 负向指标（越高越坏，如 fatigue/pollution/polarization）：
         # judge/rollout 的缺省健康度评分必须将其剔除并作为惩罚项，否则"躺平回血"会被误判为优势
         p.setdefault("negative_metrics", [])
+        # 公开指标：规则包可声明哪些指标"公开可观察"（其他实体可在决策
+        # prompt 中见到其真实值，如公开宣布的产能/支持率）。未声明 = 私有
+        # （默认最大信息差——信息差是博弈资源）。
+        p.setdefault("public_metrics", [])
         return p
 
     # ── 访问器 ──
     def metrics(self) -> list[str]:
         return list(self.pack["metrics"])
+
+    def public_metrics(self) -> set[str]:
+        """规则包声明为"公开可观察"的指标集合（与 metrics 白名单求交，
+        防 inherited_from 深合并后的幽灵键）。未声明 = 全部私有。"""
+        allowed = set(self.pack.get("metrics") or [])
+        return {str(m) for m in (self.pack.get("public_metrics") or []) if m in allowed}
 
     def _prune_pack_metrics(self) -> None:
         """P0-2: 效应/淘汰配置全量白名单清洗——防止 inherited_from 深合并后跨域污染。

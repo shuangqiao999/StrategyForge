@@ -538,6 +538,8 @@ class StrategicReasoner:
                 f"- 最多 {self._max_actions} 个动作，可同时分配资源（如同时进攻与防守，或对不同对手施压）\n"
                 "- budget：本轮总投入力度，0.1=保守，0.5=常规，1.0=倾尽全力\n"
                 "- weight：各动作占总投入的比例，所有 weight 之和应约等于 1.0\n"
+                '- 每个动作可选 "visibility": "public"|"private"——隐蔽性质（秘密接触/情报/'
+                '暗中施压）填 private，公开行动省略或填 public\n'
                 "- **action_type 必须是「可选行动」列表中的某个名字，不得用 observe 代替实质行动**："
                 "只要你采取的是主动行动（进攻/投资/外交/贸易/技术/能源/军事等），就必须选对应的具体 action_type，"
                 "rationale 描述的行动必须与 action_type 一致。observe 仅可在真正无事可做时使用。\n"
@@ -555,6 +557,8 @@ class StrategicReasoner:
                 '{"action_type": "上面之一", "target": "目标方名称(进攻/竞争/外交时填，否则留空)", '
                 '"intensity": 0.0到1.0, "rationale": "20-50字理由"}\n'
                 "- intensity：投入力度，0.1=试探，0.5=常规，1.0=倾尽全力\n"
+                '- 可选 "visibility": "public"|"private"——行动属隐蔽性质（秘密接触/情报活动/'
+                '暗中施压等）填 private（仅你与对象可见），公开行动省略或填 public\n'
                 '## 正确示例\n'
                 '{"action_type": "attack", "target": "敌方A", "intensity": 0.7, "rationale": "敌方军力削弱过半，抓住战机全力出击以扩大战果"}\n'
                 '## 错误示例\n'
@@ -597,10 +601,17 @@ class StrategicReasoner:
         if causal_feedback:
             agent_parts.append(f"{causal_feedback}\n")
         agent_parts.extend([
+            "## 行动原则\n"
+            "你只为自己的利益与目标行动，不为全局或其他方做协调。"
+            "你掌握的信息是不完整的——你的每一个判断都基于你的认知，而非全局事实；"
+            "认知可能有误，这正是推演的意义。\n",
             f"## 你的人格\n{self._persona_with_evolution(agent)}\n",
             f"## 你的目标\n{goals}\n",
             f"## 你的当前状态\n{state.to_prompt_context()}\n",
-            f"## 其他参与方状态（仅供你参考，切勿张冠李戴——他人的状态、身份与行动与你无关）\n{other_context or '（暂无）'}\n",
+            # 信息差是博弈资源：他方区块只含公开观察+你的认知（ToM），
+            # 不含他方真实指标——切勿在此恢复全知渲染（回归测试守着）
+            f"## 你对其他参与方的认知（基于公开观察与你的情报渠道，可能不完整或不准确——"
+            f"你无法得知他们的真实内部状态）\n{other_context or '（暂无）'}\n",
         ])
         if relationship_context:
             agent_parts.append(f"## 关系网络（盟友/对手）\n{relationship_context}\n")
@@ -660,8 +671,10 @@ class StrategicReasoner:
                         w = 0.0
                     if w <= 0:
                         continue
+                    _vis = str(a.get("visibility", "") or "").strip().lower()
                     subs.append({"action_type": act, "weight": w,
-                                 "target": str(a.get("target", "") or "").strip()})
+                                 "target": str(a.get("target", "") or "").strip(),
+                                 "visibility": _vis if _vis in ("public", "private") else ""})
             if not subs:
                 self._record_action_type(agent.entity_id, "observe")
                 return {"action_type": "observe", "target": "", "intensity": budget,
@@ -675,7 +688,7 @@ class StrategicReasoner:
                 s["weight"] = round(s["weight"] / total, 4)
             primary = subs[0]
             self._record_action_type(agent.entity_id, primary["action_type"])
-            return {
+            result = {
                 "action_type": primary["action_type"],
                 "target": primary["target"],
                 "intensity": budget,
@@ -683,6 +696,10 @@ class StrategicReasoner:
                 "actions": subs,
                 "rationale": rationale,
             }
+            # 主导动作的显式 visibility 声明传播给事件记录层
+            if primary.get("visibility"):
+                result["visibility"] = primary["visibility"]
+            return result
 
         action = self._coerce_action(data.get("action_type", ""), actions, lookup)
         try:
@@ -695,6 +712,11 @@ class StrategicReasoner:
             "intensity": intensity,
             "rationale": str(rationale)[:120],
         }
+        # 显式 visibility 声明（语义级隐私判定）传播给事件记录层；
+        # 未声明时事件层回退关键词判定（resolve_visibility）
+        _vis = str(data.get("visibility", "") or "").strip().lower()
+        if _vis in ("public", "private"):
+            result["visibility"] = _vis
         # ── 多候选模式：优先使用 candidates ──
         cands_raw = data.get("candidates")
         if multi_candidate and isinstance(cands_raw, list) and len(cands_raw) > 0:
@@ -707,11 +729,13 @@ class StrategicReasoner:
                     ci = max(0.0, min(1.0, float(c.get("intensity", 0.5))))
                 except (TypeError, ValueError):
                     ci = 0.5
+                cvis = str(c.get("visibility", "") or "").strip().lower()
                 cands.append({
                     "action_type": act,
                     "target": str(c.get("target", "") or "").strip(),
                     "intensity": ci,
                     "rationale": str(c.get("rationale", ""))[:120],
+                    **({"visibility": cvis} if cvis in ("public", "private") else {}),
                 })
             if cands:
                 first = cands[0]
