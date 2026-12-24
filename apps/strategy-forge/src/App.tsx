@@ -75,6 +75,52 @@ interface ReportData {
     // P1a：win_score 语义澄清（逼近度连续分≠达标），后端裁决随 payload 下发
     score_note?: string;
   };
+  // ── P3/P4 反事实推演：分支点信息 + 差分分析（分析师视角，含正典基线） ──
+  counterfactual?: {
+    branch_title?: string;
+    branch_chapter_index?: number | null;
+    boundary_pos?: number | null;
+    hypothesis?: string;
+  };
+  counterfactual_diff?: {
+    degraded?: boolean;
+    reason?: string;
+    hypothesis?: string;
+    branch_title?: string;
+    branch_chapter_index?: number | null;
+    canon_baseline_summary?: string;
+    divergences?: Array<{ round: number | null; actor: string; action: string; canon_counterpart: string; impact: string }>;
+    causal_chain?: Array<{ cause: string; effect: string; confidence: number; note: string }>;
+    canon_events_affected?: Array<{ canon_event: string; outcome: string; reason: string; confidence: number }>;
+    new_timeline?: string[];
+    outcome_summary?: string;
+    canon_fragments_count?: number;
+  };
+}
+
+// ── P2/P3 书籍持久资产 ──
+
+interface BookItem {
+  book_id: string;
+  title: string;
+  status: string;          // pending | ingesting | ready | failed
+  source_chars?: number;
+  error?: string;
+  created_at?: string;
+}
+
+interface BookChapter {
+  index: number;
+  title: string;
+  number: number | null;
+  start: number;
+  end: number;
+}
+
+interface BookDetail extends BookItem {
+  chapter_count?: number;
+  chapters?: BookChapter[];
+  has_source?: boolean;
 }
 
 interface TokenStats {
@@ -214,6 +260,153 @@ function renderReportBody(text: string) {
   );
 }
 
+// ── P3/P4 反事实推演差分面板 ──
+// 正典基线（T0 后原史）vs 反事实世界（推演结果）的对比展示：分歧点、
+// 故事因果链（带置信度）、受影响原史事件、新时间线、结局判定。
+// 降级时显示原因——分析师链路 best-effort，不阻断报告。
+
+const IMPACT_STYLE: Record<string, { bg: string; fg: string; label: string }> = {
+  high: { bg: "#7c2d12", fg: "#fdba74", label: "高影响" },
+  medium: { bg: "#422006", fg: "#f59e0b", label: "中影响" },
+  low: { bg: "#1e293b", fg: "#94a3b8", label: "低影响" },
+};
+const OUTCOME_LABEL: Record<string, { label: string; fg: string; bg: string }> = {
+  unlikely_to_happen: { label: "大概率不会发生", fg: "#fca5a5", bg: "#450a0a" },
+  different: { label: "走向改变", fg: "#fdba74", bg: "#422006" },
+  unchanged: { label: "不受影响", fg: "#94a3b8", bg: "#1e293b" },
+};
+
+function CounterfactualPanel({ cf, diff }: {
+  cf?: ReportData["counterfactual"];
+  diff?: ReportData["counterfactual_diff"];
+}) {
+  const divs = diff?.divergences || [];
+  const chain = diff?.causal_chain || [];
+  const affected = diff?.canon_events_affected || [];
+  const timeline = diff?.new_timeline || [];
+  return (
+    <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: "3px solid #c084fc" }}>
+      <div style={{ fontSize: 14, fontWeight: 700, color: "#d8b4fe", marginBottom: 8, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+        🔀 反事实推演
+        {(cf?.branch_title || diff?.branch_title) && (
+          <span style={{ fontSize: 12, background: "#312e81", color: "#c4b5fd", borderRadius: 4, padding: "1px 8px", fontWeight: 400 }}>
+            分支点：{cf?.branch_title || diff?.branch_title}
+          </span>
+        )}
+      </div>
+      {(cf?.hypothesis || diff?.hypothesis) && (
+        <div style={{ fontSize: 13, color: "#e2e8f0", marginBottom: 8, lineHeight: 1.6 }}>
+          假设：<span style={{ color: "#f0abfc" }}>{cf?.hypothesis || diff?.hypothesis}</span>
+        </div>
+      )}
+      {diff?.degraded && (
+        <div style={{ fontSize: 12, color: "#fbbf24", marginBottom: 8 }}>
+          ⚠ 差分分析降级（报告其余部分不受影响）：{diff.reason || "分析器不可用"}
+        </div>
+      )}
+      {diff?.outcome_summary && (
+        <div style={{ fontSize: 13, marginBottom: 8 }}>
+          {renderReportBody(diff.outcome_summary)}
+        </div>
+      )}
+      {diff?.canon_baseline_summary && (
+        <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 8, lineHeight: 1.6 }}>
+          📜 正典基线（T0 之后原史本来会怎样）：{diff.canon_baseline_summary}
+        </div>
+      )}
+      {divs.length > 0 && (
+        <details open style={{ marginBottom: 8 }}>
+          <summary style={{ fontSize: 13, fontWeight: 700, color: "#fb923c", cursor: "pointer", marginBottom: 6 }}>
+            分歧点（{divs.length}）
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {divs.map((d, i) => {
+              const st = IMPACT_STYLE[d.impact] || IMPACT_STYLE.medium;
+              return (
+                <div key={i} style={{ background: "#111c33", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #fb923c", fontSize: 12, lineHeight: 1.7 }}>
+                  <div style={{ marginBottom: 2 }}>
+                    {d.round != null && <span style={{ background: "#312e81", padding: "1px 6px", borderRadius: 4, fontSize: 11, marginRight: 6 }}>第{d.round}轮</span>}
+                    {d.actor && <span style={{ color: "#93c5fd", marginRight: 6 }}>{d.actor}</span>}
+                    <span style={{ background: st.bg, color: st.fg, padding: "1px 6px", borderRadius: 4, fontSize: 11 }}>{st.label}</span>
+                  </div>
+                  {d.action && <div style={{ color: "#e2e8f0" }}>反事实：{d.action}</div>}
+                  {d.canon_counterpart && <div style={{ color: "#64748b" }}>原史：{d.canon_counterpart}</div>}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+      {chain.length > 0 && (
+        <details open style={{ marginBottom: 8 }}>
+          <summary style={{ fontSize: 13, fontWeight: 700, color: "#f59e0b", cursor: "pointer", marginBottom: 6 }}>
+            故事因果链（{chain.length} 条，置信度为因果证据强度）
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {chain.map((c, i) => (
+              <div key={i} style={{ background: "#111c33", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #f59e0b", fontSize: 12, lineHeight: 1.7 }}>
+                <div style={{ color: "#e2e8f0" }}>
+                  <span style={{ color: "#fde68a" }}>{c.cause}</span>
+                  <span style={{ color: "#64748b", margin: "0 6px" }}>→</span>
+                  {c.effect}
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 3 }}>
+                  <div style={{ flex: 1, maxWidth: 120, height: 4, background: "#1e293b", borderRadius: 2 }}>
+                    <div style={{ width: `${Math.round((c.confidence ?? 0) * 100)}%`, height: "100%", background: "#f59e0b", borderRadius: 2 }} />
+                  </div>
+                  <span style={{ fontSize: 11, color: "#64748b" }}>置信度 {Math.round((c.confidence ?? 0) * 100)}%</span>
+                  {c.note && <span style={{ fontSize: 11, color: "#64748b" }}>· {c.note}</span>}
+                </div>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {affected.length > 0 && (
+        <details style={{ marginBottom: 8 }}>
+          <summary style={{ fontSize: 13, fontWeight: 700, color: "#f87171", cursor: "pointer", marginBottom: 6 }}>
+            受影响的原史事件（{affected.length}）
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {affected.map((a, i) => {
+              const st = OUTCOME_LABEL[a.outcome] || OUTCOME_LABEL.different;
+              return (
+                <div key={i} style={{ background: "#111c33", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #ef4444", fontSize: 12, lineHeight: 1.7 }}>
+                  <div style={{ marginBottom: 2 }}>
+                    <span style={{ color: "#e2e8f0", marginRight: 8 }}>{a.canon_event}</span>
+                    <span style={{ background: st.bg, color: st.fg, padding: "1px 6px", borderRadius: 4, fontSize: 11 }}>{st.label}</span>
+                    <span style={{ fontSize: 11, color: "#64748b", marginLeft: 6 }}>置信度 {Math.round((a.confidence ?? 0) * 100)}%</span>
+                  </div>
+                  {a.reason && <div style={{ color: "#94a3b8" }}>{a.reason}</div>}
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
+      {timeline.length > 0 && (
+        <details style={{ marginBottom: 8 }}>
+          <summary style={{ fontSize: 13, fontWeight: 700, color: "#4ade80", cursor: "pointer", marginBottom: 6 }}>
+            反事实世界独有事件（{timeline.length}）
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {timeline.map((t, i) => (
+              <div key={i} style={{ fontSize: 12, color: "#e2e8f0", lineHeight: 1.7 }}>
+                <span style={{ color: "#4ade80", marginRight: 6 }}>{i + 1}.</span>{t}
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {!!diff?.canon_fragments_count && (
+        <div style={{ fontSize: 11, color: "#475569", marginTop: 4 }}>
+          正典片段检索：{diff.canon_fragments_count} 块（分析师专属视角，推演智能体不可见）
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [sessions, setSessions] = useState<SessionItem[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -230,6 +423,16 @@ export default function App() {
   const [domain, setDomain] = useState("auto");
   // P2 快速模式（轻量推演档）：轮次≤5、智能体≤8、单动作，省 token
   const [quickMode, setQuickMode] = useState(false);
+  // ── P2/P3/P4 反事实推演：书籍资产 + 分支点 + 反事实假设 ──
+  const [showCf, setShowCf] = useState(false);
+  const [books, setBooks] = useState<BookItem[]>([]);
+  const [bookId, setBookId] = useState("");
+  const [bookDetail, setBookDetail] = useState<BookDetail | null>(null);
+  const [branchText, setBranchText] = useState("");          // 普通模式分支点（如"第八十二回"）
+  const [branchChapterIdx, setBranchChapterIdx] = useState(""); // 书籍模式分支章（chapter_index）
+  const [cfText, setCfText] = useState("");                  // 反事实假设
+  const [bookUploading, setBookUploading] = useState(false);
+  const bookFileRef = useRef<HTMLInputElement>(null);
   // ── P1b 集成推演：同材料 N 次独立运行 + 共识聚合 ──
   const [ensRuns, setEnsRuns] = useState(3);
   const [ensJob, setEnsJob] = useState<EnsembleJob | null>(null);
@@ -384,6 +587,55 @@ export default function App() {
 
   // 动态加载规则包领域列表（内置 + 自定义），解耦前端硬编码
   useEffect(() => { fetchDomains(); }, []);
+
+  // ── P2 书籍资产：列表拉取（冷启动重试）+ 摄入中自动轮询 + 详情章节 ──
+  const fetchBooks = useCallback(async () => {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try {
+        const r = await fetch(`${API_BASE}/books`);
+        if (r.ok) { setBooks(await r.json()); return; }
+      } catch { /* 后端未就绪，重试 */ }
+      await new Promise(res => setTimeout(res, 800));
+    }
+  }, []);
+  useEffect(() => { fetchBooks(); }, [fetchBooks]);
+  // 有书籍处于 pending/ingesting 时轮询刷新（上传后等待摄入完成即可选择）
+  useEffect(() => {
+    if (!books.some(b => b.status === "pending" || b.status === "ingesting")) return;
+    const t = setInterval(fetchBooks, 4000);
+    return () => clearInterval(t);
+  }, [books, fetchBooks]);
+  // 选中书籍 → 拉详情（章节列表 = 分支点选择器数据源）
+  useEffect(() => {
+    if (!bookId) { setBookDetail(null); return; }
+    let cancelled = false;
+    fetch(`${API_BASE}/book/${bookId}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => { if (!cancelled) setBookDetail(d); })
+      .catch(() => { if (!cancelled) setBookDetail(null); });
+    return () => { cancelled = true; };
+  }, [bookId]);
+
+  const handleBookUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBookUploading(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r = await fetch(`${API_BASE}/book/upload`, { method: "POST", body: fd });
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
+      await fetchBooks();
+    } catch (err: any) {
+      alert("书籍上传失败: " + (err.message || "未知错误"));
+    }
+    setBookUploading(false);
+    e.target.value = "";
+  }, [fetchBooks]);
 
   const fetchModels = useCallback(async () => {
     const base = settingsTab === "llm" ? cfgLLMBase : cfgEmbedBase;
@@ -598,13 +850,30 @@ export default function App() {
   }, [fetchGraph, fetchLogs, fetchReport, fetchTimeline, fetchCausal]);
 
   const handleCreate = useCallback(async () => {
-    if (!title.trim() || !sourceMaterial.trim()) return;
+    // 书籍模式：引用持久资产，种子材料可为空（突破内联 100k 上限）
+    if (!title.trim()) return;
+    if (!bookId && !sourceMaterial.trim()) return;
     setCreating(true);
     try {
+      const cfg: Record<string, unknown> = { domain, total_rounds: rounds, quick_mode: quickMode };
+      // P3/P4 反事实推演：分支点 + 假设（后端 config 自由格式，未配置=普通推演）
+      if (showCf) {
+        if (bookId) {
+          if (branchChapterIdx !== "") cfg.branch_point = { chapter_index: parseInt(branchChapterIdx) };
+        } else if (branchText.trim()) {
+          cfg.branch_point = branchText.trim();   // 字符串形态，后端 resolve_branch_point 匹配
+        }
+        if (cfText.trim()) cfg.counterfactual = cfText.trim();
+      }
       const r = await fetch(`${API_BASE}/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, source_material: sourceMaterial, config: { domain, total_rounds: rounds, quick_mode: quickMode } }),
+        body: JSON.stringify({
+          title,
+          source_material: bookId ? "" : sourceMaterial,
+          config: cfg,
+          book_id: bookId,
+        }),
       });
       // 修复（第二轮审计 P2-18）：旧版仅 if(r.ok)，创建失败（400/500）
       // 时按钮闪一下即恢复，无会话产生、无任何提示。
@@ -633,7 +902,8 @@ export default function App() {
       alert("创建会话失败: " + (err.message || "未知错误"));
     }
     setCreating(false);
-  }, [title, sourceMaterial, domain, rounds, preGoal, quickMode]);
+  }, [title, sourceMaterial, domain, rounds, preGoal, quickMode,
+      bookId, showCf, branchText, branchChapterIdx, cfText]);
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1106,8 +1376,10 @@ export default function App() {
           )}
           <textarea
             className="h-[100px] text-[13px] mb-2 w-full bg-bg-input text-text border border-border rounded-md p-2 resize-y"
-            placeholder="粘贴种子材料（或点击上传文档）"
+            placeholder={bookId ? "书籍模式：使用下方所选书籍资产，无需种子材料" : "粘贴种子材料（或点击上传文档）"}
             value={sourceMaterial}
+            disabled={!!bookId}
+            style={bookId ? { opacity: 0.45 } : undefined}
             onChange={e => { setSourceMaterial(e.target.value); if (uploadNotice) setUploadNotice(""); }}
           />
           <textarea
@@ -1169,6 +1441,82 @@ export default function App() {
             <input type="checkbox" checked={quickMode} onChange={e => setQuickMode(e.target.checked)} />
             ⚡ 快速模式（轻量推演：轮次≤5 · 智能体≤8 · 单动作）
           </label>
+          {/* ── P2/P3/P4 反事实推演：书籍资产 + 分支点 + 假设 ── */}
+          <div style={{ marginBottom: 8, background: "#0f172a", border: "1px solid #334155", borderRadius: 8, padding: "8px 10px" }}>
+            <label
+              style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#94a3b8", cursor: "pointer" }}
+              title="反事实推演：指定分支点（如招安之争），假设作为全局不可变前提注入；智能体知识严格截断在分支点之前，报告生成正典基线差分"
+            >
+              <input type="checkbox" checked={showCf} onChange={e => setShowCf(e.target.checked)} />
+              🔀 反事实推演（分支点 + 假设）
+            </label>
+            {showCf && (
+              <div style={{ marginTop: 8 }}>
+                <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 6 }}>
+                  <select
+                    value={bookId}
+                    onChange={e => { setBookId(e.target.value); setBranchChapterIdx(""); }}
+                    style={{ ...inp, height: 30, width: "auto", flex: 1, marginBottom: 0 }}
+                    title="书籍资产：整本书摄入一次、会话轻量引用（无 100k 截断）"
+                  >
+                    <option value="">📄 不使用书籍（用上方种子材料）</option>
+                    {books.map(b => (
+                      <option key={b.book_id} value={b.book_id} disabled={b.status !== "ready"}>
+                        {b.status === "ready" ? "📚" : b.status === "ingesting" ? "⏳" : "⚠️"} {b.title}
+                        {b.status !== "ready"
+                          ? `（${b.status === "ingesting" ? "摄入中" : b.status === "failed" ? "摄入失败" : "排队中"}）`
+                          : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    style={{ ...btn, flexShrink: 0, height: 30 }}
+                    disabled={bookUploading}
+                    title="上传书籍文件（txt/md/json/pdf/docx，长书无内联截断）"
+                    onClick={() => bookFileRef.current?.click()}
+                  >
+                    {bookUploading ? "⏳" : "📚"} 书籍
+                  </button>
+                  <input
+                    ref={bookFileRef} type="file"
+                    accept=".txt,.md,.json,.pdf,.docx"
+                    style={{ display: "none" }}
+                    onChange={handleBookUpload}
+                  />
+                </div>
+                {bookId ? (
+                  <select
+                    value={branchChapterIdx}
+                    onChange={e => setBranchChapterIdx(e.target.value)}
+                    style={{ ...inp, height: 30, marginBottom: 6 }}
+                    title="分支章：推演从该章展开，智能体知识截断到该章之前"
+                  >
+                    <option value="">— 不设分支点（仅假设生效）—</option>
+                    {(bookDetail?.chapters || []).map(c => (
+                      <option key={c.index} value={String(c.index)}>{c.title}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    style={{ ...inp, height: 30, marginBottom: 6 }}
+                    placeholder="分支点，如：第八十二回（留空=不分支）"
+                    value={branchText}
+                    onChange={e => setBranchText(e.target.value)}
+                  />
+                )}
+                <textarea
+                  style={{ ...inp, height: 48, marginBottom: 0, padding: 6, resize: "vertical" }}
+                  placeholder="反事实假设，如：宋江不接受招安，梁山继续对抗朝廷"
+                  value={cfText}
+                  onChange={e => setCfText(e.target.value)}
+                />
+                <div style={{ fontSize: 11, color: "#64748b", marginTop: 6, lineHeight: 1.5 }}>
+                  智能体知识截断在分支点之前（不得预知未来）；假设作为全局不可变前提注入；
+                  报告将生成「正典基线 vs 反事实世界」差分分析。
+                </div>
+              </div>
+            )}
+          </div>
           {domain !== "narrative" && (
             <div style={{ marginBottom: 6 }}>
               <input type="file" accept=".json" style={{ display: "none" }} onChange={async e => {
@@ -1549,6 +1897,14 @@ export default function App() {
                             </div>
                           )}
                         </div>
+                      )}
+
+                      {/* ── P3/P4: 反事实推演差分（分支点 + 假设 + 正典基线对比） ── */}
+                      {(report.counterfactual || report.counterfactual_diff) && (
+                        <CounterfactualPanel
+                          cf={report.counterfactual}
+                          diff={report.counterfactual_diff}
+                        />
                       )}
 
                       {/* ── 推演叙事报告 ── */}
