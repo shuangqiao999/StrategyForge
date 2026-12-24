@@ -12,6 +12,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 
+from strategy_forge import __version__
+
 from .config_routes import router as config_router
 from .routes import router as forge_router
 
@@ -52,7 +54,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="StrategyForge",
     description="专职战略决策推演工具",
-    version="0.2.0",
+    version=__version__,
     lifespan=lifespan,
 )
 

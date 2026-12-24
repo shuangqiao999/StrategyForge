@@ -44,7 +44,7 @@ Copy-Item "apps\strategy-forge\src-tauri\target\release\bundle\nsis\StrategyForg
 ### 关键约定
 
 - 前端 `API_BASE` 按 Vite 构建模式切换（`import.meta.env.DEV`）：dev 用相对路径 `/api/forge`（vite dev 代理转发到 `http://127.0.0.1:8000`），生产构建用绝对地址 `http://127.0.0.1:8000`（Tauri WebView / 独立部署）
-- 后端启动端口固定 `127.0.0.1:8000`
+- 后端启动端口固定 `127.0.0.1:8000`；入口 `main.py serve` 内置**端口守卫**（`ensure_port_available`）：同版本健康后端在听→复用退出；旧版/无响应残留后端→定向清除监听进程后启动；异类占用→报错退出。杜绝 Windows SO_REUSEADDR 静默双绑定（僵尸后端轮转接请求/Kuzu 双开写损坏）。开发时勿绕过入口直接 `uvicorn strategy_forge.api:app` 起服务
 - `.env` 由 `strategy_forge/__init__.py` 的 `load_dotenv()` 自动加载（不覆盖真实环境变量）；模板见 `.env.example`
 - CI（`.github/workflows/ci.yml`）：pytest 离线基线（`-m "not llm"` 排除需 LM Studio 的功能测试）+ ruff bug 类门禁（高信号子集，全量风格规则见 pyproject）
 - 规则包路径：Tauri 通过 `FORGE_RULE_DIR` 指向安装目录，开发模式使用 `data/rule/`
