@@ -21,7 +21,10 @@ class SessionStore:
 
     def _get_conn(self) -> sqlite3.Connection:
         if self._conn is None:
-            self._conn = sqlite3.connect(str(self._db_path))
+            # check_same_thread=False：与 BookStore 同理——请求处理线程
+            # 可能与建连线程不同（测试 portal / 线程池）。WAL 短事务安全。
+            self._conn = sqlite3.connect(str(self._db_path),
+                                         check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
@@ -91,10 +94,17 @@ class SessionStore:
                     "ALTER TABLE deduction_sessions "
                     "ADD COLUMN token_json TEXT DEFAULT '{}'"
                 )
+            # P2: 书籍资产引用（反事实推演）——非空即书籍模式会话，
+            # 启动时物化书籍图谱而非重新摄入
+            if "book_id" not in cols:
+                conn.execute(
+                    "ALTER TABLE deduction_sessions "
+                    "ADD COLUMN book_id TEXT DEFAULT ''"
+                )
             conn.commit()
 
     def create(self, session_id: str, title: str, source_material: str,
-               config: dict[str, Any] | None = None) -> dict[str, Any]:
+               config: dict[str, Any] | None = None, book_id: str = "") -> dict[str, Any]:
         now = datetime.now().isoformat()
         cfg = config or {}
         try:
@@ -104,9 +114,9 @@ class SessionStore:
         with self._get_conn() as conn:
             conn.execute(
                 "INSERT INTO deduction_sessions (id, title, source_material, config_json, "
-                "total_rounds, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "total_rounds, book_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (session_id, title, source_material,
-                 json.dumps(cfg, ensure_ascii=False), total_rounds, now, now),
+                 json.dumps(cfg, ensure_ascii=False), total_rounds, book_id or "", now, now),
             )
             conn.commit()
         return self.get(session_id)
@@ -115,7 +125,7 @@ class SessionStore:
         "title", "source_material", "status", "phase", "config_json",
         "entity_count", "relation_count", "agent_count",
         "current_round", "total_rounds", "error",
-        "report_json", "optimization_report_json", "token_json",
+        "report_json", "optimization_report_json", "token_json", "book_id",
     })
 
     def update(self, session_id: str, **kwargs: Any) -> dict[str, Any] | None:
@@ -174,7 +184,7 @@ class SessionStore:
             rows = conn.execute(
                 "SELECT id, title, status, phase, entity_count, relation_count, "
                 "agent_count, current_round, total_rounds, config_json, error, "
-                "created_at, updated_at "
+                "book_id, created_at, updated_at "
                 "FROM deduction_sessions ORDER BY created_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()

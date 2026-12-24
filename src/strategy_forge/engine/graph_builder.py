@@ -7,6 +7,7 @@ Supports two modes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from collections.abc import Callable
@@ -22,6 +23,10 @@ from .models import Ontology
 from .preprocessor import DeductionPreprocessor
 
 logger = logging.getLogger(__name__)
+
+
+class ChunkExtractionCancelledError(Exception):
+    """书籍摄入取消信号（_extract_from_chunks 在块间检查 cancel_event 抛出）。"""
 
 
 _EXTRACT_PROMPT = """从以下文本中抽取实体和关系的三元组，返回 JSON 数组。
@@ -96,17 +101,7 @@ async def build_graph(
 
     client = LLMClient()
 
-    entity_type_names = [e.name for e in ontology.entities] if ontology else [
-        "Person", "Organization", "Event", "Concept", "Location"
-    ]
-    # P2-19: 确保 _UNKNOWN 在所有类型列表中（graph_builder prompt 中的安全阀）。
-    # 旧版条件 `len(...) < 10` 在类型数 ≥10 时不注入 → LLM 被迫给无法归类
-    # 的实体硬套类型。改为"缺则补"：有无本体都应保留安全阀。
-    if "_UNKNOWN" not in entity_type_names:
-        entity_type_names.append("_UNKNOWN")
-    relation_type_names = [r.name for r in ontology.relations] if ontology else [
-        "works_for", "involved_in", "located_in", "opposes", "supports"
-    ]
+    entity_type_names, relation_type_names = ontology_type_lists(ontology)
 
     if preprocessor and preprocessor.result:
         result = preprocessor.result
@@ -140,6 +135,24 @@ async def build_graph(
             entity_types=entity_type_names, relation_types=relation_type_names,
             entity_aliases=entity_aliases,
         )
+
+
+def ontology_type_lists(ontology: Ontology | None) -> tuple[list[str], list[str]]:
+    """ontology → (entity_types, relation_types)，含 _UNKNOWN 安全阀。
+
+    P2-19: _UNKNOWN 缺则补（prompt 安全阀：无法归类的实体填 _UNKNOWN 而
+    非硬套类型）。书籍摄入（book_ingest）与会话管线（build_graph）共用，
+    保证同一本书两次摄入的类型空间一致。
+    """
+    entity_type_names = [e.name for e in ontology.entities] if ontology else [
+        "Person", "Organization", "Event", "Concept", "Location"
+    ]
+    if "_UNKNOWN" not in entity_type_names:
+        entity_type_names.append("_UNKNOWN")
+    relation_type_names = [r.name for r in ontology.relations] if ontology else [
+        "works_for", "involved_in", "located_in", "opposes", "supports"
+    ]
+    return entity_type_names, relation_type_names
 
 
 def _chunk_meta(c: Any) -> dict[str, Any]:
@@ -179,7 +192,24 @@ async def _extract_from_chunks(
     client, chunks, graph, log_fn,
     entity_types, relation_types,
     entity_aliases: dict[str, Any] | None = None,
+    resume_results: dict[int, tuple[list, list]] | None = None,
+    on_result: Callable[[int, tuple[list, list, str]], None] | None = None,
+    cancel_event: Any = None,
 ) -> dict[str, int]:
+    """并发抽取 + 聚合写库。
+
+    P2（书籍摄入断点续传）新增三个可选参数：
+      - resume_results: {chunk_index: (entities, relations)} 已完成块结果
+        （仅 kind="ok"），命中的块跳过 LLM 调用直接复用；
+      - on_result: 每块抽取完成回调 (idx, (entities, relations, kind))，
+        调用方据此持久化检查点（书籍摄入按块落盘 graph_ckpt.json）；
+      - cancel_event: 取消信号——每块 LLM 调用前检查，置位后抛
+        ChunkExtractionCancelled 并取消尚未完成的兄弟任务。
+
+    异常语义修复：旧版 asyncio.gather 首异常即抛，但兄弟任务继续运行
+    （LLM 断连时其余块仍在捶打已死服务）。现异常/取消时显式 cancel
+    全部未完成任务并等待收尾，再向上抛。
+    """
     from strategy_forge.core.config import config
     from strategy_forge.core.llm_client import Message
 
@@ -231,6 +261,9 @@ async def _extract_from_chunks(
     _cap = max(5000, config.deduction_chunk_size)
 
     async def _chunk_call(text: str) -> str | None:
+        # P2: 取消检查——每块 LLM 调用前看一眼信号（书籍摄入取消响应）
+        if cancel_event is not None and cancel_event.is_set():
+            raise ChunkExtractionCancelledError()
         try:
             resp = await client.chat_json(
                 [Message(role="user", content=_chunk_base.replace("__TEXT__", text[:_cap]))],
@@ -273,7 +306,41 @@ async def _extract_from_chunks(
             return [], [], "empty"
         return entities, relations, "ok"
 
-    results = await asyncio.gather(*(_extract_one(i, t) for i, t in enumerate(texts)))
+    # P2: 断点续传——resume_results 命中的块直接复用（书籍摄入按块落盘后
+    # 重启/取消重试时跳过 LLM 调用）。仅 kind="ok" 结果入检查点，
+    # failed/parse_failed/empty 块在续传时重跑（期望得到更好结果）。
+    results: list[tuple[list, list, str] | None] = [None] * len(texts)
+    pending_idx: list[int] = []
+    for i in range(len(texts)):
+        if resume_results and i in resume_results:
+            ents, rels = resume_results[i]
+            results[i] = (ents, rels, "ok" if (ents or rels) else "empty")
+        else:
+            pending_idx.append(i)
+    if resume_results and pending_idx:
+        log_fn("graph",
+               f"  检查点续传: {len(texts) - len(pending_idx)}/{len(texts)} 块复用已抽结果")
+
+    async def _tracked(i: int) -> None:
+        r = await _extract_one(i, texts[i])
+        results[i] = r
+        if on_result is not None:
+            # 回调异常（如取消信号）向上传播，由 gather 守卫统一收尾
+            on_result(i, r)
+
+    if pending_idx:
+        tasks = [asyncio.create_task(_tracked(i)) for i in pending_idx]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # 修复：首异常（取消/连接错误）时取消全部未完成兄弟任务并等待
+            # 收尾——旧版 gather 直接抛，孤儿任务继续运行（LLM 断连时其余
+            # 块仍在捶打已死服务，且其异常无人检索）。
+            for t in tasks:
+                t.cancel()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
     # 先聚合再写库：多块抽取对同一实体会给出多条描述，它们是互补 facet 而非
     # 纠正。旧版逐块 upsert_entity 直接写库（后写覆盖），高频实体先出现的丰富

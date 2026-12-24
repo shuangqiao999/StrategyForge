@@ -71,6 +71,9 @@ class CreateSessionRequest(BaseModel):
     title: str = Field(default="", description="会话标题")
     source_material: str = Field(default="", description="种子材料/原文")
     config: dict[str, Any] = Field(default_factory=dict)
+    # P2: 书籍模式——引用已摄入的书籍资产（图谱/向量/intel 物化自书籍，
+    # source_material 可为空，突破内联材料 100k 字上限）
+    book_id: str = Field(default="", description="书籍资产 ID（可选）")
 
 
 class InterventionRequest(BaseModel):
@@ -137,14 +140,292 @@ async def upload_source_file(file: UploadFile = File(...)):
     }
 
 
+# ── 书籍资产（P2: 长书摄入一次，会话轻量引用） ──
+
+class BookCreateRequest(BaseModel):
+    title: str = Field(default="", description="书名")
+    text: str = Field(default="", description="全书文本")
+
+
+def _book_state(app):
+    """书籍摄入任务注册表（bid → Task）与取消事件（bid → Event）。"""
+    if not hasattr(app.state, "book_tasks"):
+        app.state.book_tasks = {}
+    if not hasattr(app.state, "book_cancels"):
+        app.state.book_cancels = {}
+    return app.state.book_tasks, app.state.book_cancels
+
+
+def _spawn_book_ingest(app, book_id: str) -> bool:
+    """后台摄入任务统一入口（幂等：已在运行返回 False）。
+
+    状态在任务创建前置为 ingesting（消除守卫→任务首行写状态之间的竞态
+    窗口，同 /optimize 的 P2-5 修复语义）。
+    """
+    from strategy_forge.engine.book_ingest import ingest_book
+
+    tasks, cancels = _book_state(app)
+    existing = tasks.get(book_id)
+    if existing is not None and not existing.done():
+        return False
+    engine = _get_engine_from_app(app)
+    store = engine.book_store
+    rec = store.get(book_id)
+    if rec is None or rec.get("status") not in ("pending", "failed"):
+        return False
+    source_path = engine.book_dir(book_id) / "source.txt"
+    if not source_path.exists():
+        raise HTTPException(404, f"书籍原文缺失: {book_id}")
+    text = source_path.read_text(encoding="utf-8")
+
+    ev = asyncio.Event()
+    cancels[book_id] = ev
+    store.update(book_id, status="ingesting", error="")
+
+    def _log(phase: str, msg: str) -> None:
+        logger.info("[Book %s] %s: %s", book_id, phase, msg)
+
+    def _progress(info: dict) -> None:
+        with contextlib.suppress(Exception):
+            store.update(book_id,
+                         progress_json=json.dumps(info, ensure_ascii=False))
+
+    async def _task():
+        try:
+            await ingest_book(
+                book_dir=engine.book_dir(book_id), store=store,
+                book_id=book_id, text=text, title=rec.get("title", ""),
+                log_fn=_log, progress_cb=_progress, cancel_event=ev)
+        except Exception:
+            # ingest_book 内部已置 failed + error；此处仅兜底日志
+            logger.exception("[Book] 摄入任务异常退出")
+        finally:
+            if cancels.get(book_id) is ev:
+                cancels.pop(book_id, None)
+
+    task = _spawn_bg_task(app, _task())
+    tasks[book_id] = task
+    return True
+
+
+def _register_book(app, *, title: str, text: str) -> dict[str, Any]:
+    """注册书籍（内容哈希寻址幂等）+ 落盘原文 + 启动后台摄入。"""
+    from strategy_forge.engine.book_ingest import content_hash, make_book_id
+
+    engine = _get_engine_from_app(app)
+    store = engine.book_store
+    book_id = make_book_id(text)
+    existing = store.get(book_id)
+    if existing is not None:
+        status = existing.get("status")
+        if status == "ready":
+            return {"book_id": book_id, "status": "ready", "reused": True}
+        if status == "ingesting":
+            return {"book_id": book_id, "status": "ingesting", "reused": True}
+        # pending/failed：复用记录，落盘原文后续传
+        title = title or existing.get("title", "")
+    else:
+        store.create(book_id, title, content_hash(text), source_chars=len(text))
+    # 原文落盘（摄入任务从磁盘读取；端点内同步写避免任务竞读）
+    book_dir = engine.book_dir(book_id)
+    book_dir.mkdir(parents=True, exist_ok=True)
+    src_path = book_dir / "source.txt"
+    if not src_path.exists():
+        src_path.write_text(text, encoding="utf-8")
+    _spawn_book_ingest(app, book_id)
+    return {"book_id": book_id, "status": "ingesting",
+            "reused": existing is not None}
+
+
+@router.post("/book")
+async def create_book(req: BookCreateRequest, request: Request):
+    """JSON 文本建书：内容哈希寻址，重复上传同书幂等复用。"""
+    if not (req.text or "").strip():
+        raise HTTPException(400, "书籍文本为空")
+    if len(req.text) > _EXTRACT_CAP:
+        raise HTTPException(400, f"书籍文本超过 {_EXTRACT_CAP} 字上限")
+    return _register_book(request.app, title=(req.title or "").strip(),
+                          text=req.text)
+
+
+@router.post("/book/upload")
+async def upload_book(file: UploadFile = File(...), request: Request = None):
+    """文件建书：同 /upload 的提取管线，但不做 100k 内联截断（书籍无上限，
+    仍受 20MB 文件与 1M 字提取上限约束）。"""
+    filename = (file.filename or "").strip()
+    if not filename:
+        raise HTTPException(400, "文件名为空")
+    suffix = Path(filename).suffix.lower()
+    if suffix not in _ALLOWED_EXT:
+        raise HTTPException(400, f"不支持的文件类型: {suffix}")
+    fd, tmp_path = tempfile.mkstemp(suffix=suffix)
+    try:
+        total = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_UPLOAD:
+                raise HTTPException(400, "文件超过 20MB 限制")
+            written = os.write(fd, chunk)
+            if written != len(chunk):
+                raise HTTPException(500, "临时文件写入不完整（短写）")
+    finally:
+        os.close(fd)
+    try:
+        full_text = _extract_text_from_file(tmp_path, suffix)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, f"文本提取失败: {e}") from e
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+    if not full_text.strip():
+        raise HTTPException(400, "文件未提取到文本内容")
+    title = Path(filename).stem
+    return _register_book(request.app, title=title, text=full_text)
+
+
+@router.get("/books")
+async def list_books(limit: int = Query(100, ge=1, le=500), request: Request = None):
+    engine = _get_engine(request)
+    return engine.book_store.list_all(limit=limit)
+
+
+@router.get("/book/{book_id}")
+async def get_book(book_id: str, request: Request):
+    """书籍详情：状态/进度/统计 + 章节索引（P3 分支点选择器的数据源）。"""
+    engine = _get_engine(request)
+    rec = engine.book_store.get(book_id)
+    if rec is None:
+        raise HTTPException(404, "Book not found")
+    from strategy_forge.engine.book_ingest import load_book_meta
+    meta = load_book_meta(engine.book_dir(book_id)) or {}
+    chapters = meta.get("chapters") or []
+    return {
+        **rec,
+        "chapter_count": len(chapters),
+        "chapters": chapters,
+        "has_source": (engine.book_dir(book_id) / "source.txt").exists(),
+    }
+
+
+@router.post("/book/{book_id}/retry")
+async def retry_book(book_id: str, request: Request):
+    """重试/续传摄入（pending/failed 状态；断点从 meta+检查点恢复）。"""
+    engine = _get_engine(request)
+    rec = engine.book_store.get(book_id)
+    if rec is None:
+        raise HTTPException(404, "Book not found")
+    if rec.get("status") == "ready":
+        raise HTTPException(409, "书籍已就绪，无需重试")
+    if not _spawn_book_ingest(request.app, book_id):
+        raise HTTPException(409, "该书籍的摄入任务正在运行中")
+    return {"book_id": book_id, "status": "ingesting"}
+
+
+@router.post("/book/{book_id}/cancel")
+async def cancel_book(book_id: str, request: Request):
+    """取消摄入（进度已持久化，可重试断点续传）。"""
+    _, cancels = _book_state(request.app)
+    ev = cancels.get(book_id)
+    if ev is not None:
+        ev.set()
+        return {"cancelled": True}
+    return {"cancelled": False}
+
+
+@router.delete("/book/{book_id}")
+async def delete_book(book_id: str, request: Request):
+    """删除书籍资产：取消运行中任务 → 删 LanceDB 表 → 删目录 → 删注册行。
+
+    已物化的会话不受影响（图谱/溯源是复制品）；后续新会话引用将被拒绝。
+    """
+    engine = _get_engine(request)
+    rec = engine.book_store.get(book_id)
+    if rec is None:
+        raise HTTPException(404, "Book not found")
+    tasks, cancels = _book_state(request.app)
+    task = tasks.get(book_id)
+    if task is not None and not task.done():
+        raise HTTPException(409, "该书籍正在摄入中，请先取消再删除")
+    # 有运行中会话引用时拒绝（物化中的会话依赖书籍目录）
+    try:
+        for s in engine.session_store.list_all(limit=500):
+            if s.get("book_id") == book_id and s.get("status") in _RUNNING_STATUSES:
+                raise HTTPException(
+                    409, f"会话 {s.get('id')} 正在使用该书籍（状态 "
+                         f"{s.get('status')}），无法删除")
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("[Book] 引用会话检查失败（继续删除）", exc_info=True)
+    ev = cancels.get(book_id)
+    if ev is not None:
+        ev.set()
+    # 清理共享 LanceDB 的书籍 chunk 表
+    try:
+        from strategy_forge.core.config import config as _cfg
+        from strategy_forge.engine.preprocessor import DeductionPreprocessor
+        pp = DeductionPreprocessor(_cfg.project_root, "_book_cleanup")
+        pp.drop_table(f"book_chunks_{book_id}")
+        pp.close()
+    except Exception as e:
+        logger.warning("[Book] LanceDB 表清理失败（不影响删除）: %s", e)
+    import shutil
+    shutil.rmtree(engine.book_dir(book_id), ignore_errors=True)
+    engine.book_store.delete(book_id)
+    return {"deleted": book_id}
+
+
+def reconcile_books(app) -> int:
+    """启动时对账僵尸书籍：ingesting → failed（可重试断点续传）。
+
+    同 reconcile_zombie_sessions：进程崩溃/重启后内存任务消失，但注册表
+    状态停留在 ingesting——前端永远显示"摄入中"且 retry 被运行守卫拦截。
+    """
+    engine = _get_engine_from_app(app)
+    fixed = 0
+    try:
+        books = engine.book_store.list_all(limit=500)
+    except Exception:
+        logger.exception("[StrategyForge] 启动对账：读取书籍列表失败")
+        return 0
+    for b in books:
+        if (b.get("status") or "") == "ingesting":
+            try:
+                engine.book_store.update(
+                    b["book_id"], status="failed",
+                    error="书籍摄入因后端进程重启而中断（点击重试可断点续传）")
+                fixed += 1
+            except Exception:
+                logger.exception("[StrategyForge] 启动对账：书籍 %s 处理失败",
+                                 b.get("book_id"))
+    if fixed:
+        logger.warning("[StrategyForge] 启动对账：%d 本僵尸书籍已置为 failed", fixed)
+    return fixed
+
+
 # ── Session CRUD ──
 
 @router.post("/session")
 async def create_session(req: CreateSessionRequest, request: Request):
     engine = _get_engine(request)
-    session = engine.create_session(req.title, req.source_material, req.config)
+    # P2: 书籍模式校验——书籍必须存在且摄入完成（ready）才能引用
+    book_id = (req.book_id or "").strip()
+    if book_id:
+        rec = engine.book_store.get(book_id)
+        if rec is None:
+            raise HTTPException(404, f"书籍不存在: {book_id}")
+        if rec.get("status") != "ready":
+            raise HTTPException(409, f"书籍尚未就绪（当前状态: {rec.get('status')}），"
+                                     "请等待摄入完成或重试摄入")
+    session = engine.create_session(req.title, req.source_material, req.config,
+                                    book_id=book_id)
     return {
-        "id": session.id, "title": session.title,
+        "id": session.id, "title": session.title, "book_id": session.book_id,
         "status": session.status.value, "created_at": session.created_at,
     }
 
@@ -156,7 +437,7 @@ async def get_session(session_id: str, request: Request):
     if session is None:
         raise HTTPException(404, "Session not found")
     return {
-        "id": session.id, "title": session.title,
+        "id": session.id, "title": session.title, "book_id": session.book_id,
         "status": session.status.value, "phase": session.phase.value,
         "entity_count": session.entity_count, "relation_count": session.relation_count,
         "agent_count": session.agent_count, "current_round": session.current_round,

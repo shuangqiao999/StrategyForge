@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from strategy_forge.core.config import config
+from strategy_forge.storage.book_store import BookStore
 from strategy_forge.storage.graph_store import DeductionGraphStore
 from strategy_forge.storage.session_store import SessionStore
 
@@ -32,6 +33,8 @@ class DeductionEngine:
         self._data_dir.mkdir(parents=True, exist_ok=True)
 
         self.session_store = SessionStore(self._data_dir / "sessions.db")
+        # P2: 书籍资产注册表（data/books/books.db；书籍实体数据在 data/books/<bid>/）
+        self.book_store = BookStore(self._data_dir / "books" / "books.db")
         self.graph: DeductionGraphStore | None = None
         self._graph_sid: str | None = None
         self._graph_lock = threading.Lock()
@@ -89,11 +92,45 @@ class DeductionEngine:
         return self._data_dir
 
     def create_session(self, title: str, source_material: str,
-                       config: dict[str, Any] | None = None) -> DeductionSession:
+                       config: dict[str, Any] | None = None,
+                       book_id: str = "") -> DeductionSession:
         import uuid
         sid = uuid.uuid4().hex[:12]
-        data = self.session_store.create(sid, title, source_material, config)
+        data = self.session_store.create(sid, title, source_material, config,
+                                         book_id=book_id)
         return self._row_to_session(data)
+
+    # ── P2: 书籍资产物化 ──
+
+    @property
+    def books_dir(self) -> Path:
+        """书籍资产根目录（data/books/）。"""
+        return self._data_dir / "books"
+
+    def book_dir(self, book_id: str) -> Path:
+        return self.books_dir / book_id
+
+    def _materialize_book(self, session_id: str, book_id: str) -> None:
+        """把书籍图谱资产（Kuzu 库 + 溯源 sidecar）复制进会话图谱目录。
+
+        在 engine.start 打开会话图谱（get_graph）之前调用——Kuzu 库打开
+        后不可被外部文件操作干扰，故物化必须先于开库。幂等：会话图谱
+        目录已有内容（重跑/断点续推场景）则跳过复制，不覆盖推演产物。
+        """
+        import shutil
+        src_graph = self.book_dir(book_id) / "graph" / "kuzu"
+        if not src_graph.exists():
+            raise FileNotFoundError(
+                f"书籍图谱资产缺失（book_id={book_id}），请重新摄入该书籍")
+        dst_root = self._data_dir / "graphs" / session_id
+        dst_graph = dst_root / "kuzu"
+        if not (dst_graph.exists() and any(dst_graph.iterdir())):
+            dst_root.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_graph, dst_graph)
+        src_prov = self.book_dir(book_id) / "graph" / "provenance.json"
+        dst_prov = dst_root / "provenance.json"
+        if src_prov.exists() and not dst_prov.exists():
+            shutil.copy2(src_prov, dst_prov)
 
     def get_session(self, session_id: str) -> DeductionSession | None:
         data = self.session_store.get(session_id)
@@ -194,6 +231,16 @@ class DeductionEngine:
         if session.status in (SessionStatus.SIMULATING, SessionStatus.REPORTING):
             return session
 
+        # P2: 书籍模式——先物化书籍图谱资产（必须在 get_graph 开库之前，
+        # Kuzu 库打开后不可被外部文件操作干扰）
+        if session.book_id:
+            try:
+                self._materialize_book(session_id, session.book_id)
+            except FileNotFoundError as e:
+                self.store.update(session_id, status=SessionStatus.FAILED.value,
+                                  error=str(e)[:500])
+                raise
+
         graph = self.get_graph(session_id)
 
         # 修复（第二轮审计）：failed 会话也允许断点恢复——推演中途的瞬时
@@ -252,6 +299,7 @@ class DeductionEngine:
             id=data["id"],
             title=data.get("title", ""),
             source_material=data.get("source_material", ""),
+            book_id=data.get("book_id", "") or "",
             status=SessionStatus(data.get("status", "created")),
             phase=phase,
             entity_count=data.get("entity_count", 0),
@@ -267,3 +315,4 @@ class DeductionEngine:
     def close(self) -> None:
         self.close_graph()
         self.session_store.close()
+        self.book_store.close()

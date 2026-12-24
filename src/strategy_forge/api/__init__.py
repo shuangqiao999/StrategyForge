@@ -43,11 +43,16 @@ if _extra_origins:
 async def lifespan(app: FastAPI):
     # 修复（A6/P2-14）：启动对账——上次进程崩溃/重启遗留的"运行中"僵尸
     # 会话统一置 failed，否则前端永远显示推演中且 /start 被 409 拦截。
-    from .routes import reconcile_zombie_sessions
+    from .routes import reconcile_books, reconcile_zombie_sessions
     try:
         reconcile_zombie_sessions(app)
     except Exception:
         logger.exception("[StrategyForge] 启动对账失败（不影响服务启动）")
+    # P2: 书籍摄入对账——ingesting 残留置 failed（可重试断点续传）
+    try:
+        reconcile_books(app)
+    except Exception:
+        logger.exception("[StrategyForge] 书籍对账失败（不影响服务启动）")
     yield
 
 

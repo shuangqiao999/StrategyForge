@@ -248,6 +248,9 @@ class DeductionOrchestrator:
         self._max_actions: int = 3
         self._quick_mode: bool = False
         self._goal_resolution: str = ""
+        # P2: 书籍模式（book_id 非空）——本体/图谱/情报在书籍摄入时已完成，
+        # 会话启动时只物化资产（引擎已复制图目录），跳过重复摄入
+        self._book_id: str = str(getattr(session, "book_id", "") or "")
 
     async def run(self) -> DeductionSession:
         import time as _time
@@ -566,6 +569,13 @@ class DeductionOrchestrator:
     async def _phase1_ontology(self) -> None:
         _current_phase.set("ontology")
         self._check_cancel()
+        # P2: 书籍模式——本体已在书籍摄入时生成并持久化（meta.json），跳过
+        if self._book_id:
+            self._log("ontology", "书籍模式: 本体随书籍资产提供，跳过生成")
+            self.store.update(self.session.id,
+                              status=SessionStatus.GRAPH_RUNNING.value,
+                              phase=DeductionPhase.GRAPH.value)
+            return
         self._log("ontology", "阶段1: 本体生成开始")
         self.store.update(self.session.id,
                           status=SessionStatus.ONTOLOGY_RUNNING.value,
@@ -644,6 +654,10 @@ class DeductionOrchestrator:
             self._log("quantify", f"规则包加载失败，回退叙事模式: {e}")
 
     async def _phase2_graph(self) -> None:
+        # P2: 书籍模式——图谱/向量/intel 随书籍资产提供，这里只做物化装配
+        if self._book_id:
+            await self._phase2_book()
+            return
         _current_phase.set("graph")
         self._check_cancel()
         self._log("graph", "阶段2: GraphRAG 知识图谱构建开始")
@@ -772,6 +786,79 @@ class DeductionOrchestrator:
             except Exception as e:
                 logger.warning("[Orchestrator] 叙事模式分类失败: %s", e)
                 self._intel_list = []
+
+    async def _phase2_book(self) -> None:
+        """书籍模式阶段2：物化书籍资产（跳过预处理/抽取/情报分类）。
+
+        图谱（Kuzu + 溯源 sidecar）已由 engine.start 在开库前复制到会话
+        目录；这里装配检索层：
+          1. 挂载书籍 chunk 表（book_chunks_<bid>，跨会话共享只读）+
+             初始化会话私有事件表；
+          2. 从 meta.json 重建 PreprocessResult（章节索引/别名/频次——
+             注册中心与报告器依赖）；
+          3. 加载摄入时计算的故事角色分类（intel.json）。
+        """
+        _current_phase.set("graph")
+        self._check_cancel()
+        self._log("graph", f"书籍模式: 物化书籍资产 (book_id={self._book_id})")
+
+        from strategy_forge.core.config import config
+
+        from .book_ingest import load_book_meta
+        from .preprocessor import DeductionPreprocessor, PreprocessResult
+
+        book_dir = config.deduction_data_dir / "books" / self._book_id
+        meta = load_book_meta(book_dir) or {}
+
+        preprocessor = DeductionPreprocessor(
+            workspace_root=config.project_root,
+            session_id=self.session.id,
+        )
+        table_name = meta.get("chunk_table") or f"book_chunks_{self._book_id}"
+        if not preprocessor.attach_chunk_table(table_name):
+            self._log("graph",
+                      f"⚠️ 书籍 chunk 表不可用（{table_name}），原文召回降级")
+        # 重建预处理结果（注册中心别名词典/报告器章节索引依赖）
+        aliases = {k: set(v or [])
+                   for k, v in (meta.get("entity_aliases") or {}).items()}
+        preprocessor.set_result(PreprocessResult(
+            session_id=self.session.id,
+            chunks=[],
+            high_freq_entities={},
+            low_freq_entities={},
+            entity_aliases=aliases,
+            total_chunks=int(meta.get("total_chunks") or 0),
+            total_entities=len(aliases),
+            entity_frequencies=dict(meta.get("entity_frequencies") or {}),
+            entity_chunk_coverage=dict(meta.get("entity_chunk_coverage") or {}),
+            chapters=list(meta.get("chapters") or []),
+        ))
+        self._preprocessor = preprocessor
+
+        # 故事角色分类（书籍摄入时计算，全会话共享；缺失降级为空）
+        self._intel_list: list[dict] = []
+        intel_path = book_dir / "intel.json"
+        if intel_path.exists():
+            try:
+                self._intel_list = (
+                    _json.loads(intel_path.read_text(encoding="utf-8")).get("intel")
+                    or [])
+            except Exception as e:
+                logger.warning("[Orchestrator] 书籍 intel 读取失败（降级）: %s", e)
+        if self._intel_list:
+            self._log("graph", f"书籍情报: 载入 {len(self._intel_list)} 条角色分类")
+
+        e_count = self.graph.count_entities()
+        r_count = self.graph.count_relations()
+        self.session.entity_count = e_count
+        self.session.relation_count = r_count
+        self._log("graph",
+                  f"书籍图谱物化完成: {e_count} 实体, {r_count} 关系, "
+                  f"{len(meta.get('chapters') or [])} 章节")
+        self.store.update(self.session.id, entity_count=e_count,
+                          relation_count=r_count,
+                          status=SessionStatus.AGENTS_RUNNING.value,
+                          phase=DeductionPhase.AGENTS.value)
 
     def _merge_sorter_aliases(self) -> None:
         merged_total = 0

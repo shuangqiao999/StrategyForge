@@ -35,12 +35,15 @@ class PreprocessResult:
 
 
 class DeductionPreprocessor:
-    def __init__(self, workspace_root: str | Path, session_id: str) -> None:
+    def __init__(self, workspace_root: str | Path, session_id: str,
+                 table_name: str | None = None) -> None:
 
         ws = Path(workspace_root)
         self.workspace_root = ws
         self.session_id = session_id
-        self.table_name = f"deduction_chunks_{session_id}"
+        # P2: 书籍摄入用独立表名（book_chunks_<bid>，跨会话共享）；
+        # 会话默认 deduction_chunks_<sid>（会话私有，随会话删除清理）
+        self.table_name = table_name or f"deduction_chunks_{session_id}"
         # 嵌入文本前缀长度：默认跟随 chunk_size（覆盖整块）；可用 FORGE_INDEX_PREFIX_LEN 显式覆盖。
         # 注意：前缀需适配嵌入模型上下文窗口——大上下文模型（如 qwen3-embedding）可覆盖整块。
         from strategy_forge.core.providers import registry as _reg
@@ -177,6 +180,88 @@ class DeductionPreprocessor:
         ])
         self._event_table_name = f"deduction_events_{self.session_id}"
         self._event_table = self._create_or_open(self._event_table_name, schema)
+
+    # ── P2: 书籍资产模式（chunk 表挂载，不重建索引） ──
+
+    def set_result(self, result: PreprocessResult) -> None:
+        """注入重建的预处理结果（书籍模式：结果在书籍摄入时构建并持久化，
+        会话物化时从 meta.json 重建，供注册中心/报告器使用）。"""
+        self._result = result
+
+    def attach_chunk_table(self, table_name: str) -> bool:
+        """挂载已存在的 chunk 表（书籍摄入产物 book_chunks_<bid>）做检索。
+
+        书籍会话不重跑 preprocess——chunk 向量/FTS 索引在摄入时已建好，
+        所有引用该书的会话共享同一张表（只读）。挂载后 retrieve_for_entity
+        等检索路径照常工作；事件表按需初始化（会话私有，写入不污染书籍资产）。
+        表不存在/打开失败返回 False（调用方降级为无原文召回）。
+        """
+        if self._db is None:
+            return False
+        try:
+            if table_name not in self._db.table_names():
+                return False
+            table = self._db.open_table(table_name)
+        except Exception as e:
+            logger.warning("[Preprocessor] attach_chunk_table 失败 (%s): %s",
+                           table_name, e)
+            return False
+        self._table = table
+        # 向量维度（检索阈值/嵌入缓存依赖 _dim > 0）
+        try:
+            for f in table.schema:
+                if f.name == "vector":
+                    self._dim = int(f.type.list_size)
+                    break
+        except Exception:
+            pass
+        try:
+            names = set(table.schema.names)
+        except Exception:
+            names = set()
+        self._table_has_coords = "chapter_index" in names
+        # FTS 索引存在性精确探测：仅当真有 FTS 索引才启用混合检索。
+        # （vector IVF 索引也在 list_indices 里，误判会让 hybrid 查询
+        # 抛异常→整实体召回静默归零，比纯向量更糟。）
+        self._fts_ready = False
+        try:
+            for ix in table.list_indices():
+                if str(getattr(ix, "index_type", "")).upper() == "FTS":
+                    self._fts_ready = True
+                    break
+        except Exception:
+            pass
+        # 事件表（会话私有）按需初始化——simulator/reporter 写入依赖它
+        if self._dim > 0:
+            try:
+                self._ensure_event_table(self._dim)
+            except Exception as e:
+                logger.warning("[Preprocessor] 事件表初始化失败: %s", e)
+        logger.info("[Preprocessor] 已挂载书籍 chunk 表 %s (dim=%d, fts=%s)",
+                    table_name, self._dim, self._fts_ready)
+        return True
+
+    def drop_table(self, name: str) -> None:
+        """删除指定表（书籍摄入续传保护：写入中途崩溃的残留表重建前清掉）。"""
+        if self._db is None:
+            return
+        try:
+            if name in self._db.table_names():
+                self._db.drop_table(name)
+                logger.info("[Preprocessor] Dropped table: %s", name)
+        except Exception as e:
+            logger.warning("[Preprocessor] Failed to drop %s: %s", name, e)
+
+    def table_row_count(self, name: str) -> int:
+        """表行数（书籍摄入幂等判断：表存在且有行才算索引完成）。"""
+        if self._db is None:
+            return 0
+        try:
+            if name not in self._db.table_names():
+                return 0
+            return int(self._db.open_table(name).count_rows())
+        except Exception:
+            return 0
 
     # ── Sync Embedding (no asyncio) ──
 

@@ -36,6 +36,7 @@ apps/strategy-forge/src-tauri/resources/strategy-forge-backend/
 /data/lancedb/
 /data/graphs/
 /data/ensembles/
+/data/books/
 
 # ===== 验证/测试临时产物（离线验证脚本输出，不入库） =====
 /data/_test_*
