@@ -734,7 +734,6 @@
       },
       "opinion_dynamics": {
         "target_metrics": [
-          "brand",
           "morale"
         ],
         "epsilon": 0.2,
@@ -1118,22 +1117,9 @@
           }
         }
       },
-      "opinion_dynamics": {
-        "target_metrics": [
-          "support_rate",
-          "unity"
-        ],
-        "epsilon": 0.12,
-        "graph_type": "complete",
-        "norm_range": [
-          0,
-          100
-        ]
-      },
       "pipeline": {
         "order": [
           "finite_state_machine",
-          "opinion_dynamics",
           "ode_engine"
         ],
         "conditionals": {}
@@ -1838,7 +1824,8 @@
       "tech_lead": 15,
       "chip_stock": 15,
       "talent_pool": 10,
-      "patent_barrier": 10
+      "patent_barrier": 10,
+      "commercialization": 10
     },
     "actions": [
       "invest_rd",
@@ -1995,21 +1982,9 @@
           }
         }
       },
-      "opinion_dynamics": {
-        "target_metrics": [
-          "tech_lead"
-        ],
-        "epsilon": 0.2,
-        "graph_type": "complete",
-        "norm_range": [
-          0,
-          100
-        ]
-      },
       "pipeline": {
         "order": [
           "finite_state_machine",
-          "opinion_dynamics",
           "ode_engine"
         ],
         "conditionals": {}
@@ -2262,7 +2237,6 @@
       },
       "opinion_dynamics": {
         "target_metrics": [
-          "public_trust",
           "narrative_dominance"
         ],
         "epsilon": 0.15,
@@ -2748,7 +2722,10 @@
         "supply": "ode",
         "cash_flow": "ode",
         "supply_chain": "ode",
-        "tech_lead": "ode"
+        "tech_lead": "ode",
+        "strength": "ode",
+        "energy_resource": "ode",
+        "grain_resource": "ode"
       },
       "ode_engine": {
         "equations": {
@@ -2801,9 +2778,7 @@
       },
       "opinion_dynamics": {
         "target_metrics": [
-          "public_trust",
-          "morale",
-          "support_rate"
+          "morale"
         ],
         "epsilon": 0.07,
         "graph_type": "spatial",
