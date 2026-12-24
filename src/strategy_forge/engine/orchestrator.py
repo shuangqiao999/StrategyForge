@@ -628,14 +628,14 @@ class DeductionOrchestrator:
         self._preprocessor = preprocessor
 
         from .graph_builder import build_graph
-        await build_graph(
+        gstats = await build_graph(
             source=self.session.source_material,
             graph=self.graph,
             ontology=self.session.ontology,
             log_fn=self._log,
             preprocessor=preprocessor,
             entity_aliases=getattr(presult, "entity_aliases", None) or None,
-        )
+        ) or {}
 
         e_count = self.graph.count_entities()
         r_count = self.graph.count_relations()
@@ -643,6 +643,24 @@ class DeductionOrchestrator:
         self.session.relation_count = r_count
 
         self._log("graph", f"图谱构建完成: {e_count} 实体, {r_count} 关系")
+
+        # ── 产出预检（快速失败）：材料 substantial 而抽取过浅 → 立即报错并给出
+        # 准确诊断。旧版无此守卫：主内容块 LLM 抽取失败被静默跳过后，管线带着
+        # 残缺图谱（几个实体）继续走阶段3，几分钟后才报误导性的「0 个智能体，
+        # 请检查 LLM 服务状态」——而阶段1 本体构建已成功，连接根本正常，真正
+        # 问题是抽取过浅/无核心博弈者。快速失败既省时又给对诊断方向。
+        _src_len = len(self.session.source_material or "")
+        if _src_len > 2000 and e_count <= 3:
+            _failed = gstats.get("failed", 0)
+            _chunks = gstats.get("chunks", 0)
+            _hint = f"（{_chunks} 个语义块中 {_failed} 块抽取失败）" if _chunks else ""
+            raise RuntimeError(
+                f"阶段2实体抽取异常稀疏：{_src_len} 字材料仅抽出 {e_count} 个实体{_hint}。"
+                f"该信息密度的材料通常包含远多于 {e_count} 个博弈实体，"
+                f"疑似 LLM 输出被截断、响应超时或返回格式异常"
+                f"（阶段1 本体构建已成功，说明 LLM 连接本身正常）。"
+                f"请检查模型响应速度/上下文长度/超时配置后重试。")
+
         if e_count == 0:
             self._log("graph", "⚠️ 图谱未提取到任何实体——种子材料可能过短或格式无法解析")
         self.store.update(self.session.id, entity_count=e_count, relation_count=r_count,
@@ -787,10 +805,24 @@ class DeductionOrchestrator:
         # 同语义。LLM 部分故障时注册中心可能全部 DISCARD → persons 空 →
         # agents 空；旧版直接 agent_count=0 进 Phase 4，产出零动作空报告且
         # 状态标 complete，用户无从得知根因。现立即失败并给出根因提示。
+        # 修复（本次）：报错按根因分流——「无 tier1 核心博弈者」（抽取过浅/分级
+        # 过严）与「候选实体人设生成全部失败」（LLM 连接/解析故障）是两回事，
+        # 旧版笼统报「请检查 LLM 服务状态」会误导排查方向。
         if not agents:
-            raise RuntimeError(
-                f"智能体生成失败：0 个智能体（注册中心保留 {entity_registry.kept}/"
-                f"{entity_registry.total} 实体）。请检查 LLM 服务状态后重试")
+            t1n = len(entity_registry.get_tier1())
+            t2n = len(entity_registry.get_tier2())
+            detail = (f"注册中心保留 {entity_registry.kept}/{entity_registry.total} 实体"
+                      f"（一级核心博弈者={t1n}，二级次级={t2n}）。")
+            if t1n == 0:
+                _t2names = "、".join(e.name for e in entity_registry.get_tier2()[:5])
+                detail += (f"无一级核心博弈者可生成智能体——保留实体均为二级/三级参与者"
+                           f"（{_t2names or '无'} 等）。这通常源于阶段2 实体抽取过浅"
+                           f"（核心博弈方未被识别）或 L2 分级过严，"
+                           f"请检查种子材料信息密度与实体抽取质量。")
+            else:
+                detail += (f"有 {t1n} 个一级核心博弈者，但其人设生成全部失败，"
+                           f"请检查 LLM 连接或模型配置。")
+            raise RuntimeError(f"智能体生成失败：0 个智能体。{detail}")
         self.session.agent_count = len(agents)
         self._agents = agents
         self._pre_goals = pre_goals

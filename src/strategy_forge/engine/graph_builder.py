@@ -79,13 +79,17 @@ async def build_graph(
     log_fn: Callable[[str, str], None],
     preprocessor: DeductionPreprocessor | None = None,
     entity_aliases: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, int]:
     """构建知识图谱。
 
     P1-3: 新增可选 entity_aliases（标准名 → 别名集合，来自预处理器的
     高频实体聚合），传入后抽取阶段会做别名归一（写库前经反向索引归一到
     标准名，保证同一实体不会因别名分裂成两个 ID），且 prompt 会注入真实
     的候选清单/别名映射而非"(无限制)"/"{}"。
+
+    返回抽取统计 {entities, relations, chunks, failed, empty}——orchestrator
+    阶段2 用它做产出预检（材料 substantial 而抽取过浅 → 快速失败并给出
+    准确诊断，而不是带着残缺图谱走进阶段3 报误导性错误）。
     """
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
@@ -109,7 +113,7 @@ async def build_graph(
     if preprocessor and preprocessor.result:
         result = preprocessor.result
         log_fn("graph", f"全量语义分块抽取: {len(result.chunks)} 个语义块")
-        await _extract_from_chunks(
+        return await _extract_from_chunks(
             client=client, chunks=result.chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
             entity_aliases=entity_aliases,
@@ -122,7 +126,7 @@ async def build_graph(
         chunker = TextChunker(strategy="paragraph", max_chunk_size=_cs)
         chunks = [c.content for c in chunker.chunk(source)]
         log_fn("graph", f"回退模式: {len(chunks)} 个语义块")
-        await _extract_from_chunks(
+        return await _extract_from_chunks(
             client=client, chunks=chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
             entity_aliases=entity_aliases,
@@ -133,7 +137,7 @@ async def _extract_from_chunks(
     client, chunks, graph, log_fn,
     entity_types, relation_types,
     entity_aliases: dict[str, Any] | None = None,
-) -> None:
+) -> dict[str, int]:
     from strategy_forge.core.config import config
     from strategy_forge.core.providers import registry as _reg
     from strategy_forge.core.llm_client import Message
@@ -160,6 +164,9 @@ async def _extract_from_chunks(
 
     total_entities = 0
     total_relations = 0
+    failed_chunks = 0       # LLM 调用失败（非连接错误，客户端内部已重试过）
+    parse_failed_chunks = 0  # 拿到内容但 JSON 解析失败（截断/格式异常）
+    empty_chunks = 0        # 解析成功但 0 实体 0 关系（可能是合法无博弈实体块）
     # 构建全文概览：从 chunks 多处采样
     texts = [(c if isinstance(c, str) else c.content) for c in chunks]
     _n = len(texts)
@@ -178,9 +185,10 @@ async def _extract_from_chunks(
 
     # 并发抽取（上限由全局 Semaphore 控制），随后按原顺序写库
 
+    _cap = max(5000, config.deduction_chunk_size)
+
     async def _chunk_call(text: str) -> str | None:
         try:
-            _cap = max(5000, config.deduction_chunk_size)
             resp = await client.chat_json(
                 [Message(role="user", content=_chunk_base.replace("__TEXT__", text[:_cap]))],
                 system=system, schema_name="graph_extract", temperature=0,
@@ -192,17 +200,51 @@ async def _extract_from_chunks(
             logger.warning("[Graph] Chunk extract failed: %s", e)
             return None
 
-    texts = [(c if isinstance(c, str) else c.content) for c in chunks]
-    contents = await asyncio.gather(*(_chunk_call(t) for t in texts))
+    async def _extract_one(idx: int, text: str) -> tuple[list, list, str]:
+        """单块：调用 + 解析。返回 (entities, relations, kind)。
 
-    for i, content in enumerate(contents):
+        kind ∈ {"ok", "failed", "parse_failed", "empty"}：
+          - failed:       LLM 调用失败（客户端内部已重试；temperature=0 确定性
+                          解码下本层重试只会产出相同结果，故不重试）
+          - parse_failed: 拿到内容但 JSON 解析失败（输出截断/格式异常——主内容
+                          块丢失的头号嫌疑，旧版与合法空块一样被静默跳过）
+          - empty:        解析成功但 0 实体 0 关系（可能是合法无博弈实体块）
+          - ok:           正常抽出实体/关系
+        调用方按 kind 聚合，并在阶段2产出预检中显式暴露，避免整块内容被静默
+        丢弃后管线带着残缺图谱走到阶段3 报误导性的「0 个智能体」。
+        """
+        content = await _chunk_call(text)
         if not content:
-            continue
+            return [], [], "failed"
         try:
-            entities, relations = _parse_extraction(content)
+            data = extract_json(content)
         except Exception as e:
-            logger.warning("[Graph] Chunk %d parse failed: %s", i, e)
+            logger.warning("[Graph] Chunk %d extract_json 异常: %s", idx, e)
+            return [], [], "parse_failed"
+        if data is None:
+            logger.warning("[Graph] Chunk %d JSON 解析失败（输出截断或格式异常，len=%d）",
+                           idx, len(content))
+            return [], [], "parse_failed"
+        entities, relations = _split_parsed(data)
+        if not entities and not relations:
+            return [], [], "empty"
+        return entities, relations, "ok"
+
+    texts = [(c if isinstance(c, str) else c.content) for c in chunks]
+    results = await asyncio.gather(*(_extract_one(i, t) for i, t in enumerate(texts)))
+
+    for i, (entities, relations, kind) in enumerate(results):
+        if kind == "failed":
+            failed_chunks += 1
             continue
+        if kind == "parse_failed":
+            parse_failed_chunks += 1
+            continue
+        if kind == "empty":
+            empty_chunks += 1
+            log_fn("graph", f"  块 {i+1}/{len(chunks)}: 0 实体（无博弈实体）")
+            continue
+        # kind == "ok"：写库
         for ent in entities:
             # P1-3: 写库前别名归一——同一实体的不同写法（如"华府"/"美国"）
             # 经反向索引归一到标准名，避免分裂成两个实体 ID。
@@ -226,6 +268,20 @@ async def _extract_from_chunks(
             _report += f" | 关系采样: {_sample}"
         log_fn("graph", _report)
 
+    # 抽取失败显性化：有块被丢弃时 prominent 提示（旧版仅单行 warning，
+    # 主内容块被丢弃时图谱残缺/过浅，管线却照常推进）
+    if failed_chunks or parse_failed_chunks:
+        log_fn("graph", f"⚠️ 抽取异常: {failed_chunks} 块调用失败 + "
+                        f"{parse_failed_chunks} 块解析失败 / 共 {len(texts)} 块，"
+                        f"实体覆盖不完整")
+    stats = {"entities": total_entities, "relations": total_relations,
+             "chunks": len(texts),
+             "failed": failed_chunks + parse_failed_chunks,
+             "parse_failed": parse_failed_chunks,
+             "empty": empty_chunks}
+    logger.info("[Graph] 抽取统计: %s", stats)
+    return stats
+
 
 def _build_reverse_alias(alias_map: dict[str, set[str]]) -> dict[str, str]:
     """Build O(1) reverse lookup: alias → standardized name."""
@@ -237,16 +293,17 @@ def _build_reverse_alias(alias_map: dict[str, set[str]]) -> dict[str, str]:
     return rev
 
 
-def _parse_extraction(raw: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    data = extract_json(raw)
+def _split_parsed(data: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """把 extract_json 成功解析的结果拆成 (entities, relations)。
+
+    兼容两种结构：{"entities": [...], "relations": [...]} 对象，或三元组
+    数组（含 "entity" 键归 entities，含 "source" 键归 relations）。
+    """
     entities: list[dict[str, Any]] = []
     relations: list[dict[str, Any]] = []
-    if data is None:
-        logger.warning("[Graph] extract_json returned None for raw (len=%d): %.200s", len(raw), raw[:200])
-        return entities, relations
     if isinstance(data, dict):
-        entities = data.get("entities", [])
-        relations = data.get("relations", [])
+        entities = data.get("entities", []) or []
+        relations = data.get("relations", []) or []
     elif isinstance(data, list):
         for item in data:
             if isinstance(item, dict):
@@ -257,6 +314,14 @@ def _parse_extraction(raw: str) -> tuple[list[dict[str, Any]], list[dict[str, An
     else:
         logger.warning("[Graph] Unexpected parse result type: %s", type(data).__name__)
     return entities, relations
+
+
+def _parse_extraction(raw: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    data = extract_json(raw)
+    if data is None:
+        logger.warning("[Graph] extract_json returned None for raw (len=%d): %.200s", len(raw), raw[:200])
+        return [], []
+    return _split_parsed(data)
 
 
 def _make_id(name: str, etype: str) -> str:

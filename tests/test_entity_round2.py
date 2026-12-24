@@ -415,6 +415,67 @@ def test_build_graph_accepts_entity_aliases_param(monkeypatch):
     assert "华府" in captured["user"]  # 候选清单/别名映射注入
 
 
+class _FakeSeqClient:
+    """按调用次序返回预设 payload 序列（末项循环），用于驱动失败/解析失败分支。"""
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.calls = 0
+
+    async def chat_json(self, messages, system=None, **kwargs):
+        i = min(self.calls, len(self.payloads) - 1)
+        self.calls += 1
+        return self.payloads[i]
+
+
+class _FakeBoomClient:
+    """非连接异常 → _chunk_call 捕获返回 None → 计入 failed。"""
+    async def chat_json(self, messages, system=None, **kwargs):
+        raise ValueError("model overloaded")
+
+
+def test_extract_stats_and_failure_classification():
+    """抽取统计字典 + 失败分类：ok / parse_failed / failed / empty 各自归位。
+
+    回归本次推演失败根因——主内容块解析失败曾被静默跳过、管线照常推进，
+    最终报误导性「0 个智能体」。现 _extract_from_chunks 返回 stats 供阶段2
+    产出预检，且 parse_failed 与合法 empty 块区分计数。
+    """
+    from strategy_forge.engine.graph_builder import _extract_from_chunks
+
+    good = ('{"entities": [{"entity": "美国", "type": "国家", "description": "d"}],'
+            ' "relations": []}')
+    # 块0=正常, 块1=解析失败(截断), 块2=合法空块, 块3=调用失败
+    client = _FakeSeqClient([good, "{truncated json", '{"entities": [], "relations": []}'])
+    graph = _FakeGraph()
+    stats = asyncio.run(_extract_from_chunks(
+        client=client, chunks=["a", "b", "c"], graph=graph, log_fn=_noop_log,
+        entity_types=["国家"], relation_types=[]))
+    assert stats["chunks"] == 3
+    assert stats["entities"] == 1          # 仅块0 贡献 1 实体
+    assert stats["parse_failed"] == 1      # 块1 截断
+    assert stats["empty"] == 1             # 块2 合法空
+    assert stats["failed"] == 1            # parse_failed 计入 failed（调用失败 0 + 解析失败 1）
+    assert len(graph.entities) == 1
+
+    # 纯调用失败：boom client → failed 计数、零实体、不抛（由阶段2守卫裁决）
+    stats2 = asyncio.run(_extract_from_chunks(
+        client=_FakeBoomClient(), chunks=["a"], graph=_FakeGraph(), log_fn=_noop_log,
+        entity_types=["国家"], relation_types=[]))
+    assert stats2["failed"] == 1
+    assert stats2["entities"] == 0
+
+
+def test_parse_extraction_splits_dict_and_list():
+    """_split_parsed 兼容 dict 与三元组数组两种结构（_parse_extraction 复用）。"""
+    from strategy_forge.engine.graph_builder import _parse_extraction
+    e, r = _parse_extraction('{"entities": [{"entity": "X"}], "relations": [{"source": "X", "target": "Y"}]}')
+    assert len(e) == 1 and len(r) == 1
+    e2, r2 = _parse_extraction('[{"entity": "X"}, {"source": "X", "target": "Y"}]')
+    assert len(e2) == 1 and len(r2) == 1
+    e3, r3 = _parse_extraction("not json at all")
+    assert e3 == [] and r3 == []
+
+
 # ══════════════════════════════════════════════════════════════════
 # P1-3c / P2-4 / P2-5 / P2-6: graph_store（真实 Kuzu，临时目录）
 # ══════════════════════════════════════════════════════════════════
