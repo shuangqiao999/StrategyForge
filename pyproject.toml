@@ -23,6 +23,10 @@ dependencies = [
     "pyarrow>=14.0.0",
     "pydantic>=2.0",
     "fastapi>=0.104.0",
+    # FastAPI Form/UploadFile 路由（/upload、/book/upload 等）运行期必需。
+    # 未声明时 CI（pip install -e .）不安装 → routes 导入即在路由装饰器处
+    # 抛 "Form data requires python-multipart"（实测 2026-12-25 CI 红）。
+    "python-multipart>=0.0.18",
     "uvicorn[standard]>=0.24.0",
     "sse-starlette>=2.0",
     "python-dotenv>=1.0",

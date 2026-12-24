@@ -45,6 +45,17 @@ hiddenimports += [
 hiddenimports += collect_submodules('numba')
 hiddenimports += collect_submodules('llvmlite')
 
+# python-multipart：FastAPI Form/UploadFile 路由运行期必需。正常经
+# starlette.formparsers 的（try/except 保护但字节码静态可见的）顶层导入
+# 被拉进 bundle——但那是 starlette 内部实现细节，一旦其改为惰性导入，
+# frozen 包会静默缺失（启动即崩，同 classic_names.txt 死副本教训）。
+# 显式收集兜底；构建环境未装该包时跳过（pyproject 已声明依赖）。
+for _mp in ("python_multipart", "multipart"):
+    try:
+        hiddenimports += collect_submodules(_mp)
+    except ModuleNotFoundError:
+        pass
+
 a = Analysis(
     ['src/strategy_forge/main.py'],
     pathex=['src'],
