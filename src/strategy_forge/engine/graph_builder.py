@@ -111,6 +111,11 @@ async def build_graph(
     if preprocessor and preprocessor.result:
         result = preprocessor.result
         log_fn("graph", f"全量语义分块抽取: {len(result.chunks)} 个语义块")
+        # P1: 章节坐标标注（preprocessor 已标注过则幂等跳过）
+        from strategy_forge.core.chapter_index import annotate_chunks, parse_chapters
+        chapters = parse_chapters(source)
+        if chapters:
+            annotate_chunks(list(result.chunks), chapters)
         return await _extract_from_chunks(
             client=client, chunks=result.chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
@@ -122,13 +127,52 @@ async def build_graph(
         from strategy_forge.core.providers import registry as _reg
         _cs = max(256, _reg.chunk_size)
         chunker = TextChunker(strategy="paragraph", max_chunk_size=_cs)
-        chunks = [c.content for c in chunker.chunk(source)]
+        # P1: 保留 ChunkResult 元数据（旧版只取 .content，source_pos/回目
+        # 全部丢弃——溯源/证据视界无从建立）
+        chunks = chunker.chunk(source)
+        from strategy_forge.core.chapter_index import annotate_chunks, parse_chapters
+        chapters = parse_chapters(source)
+        if chapters:
+            annotate_chunks(chunks, chapters)
         log_fn("graph", f"回退模式: {len(chunks)} 个语义块")
         return await _extract_from_chunks(
             client=client, chunks=chunks, graph=graph, log_fn=log_fn,
             entity_types=entity_type_names, relation_types=relation_type_names,
             entity_aliases=entity_aliases,
         )
+
+
+def _chunk_meta(c: Any) -> dict[str, Any]:
+    """块归一为元数据 dict（兼容纯字符串块——旧调用方/测试）。
+
+    P1: 携带叙事时序坐标（chapter_index/chapter_title/source_pos），
+    供溯源 sidecar 记录"实体/关系出自第几回"。
+    """
+    if isinstance(c, str):
+        return {"content": c, "chapter_index": -1, "chapter_title": "",
+                "source_pos": -1}
+    try:
+        ch = int(getattr(c, "chapter_index", -1))
+    except (TypeError, ValueError):
+        ch = -1
+    try:
+        sp = int(getattr(c, "source_pos", -1))
+    except (TypeError, ValueError):
+        sp = -1
+    return {"content": getattr(c, "content", "") or "",
+            "chapter_index": ch if ch >= 0 else -1,
+            "chapter_title": str(getattr(c, "source_title", "") or ""),
+            "source_pos": sp if sp >= 0 else -1}
+
+
+def _record_prov(graph: Any, method: str, *args: Any, **kwargs: Any) -> None:
+    """溯源记录的安全调用：graph 无该方法（测试替身/旧实现）时静默跳过。"""
+    fn = getattr(graph, method, None)
+    if callable(fn):
+        try:
+            fn(*args, **kwargs)
+        except Exception as e:
+            logger.debug("[Graph] 溯源记录失败（忽略）: %s", e)
 
 
 async def _extract_from_chunks(
@@ -164,8 +208,10 @@ async def _extract_from_chunks(
     failed_chunks = 0       # LLM 调用失败（非连接错误，客户端内部已重试过）
     parse_failed_chunks = 0  # 拿到内容但 JSON 解析失败（截断/格式异常）
     empty_chunks = 0        # 解析成功但 0 实体 0 关系（可能是合法无博弈实体块）
+    # P1: 块元数据（叙事时序坐标）——texts 与溯源共用
+    metas = [_chunk_meta(c) for c in chunks]
     # 构建全文概览：从 chunks 多处采样
-    texts = [(c if isinstance(c, str) else c.content) for c in chunks]
+    texts = [m["content"] for m in metas]
     _n = len(texts)
     _raw = "\n\n---\n\n".join(texts[i][:600] for i in [0, _n//4, _n//2, 3*_n//4, _n-1] if 0 <= i < _n)
     _overview = _raw[:1500] if _raw.strip() else "(无概览)"
@@ -227,7 +273,6 @@ async def _extract_from_chunks(
             return [], [], "empty"
         return entities, relations, "ok"
 
-    texts = [(c if isinstance(c, str) else c.content) for c in chunks]
     results = await asyncio.gather(*(_extract_one(i, t) for i, t in enumerate(texts)))
 
     # 先聚合再写库：多块抽取对同一实体会给出多条描述，它们是互补 facet 而非
@@ -236,7 +281,7 @@ async def _extract_from_chunks(
     # 句静态贸易描述），导致 L2 分级误判、人设生成单薄。现先按实体 ID 聚合
     # 「信息量最大的描述」再统一写库，保证累积不丢信息。
     best_entities: dict[str, dict] = {}   # ent_id → {name, type, description}
-    pending_relations: list[tuple] = []  # (sid, tid, relation, evidence)
+    pending_relations: list[tuple] = []  # (sid, tid, relation, evidence, meta)
 
     for i, (entities, relations, kind) in enumerate(results):
         if kind == "failed":
@@ -250,6 +295,7 @@ async def _extract_from_chunks(
             log_fn("graph", f"  块 {i+1}/{len(chunks)}: 0 实体（无博弈实体）")
             continue
         # kind == "ok"：聚合实体（保留最长描述 / 非空类型），暂不写库
+        meta = metas[i] if i < len(metas) else _chunk_meta("")
         for ent in entities:
             # P1-3: 写库前别名归一——同一实体的不同写法（如"华府"/"美国"）
             # 经反向索引归一到标准名，避免分裂成两个实体 ID。
@@ -266,12 +312,19 @@ async def _extract_from_chunks(
                     cur["description"] = desc
                 if etype and not cur["type"]:
                     cur["type"] = etype
+            # P1: 溯源——实体首现坐标 + 逐章描述切面（证据视界的基础：
+            # T0 分支推演只取 chapter ≤ T0 的描述，杜绝未来知识泄漏）
+            _record_prov(graph, "record_entity_provenance", ent_id,
+                         chapter_index=meta["chapter_index"],
+                         chapter_title=meta["chapter_title"],
+                         first_pos=meta["source_pos"], description=desc)
         for rel in relations:
             # 关系端点同样归一，防止"华府→美国"与"美国→华盛顿"端点分裂
             sname = rev_alias.get(rel.get("source", ""), rel.get("source", ""))
             tname = rev_alias.get(rel.get("target", ""), rel.get("target", ""))
             pending_relations.append((_make_id(sname, ""), _make_id(tname, ""),
-                                      rel.get("relation", ""), rel.get("evidence", "")))
+                                      rel.get("relation", ""), rel.get("evidence", ""),
+                                      meta))
             total_relations += 1
         _report = f"  块 {i+1}/{len(chunks)}: {len(entities)} 实体, {len(relations)} 关系"
         if relations:
@@ -282,8 +335,12 @@ async def _extract_from_chunks(
     # 统一写库：先实体（upsert_relation 校验端点存在性，实体必须先注册），后关系。
     for ent_id, info in best_entities.items():
         graph.upsert_entity(ent_id, info["name"], info["type"], info["description"])
-    for sid, tid, rel, ev in pending_relations:
+    for sid, tid, rel, ev, meta in pending_relations:
         graph.upsert_relation(sid, tid, rel, evidence=ev)
+        # P1: 关系溯源（出自第几回）——证据视界过滤关系边用
+        _record_prov(graph, "record_relation_provenance", sid, tid, rel,
+                     chapter_index=meta["chapter_index"],
+                     first_pos=meta["source_pos"])
 
     # 抽取失败显性化：有块被丢弃时 prominent 提示（旧版仅单行 warning，
     # 主内容块被丢弃时图谱残缺/过浅，管线却照常推进）

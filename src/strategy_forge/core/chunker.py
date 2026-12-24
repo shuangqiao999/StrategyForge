@@ -16,6 +16,7 @@ class ChunkResult:
     source_title: str = ""
     source_pos: int = 0
     overlap_from: int | None = None  # 元数据 overlap：指向前一个 chunk 的 index
+    chapter_index: int = -1          # 所属章节序号（chapter_index.parse_chapters 标注；-1=未知）
 
 
 class TextChunker:
@@ -94,6 +95,43 @@ class TextChunker:
         if self.overlap > 0:
             # 元数据 overlap：只记录前后关联，不复制内容到当前块
             chunks = self._add_metadata_overlap(chunks)
+        # 叙事时序坐标（P1）：标注每块在原文中的起始偏移——章节归属/证据
+        # 视界/分支点解析都依赖它。旧版 source_pos 恒为 0（元数据死代码）。
+        chunks = self._annotate_positions(chunks, text)
+        return chunks
+
+    # ------------------------------------------------------------------
+    # position annotation (narrative coordinates)
+    # ------------------------------------------------------------------
+
+    def _annotate_positions(self, chunks: list[ChunkResult], text: str) -> list[ChunkResult]:
+        """为每个 chunk 标注 source_pos（原文起始偏移）。
+
+        块序列与原文顺序一致且内容互不重叠（overlap 仅元数据），故用
+        前向游标扫描：每块取内容前段做探针 find。合并块（_merge_small_
+        chunks 以 \\n\\n 拼接）取首段做探针——拼接分隔符不在原文中。
+        探针未命中（极端情况：空白规整化差异）时退化为游标推进，不中断。
+        """
+        cursor = 0
+        n = len(text)
+        for c in chunks:
+            if c.source_pos > 0:
+                # fixed 策略已写入真实偏移——跳过重扫（仅推进游标语义不适用，
+                # 该块位置已可信）
+                continue
+            content = c.content or ""
+            probe = re.split(r"\n{2,}", content, maxsplit=1)[0].strip()[:64]
+            if not probe:
+                probe = content.strip()[:24]
+            idx = text.find(probe, cursor) if probe else -1
+            if idx < 0 and len(probe) > 24:
+                idx = text.find(probe[:24], cursor)
+            if 0 <= idx < n:
+                c.source_pos = idx
+                cursor = idx + 1
+            else:
+                # 兜底：不中断顺序标注（宁可近似也不丢坐标）
+                c.source_pos = min(cursor, n)
         return chunks
 
     # ------------------------------------------------------------------
@@ -113,6 +151,9 @@ class TextChunker:
                     index=i,
                     content=chunk_text,
                     token_estimate=_estimate_tokens(chunk_text),
+                    # fixed 策略内容天然重叠，前向游标扫描不适用——直接记录
+                    # 真实偏移（_annotate_positions 会跳过已标注的块）
+                    source_pos=start,
                 ))
                 i += 1
             start += step

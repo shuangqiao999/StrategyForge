@@ -5,12 +5,176 @@ Primary key required on all node tables.
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+class GraphProvenance:
+    """图谱实体/关系的叙事时序溯源（JSON sidecar）。
+
+    P1（反事实推演地基）：Kuzu 0.11 不支持对已建表 ADD COLUMN，溯源数据
+    改存图谱目录旁的 `provenance.json`（旁路 sidecar，新旧库零迁移）：
+
+      {
+        "entities": {
+          "<ent_id>": {
+            "first_pos": 12345,          # 首现字符偏移
+            "first_chapter": 42,         # 首现章节序号（-1=未知）
+            "chapter_title": "第四十二回",
+            "facets": [{"chapter": 42, "description": "..."}]   # 逐章描述切面
+          }, ...
+        },
+        "relations": [
+          {"source": id, "target": id, "relation": rel,
+           "first_pos": 123, "chapter": 42}, ...
+        ]
+      }
+
+    facets 是证据视界（evidence horizon）的关键：整本书摄入时描述来自
+    全书，T0 分支推演若直接用聚合描述，画像会包含"T0 之后才发生"的未来
+    知识（时间维度信息泄漏）。按章切面后，T0 会话只取 chapter ≤ T0 的
+    最长描述重建实体画像。
+    """
+
+    def __init__(self, path: str | Path) -> None:
+        self._path = Path(path)
+        self._lock = threading.Lock()
+        self._entities: dict[str, dict[str, Any]] = {}
+        self._relations: list[dict[str, Any]] = []
+        self._dirty = False
+        self._load()
+
+    # ── 持久化 ──
+
+    def _load(self) -> None:
+        try:
+            if self._path.exists():
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                self._entities = data.get("entities", {}) or {}
+                self._relations = data.get("relations", []) or []
+        except Exception as e:
+            logger.warning("[Provenance] 溯源文件读取失败（按空处理）: %s", e)
+            self._entities = {}
+            self._relations = []
+
+    def save(self) -> None:
+        with self._lock:
+            if not self._dirty:
+                return
+            data = {"entities": self._entities, "relations": self._relations}
+            try:
+                self._path.parent.mkdir(parents=True, exist_ok=True)
+                self._path.write_text(
+                    json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                self._dirty = False
+            except Exception as e:
+                logger.warning("[Provenance] 溯源文件写入失败: %s", e)
+
+    # ── 写入（图谱构建期） ──
+
+    def record_entity(self, ent_id: str, *, chapter_index: int = -1,
+                      chapter_title: str = "", first_pos: int = -1,
+                      description: str = "") -> None:
+        """记录实体在某 chunk 的溯源。首现坐标取最早；描述按章聚合为 facets。"""
+        if not ent_id:
+            return
+        with self._lock:
+            ent = self._entities.get(ent_id)
+            if ent is None:
+                ent = {"first_pos": first_pos, "first_chapter": chapter_index,
+                       "chapter_title": chapter_title, "facets": []}
+                self._entities[ent_id] = ent
+            else:
+                # 首现坐标单调收敛到最早
+                if first_pos >= 0 and (ent.get("first_pos", -1) < 0
+                                       or first_pos < ent["first_pos"]):
+                    ent["first_pos"] = first_pos
+                    ent["first_chapter"] = chapter_index
+                    ent["chapter_title"] = chapter_title
+            # facets：同章取最长描述（互补 facet 不丢信息），异章追加
+            if description:
+                facets: list[dict] = ent["facets"]
+                for f in facets:
+                    if f.get("chapter") == chapter_index:
+                        if len(description) > len(f.get("description", "")):
+                            f["description"] = description
+                        break
+                else:
+                    facets.append({"chapter": chapter_index,
+                                   "description": description})
+            self._dirty = True
+
+    def record_relation(self, source_id: str, target_id: str, relation: str,
+                        *, chapter_index: int = -1, first_pos: int = -1) -> None:
+        """记录关系溯源（同端点同关系去重，保留最早章节）。"""
+        if not source_id or not target_id:
+            return
+        key = (source_id, target_id, relation)
+        with self._lock:
+            for r in self._relations:
+                if (r.get("source"), r.get("target"), r.get("relation")) == key:
+                    if chapter_index >= 0 and (r.get("chapter", -1) < 0
+                                               or chapter_index < r["chapter"]):
+                        r["chapter"] = chapter_index
+                        r["first_pos"] = first_pos
+                    self._dirty = True
+                    return
+            self._relations.append({
+                "source": source_id, "target": target_id, "relation": relation,
+                "chapter": chapter_index, "first_pos": first_pos,
+            })
+            self._dirty = True
+
+    # ── 查询（证据视界过滤用） ──
+
+    def entity_chapter(self, ent_id: str) -> int:
+        ent = self._entities.get(ent_id)
+        return int(ent.get("first_chapter", -1)) if ent else -1
+
+    def entities_up_to(self, boundary_pos: int) -> set[str]:
+        """T0 之前已存在的实体 id 集合（无溯源记录的实体保守保留）。"""
+        out: set[str] = set()
+        for eid, ent in self._entities.items():
+            fp = int(ent.get("first_pos", -1))
+            if fp < 0 or fp <= boundary_pos:
+                out.add(eid)
+        return out
+
+    def relations_up_to(self, boundary_pos: int) -> set[tuple[str, str, str]]:
+        """T0 之前已确立的关系键集合（无溯源记录的关系保守保留）。"""
+        out: set[tuple[str, str, str]] = set()
+        for r in self._relations:
+            fp = int(r.get("first_pos", -1))
+            if fp < 0 or fp <= boundary_pos:
+                out.add((r.get("source", ""), r.get("target", ""),
+                         r.get("relation", "")))
+        return out
+
+    def description_at(self, ent_id: str, boundary_chapter: int) -> str:
+        """证据视界内的实体描述：chapter ≤ boundary 的 facet 中最长者。
+
+        无 facets（旧数据/无章节文本）回退首现描述或空串。
+        """
+        ent = self._entities.get(ent_id)
+        if not ent:
+            return ""
+        best = ""
+        for f in ent.get("facets", []) or []:
+            ch = int(f.get("chapter", -1))
+            if ch >= 0 and boundary_chapter >= 0 and ch > boundary_chapter:
+                continue  # 未来知识——视界外
+            desc = f.get("description", "") or ""
+            if len(desc) > len(best):
+                best = desc
+        return best
+
+    def stats(self) -> dict[str, int]:
+        return {"entities": len(self._entities), "relations": len(self._relations)}
 
 
 class DeductionGraphStore:
@@ -26,7 +190,28 @@ class DeductionGraphStore:
         self._conn: Any = None
         self._db: Any = None
         self._closed = False
+        # P1: 叙事时序溯源 sidecar（与 kuzu 库同目录的 provenance.json，
+        # 懒加载；Kuzu 0.11 无 ADD COLUMN，旁路 JSON 零迁移）
+        self._prov: GraphProvenance | None = None
         self._init()
+
+    @property
+    def provenance(self) -> GraphProvenance:
+        """溯源 sidecar（懒加载）。"""
+        if self._prov is None:
+            self._prov = GraphProvenance(self._db_path.parent / "provenance.json")
+        return self._prov
+
+    def record_entity_provenance(self, ent_id: str, **kwargs: Any) -> None:
+        self.provenance.record_entity(ent_id, **kwargs)
+
+    def record_relation_provenance(self, source_id: str, target_id: str,
+                                   relation: str, **kwargs: Any) -> None:
+        self.provenance.record_relation(source_id, target_id, relation, **kwargs)
+
+    def save_provenance(self) -> None:
+        if self._prov is not None:
+            self._prov.save()
 
     def _init(self) -> None:
         import kuzu
@@ -461,6 +646,11 @@ class DeductionGraphStore:
         return {"nodes": nodes, "links": links}
 
     def close(self) -> None:
+        # 溯源 sidecar 落盘（dirty 时才写）
+        try:
+            self.save_provenance()
+        except Exception as e:
+            logger.warning("[DeductionGraph] 溯源落盘失败: %s", e)
         with self._lock:
             self._closed = True
             self._conn = None

@@ -30,6 +30,8 @@ class PreprocessResult:
     total_entities: int = 0
     entity_frequencies: dict[str, int] = field(default_factory=dict)
     entity_chunk_coverage: dict[str, int] = field(default_factory=dict)
+    # P1: 章节索引（[{index,title,number,start,end}]；无章节结构为 []）
+    chapters: list[dict[str, Any]] = field(default_factory=list)
 
 
 class DeductionPreprocessor:
@@ -52,6 +54,8 @@ class DeductionPreprocessor:
         self._event_table_name: str = ""
         self._dim: int = 0
         self._result: PreprocessResult | None = None
+        # P1: 当前 chunk 表是否带叙事时序坐标列（旧表兼容开关）
+        self._table_has_coords: bool = False
 
         # 检索加速缓存：chunks 表 preprocess 后不可变 + agent 名/查询高度重复，
         # 故缓存"查询文本→向量"与"实体召回结果"，在优化器 M×N 并发共享同一
@@ -135,13 +139,25 @@ class DeductionPreprocessor:
         if self._table is not None:
             return
         import pyarrow as pa
+        # P1: 叙事时序坐标列（chunk_index/source_pos/chapter_index/chapter_title）。
+        # 旧表（无坐标列）经 _create_or_open 打开后 _table_has_coords=False，
+        # 写入回退旧 schema——LanceDB 无 ALTER ADD COLUMN，只能双 schema 兼容。
         schema = pa.schema([
             pa.field("id", pa.string()),
             pa.field("vector", pa.list_(pa.float32(), dim)),
             pa.field("content", pa.string()),
             pa.field("session_id", pa.string()),
+            pa.field("chunk_index", pa.int64()),
+            pa.field("source_pos", pa.int64()),
+            pa.field("chapter_index", pa.int64()),
+            pa.field("chapter_title", pa.string()),
         ])
         self._table = self._create_or_open(self.table_name, schema)
+        try:
+            names = set(self._table.schema.names)
+        except Exception:
+            names = set()
+        self._table_has_coords = "chapter_index" in names
 
     def _ensure_event_table(self, dim: int) -> None:
         if self._event_table is not None:
@@ -461,8 +477,16 @@ class DeductionPreprocessor:
         _cs = max(256, _reg.chunk_size)
         chunker = TextChunker(strategy="paragraph", max_chunk_size=_cs)
         chunks = chunker.chunk(source, file_type=".txt")
+        # P1: 叙事时序坐标——章节索引解析 + 块级章节标注（chunk.source_pos
+        # 已由 chunker 标注）。无章节结构的文本 chapters=[]，全链路降级无感。
+        from strategy_forge.core.chapter_index import annotate_chunks, parse_chapters
+        chapters = parse_chapters(source)
+        if chapters:
+            annotate_chunks(chunks, chapters)
+        chapters_json = [ch.to_dict() for ch in chapters]
         chunk_texts = [c.content for c in chunks]
-        logger.info("[Preprocessor] Chunked into %d semantic chunks", len(chunks))
+        logger.info("[Preprocessor] Chunked into %d semantic chunks (chapters=%d)",
+                    len(chunks), len(chapters))
 
         # 2. Jieba POS entity extraction
         all_entities = extract_named_entities(source, top_k=1000, min_freq=1)
@@ -502,7 +526,8 @@ class DeductionPreprocessor:
                 # 别名归一）拿到空字典，实体治理降级为无别名模式。
                 entity_aliases=all_entities,
                 total_chunks=len(chunks), total_entities=len(all_entities),
-                entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov)
+                entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
+                chapters=chapters_json)
             return self._result
 
         self._ensure_table(dim)
@@ -519,12 +544,20 @@ class DeductionPreprocessor:
                 high_freq_entities=high_freq, low_freq_entities=low_freq,
                 entity_aliases=all_entities,
                 total_chunks=len(chunks), total_entities=len(all_entities),
-                entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov)
+                entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
+                chapters=chapters_json)
             return self._result
 
+        # P1: 行携带叙事时序坐标（旧表无坐标列时回退旧 schema 写入）
         rows = [{"id": chunk_ids[i], "vector": vecs[i],
                  "content": chunks[i].content, "session_id": self.session_id}
                 for i in range(len(chunks))]
+        if self._table_has_coords:
+            for i, r in enumerate(rows):
+                r["chunk_index"] = i
+                r["source_pos"] = int(getattr(chunks[i], "source_pos", 0) or 0)
+                r["chapter_index"] = int(getattr(chunks[i], "chapter_index", -1) or -1)
+                r["chapter_title"] = str(getattr(chunks[i], "source_title", "") or "")
         self._table.add(rows)
         self._maybe_create_vector_index(self._table, len(rows))
         # 为静态切片建全文索引，启用混合检索(向量+BM25)；events 表增量追加，不建 FTS。
@@ -541,7 +574,8 @@ class DeductionPreprocessor:
             high_freq_entities=high_freq, low_freq_entities=low_freq,
             entity_aliases=all_entities,
             total_chunks=len(chunks), total_entities=len(all_entities),
-            entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov)
+            entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
+            chapters=chapters_json)
         return self._result
 
     @staticmethod
