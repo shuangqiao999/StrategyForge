@@ -320,6 +320,7 @@ class SimulationEngine:
         algorithm_modules: list | None = None,
         fsm_override_store: dict | None = None,
         per_agent_goals: dict[str, list[str]] | None = None,
+        evidence_boundary_pos: int | None = None,
     ) -> None:
         self.agents = agents
         self.graph = graph
@@ -333,6 +334,9 @@ class SimulationEngine:
         # 实体级不可变目标覆盖 {entity_id: [goals]}：优化器把方案 directive
         # 只注入"己方"实体，防止对手智能体获知策略污染方案对比
         self._per_agent_goals: dict[str, list[str]] = dict(per_agent_goals or {})
+        # P3: 证据视界边界字符偏移（反事实推演 T0）。≥0 时关系播种只用
+        # T0 之前已确立的边——智能体不得预知未来盟友/对手。None=无视界。
+        self._evidence_boundary_pos: int | None = evidence_boundary_pos
         self._cancel = cancel_event
         # 蒙特卡洛隔离与可控性参数
         self._persist_events = persist_events
@@ -457,7 +461,21 @@ class SimulationEngine:
             self._log("simulation", "关系反哺跳过: self.agents 为空")
             return
         self._log("simulation", f"关系反哺开始: {len(self.agents)} 个智能体, 图状态={self.graph is not None}")
+        # P3: 证据视界——T0 之后才确立的关系边不得播种为盟友/对手
+        # （智能体不得预知未来；无溯源记录的边保守保留）。
+        # getattr 防御：旧测试经 __new__ 构造引擎（未跑 __init__）。
+        future_rels: set[tuple[str, str, str]] | None = None
+        _bpos = getattr(self, "_evidence_boundary_pos", None)
+        if _bpos is not None and _bpos >= 0:
+            try:
+                future_rels = self.graph.provenance.relations_first_after(_bpos)
+                if future_rels:
+                    self._log("simulation",
+                              f"证据视界: {len(future_rels)} 条 T0 后确立的关系边不参与盟友/对手播种")
+            except Exception as e:
+                logger.warning("[Simulator] 关系溯源加载失败（证据视界过滤停用）: %s", e)
         total_neighbors = 0
+        skipped_future = 0
         for a in self.agents:
             allies: list[str] = []
             foes: list[str] = []
@@ -472,6 +490,13 @@ class SimulationEngine:
                 nm = nb.get("name", "")
                 if not nm or nm == a.name:
                     continue
+                if future_rels:
+                    _nb_id = str(nb.get("id", "") or "")
+                    _rel = nb.get("relation", "") or ""
+                    if ((a.entity_id, _nb_id, _rel) in future_rels
+                            or (_nb_id, a.entity_id, _rel) in future_rels):
+                        skipped_future += 1
+                        continue  # T0 后确立的关系——视界外
                 kind = self._classify_relation(nb.get("relation", ""))
                 if kind == "ally" and nm not in allies:
                     allies.append(nm)
@@ -489,7 +514,9 @@ class SimulationEngine:
             if nebs:
                 rel_types = list({nb.get("relation","?") for nb in nebs})
                 self._log("simulation", f"  {a.name}: {len(nebs)} 邻居, 关系类型={rel_types}, 盟友={len(allies)}, 对手={len(foes)}")
-        self._log("simulation", f"关系反哺概况: 全图 {total_neighbors} 条邻居边")
+        self._log("simulation",
+                  f"关系反哺概况: 全图 {total_neighbors} 条邻居边"
+                  + (f"（视界外剔除 {skipped_future} 条）" if skipped_future else ""))
         seeded = sum(1 for v in self._rel_context.values() if v["summary"])
         if seeded:
             self._log("simulation", f"关系反哺：{seeded} 个智能体注入图谱盟友/对手并播种信任")

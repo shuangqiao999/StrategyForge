@@ -251,6 +251,12 @@ class DeductionOrchestrator:
         # P2: 书籍模式（book_id 非空）——本体/图谱/情报在书籍摄入时已完成，
         # 会话启动时只物化资产（引擎已复制图目录），跳过重复摄入
         self._book_id: str = str(getattr(session, "book_id", "") or "")
+        # P3: 反事实推演——分支点 T0 + 证据视界 + 反事实假设
+        # （config.branch_point / config.counterfactual 驱动；未配置=普通推演）
+        self._counterfactual: str = ""
+        self._branch_chapter_obj: Any = None   # 解析出的 Chapter（None=无视界）
+        self._boundary_chapter: int = -1       # 视界边界章节索引（分支章前一章）
+        self._boundary_pos: int = -1           # 视界边界字符偏移（分支章起始）
 
     async def run(self) -> DeductionSession:
         import time as _time
@@ -463,6 +469,47 @@ class DeductionOrchestrator:
         )
         self._pre_goals = cfg.get("pre_goals", [])
 
+        # 3.5 P2/P3: 书籍模式恢复——重挂书籍 chunk 表 + 重建预处理结果 +
+        # 重载角色情报（旧版不挂载 → 恢复后原文召回全失、兜底重建注册中心
+        # 时无别名/频次数据，且分支点章节无从解析）
+        self._intel_list: list[dict] = []
+        if self._book_id:
+            from .book_ingest import load_book_meta
+            from .preprocessor import PreprocessResult
+
+            book_dir = forge_config.deduction_data_dir / "books" / self._book_id
+            meta = load_book_meta(book_dir) or {}
+            table_name = meta.get("chunk_table") or f"book_chunks_{self._book_id}"
+            if not self._preprocessor.attach_chunk_table(table_name):
+                self._log("orchestrator",
+                          f"⚠ 书籍 chunk 表不可用（{table_name}），恢复后原文召回降级")
+            aliases = {k: set(v or [])
+                       for k, v in (meta.get("entity_aliases") or {}).items()}
+            self._preprocessor.set_result(PreprocessResult(
+                session_id=self.session.id,
+                chunks=[],
+                high_freq_entities={},
+                low_freq_entities={},
+                entity_aliases=aliases,
+                total_chunks=int(meta.get("total_chunks") or 0),
+                total_entities=len(aliases),
+                entity_frequencies=dict(meta.get("entity_frequencies") or {}),
+                entity_chunk_coverage=dict(meta.get("entity_chunk_coverage") or {}),
+                chapters=list(meta.get("chapters") or []),
+            ))
+            intel_path = book_dir / "intel.json"
+            if intel_path.exists():
+                try:
+                    self._intel_list = (
+                        _json.loads(intel_path.read_text(encoding="utf-8")).get("intel")
+                        or [])
+                except Exception as e:
+                    logger.warning("[Orchestrator] 书籍 intel 读取失败（降级）: %s", e)
+
+        # 3.6 P3: 恢复证据视界（新预处理器实例须重设视界；普通模式从
+        # 预处理结果 chapters 解析，书籍模式从 meta.json 解析）
+        self._resolve_evidence_horizon(cfg if isinstance(cfg, dict) else {})
+
         # 4. 从 Kuzu 图恢复 Agent 列表（画像已持久化，免去重新调用 LLM）
         self._agents = []
         try:
@@ -505,15 +552,24 @@ class DeductionOrchestrator:
                     graph=self.graph,
                     preprocessor=getattr(self, "_preprocessor", None),
                     intel_list=getattr(self, "_intel_list", None) or None,
-                    source_material=self.session.source_material,
+                    source_material=(self._t0_limited_source()
+                                     if self._branch_chapter_obj is not None
+                                     else self.session.source_material),
                     domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
                     log_fn=self._log,
+                    # P3: 与 phase3 主路径同语义的证据视界过滤
+                    evidence_boundary_pos=(self._boundary_pos
+                                           if self._branch_chapter_obj is not None else None),
+                    evidence_boundary_chapter=(self._boundary_chapter
+                                               if self._branch_chapter_obj is not None else -1),
                 )
                 # 与 phase3 主路径一致：存引用供 phase5 报告使用
                 self._entity_registry = entity_registry
                 agents = await create_agents_from_graph(
                     graph=self.graph,
-                    source_material=self.session.source_material,
+                    source_material=(self._t0_limited_source()
+                                     if self._branch_chapter_obj is not None
+                                     else self.session.source_material),
                     log_fn=self._log,
                     preprocessor=self._preprocessor,
                     domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
@@ -888,6 +944,110 @@ class DeductionOrchestrator:
                         e["aliases"] = aliases
                         break
 
+    # ── P3: 反事实推演——分支点 T0 解析与证据视界 ──
+
+    def _resolve_evidence_horizon(self, cfg: dict) -> None:
+        """解析 config.branch_point → 证据视界（T0），并设置反事实假设。
+
+        语义：分支点是"决策分叉"（如水浒传的招安之争），不是结局。T0 = 分支章
+        起始位置；证据视界 = 分支章之前的全部历史。视界生效后：
+          - preprocessor.retrieve_for_entity 只召回视界内 chunk（人设/决策上下文）
+          - build_registry 剔除 T0 后首现实体（未来人物不能成为博弈者）
+          - 模拟期关系播种只用 T0 前已确立的边
+          - 种子指标只从 T0 前文本提取
+        解析失败/无章节结构 → 降级为全文模式（告警不阻断）。
+        """
+        branch = cfg.get("branch_point")
+        self._counterfactual = str(cfg.get("counterfactual", "") or "").strip()
+        if not branch and not self._counterfactual:
+            return
+
+        # 章节来源：书籍模式取 meta.json，普通模式取预处理结果
+        chapters_json: list[dict] = []
+        if getattr(self, "_book_id", ""):
+            from strategy_forge.core.config import config
+
+            from .book_ingest import load_book_meta
+            book_dir = config.deduction_data_dir / "books" / self._book_id
+            meta = load_book_meta(book_dir) or {}
+            chapters_json = list(meta.get("chapters") or [])
+        else:
+            res = getattr(getattr(self, "_preprocessor", None), "result", None)
+            chapters_json = list(getattr(res, "chapters", []) or []) if res else []
+            if not chapters_json and self.session.source_material:
+                # 暂停恢复路径：PreprocessResult 不持久化 → 从源文本重解析
+                # （parse_chapters 是确定性正则解析，与预处理时结果一致）
+                from strategy_forge.core.chapter_index import parse_chapters
+
+                chapters_json = [c.to_dict()
+                                 for c in parse_chapters(self.session.source_material)]
+
+        if not chapters_json:
+            self._log("agents",
+                      "⚠ 配置了分支点/反事实假设，但文本无章节结构"
+                      "（章节解析为空），反事实推演降级为全文模式（无证据视界）")
+            return
+
+        from strategy_forge.core.chapter_index import Chapter, resolve_branch_point
+        chapters = [
+            Chapter(index=int(c.get("index", i)),
+                    title=str(c.get("title", "") or ""),
+                    number=(int(c["number"]) if c.get("number") is not None else None),
+                    start=int(c.get("start", 0) or 0),
+                    end=int(c.get("end", 0) or 0))
+            for i, c in enumerate(chapters_json)
+        ]
+
+        ch = resolve_branch_point(chapters, branch) if branch else None
+        if branch and ch is None:
+            self._log("agents",
+                      f"⚠ 分支点解析失败（{branch!r} 不在 {len(chapters)} 个章节内），"
+                      f"降级为全文模式（无证据视界）")
+            return
+        if ch is None:
+            # 只有反事实假设、无分支点：假设仍生效（全局不可变前提），视界不设
+            self._log("agents", "反事实推演: 未指定分支点，假设将作为全局前提注入")
+            return
+
+        self._branch_chapter_obj = ch
+        self._boundary_chapter = ch.index - 1
+        self._boundary_pos = ch.start
+        pp = getattr(self, "_preprocessor", None)
+        if pp is not None:
+            if pp._table_has_coords:
+                pp.set_evidence_horizon(self._boundary_chapter)
+            else:
+                self._log("agents",
+                          "⚠ chunk 表无叙事时序坐标列（旧索引），原文召回视界不生效；"
+                          "实体/关系/种子仍按 T0 截断")
+        self._log("agents",
+                  f"反事实推演: 分支点「{ch.title}」（第 {ch.index + 1} 章，偏移 {ch.start}），"
+                  f"证据视界=该章之前的历史，智能体只知 T0 前世界"
+                  + (f"；假设: {self._counterfactual}" if self._counterfactual else ""))
+
+    def _t0_limited_source(self) -> str:
+        """证据视界内的源文本（T0 前的历史）。
+
+        - 普通模式：session.source_material 在边界处截断；
+        - 书籍模式：source_material 为空 → 从书籍资产 source.txt 读取并截断；
+        - 无视界：原样返回。
+        供种子指标提取与注册中心/人设生成的源材料使用——T0 后的内容
+        对智能体不可见。
+        """
+        src = self.session.source_material or ""
+        if getattr(self, "_book_id", "") and not src:
+            from strategy_forge.core.config import config
+
+            try:
+                p = config.deduction_data_dir / "books" / self._book_id / "source.txt"
+                src = p.read_text(encoding="utf-8", errors="replace")
+            except Exception as e:
+                logger.warning("[Orchestrator] 书籍源文本读取失败（种子提取降级）: %s", e)
+                return ""
+        if getattr(self, "_boundary_pos", -1) > 0 and src:
+            return src[:self._boundary_pos]
+        return src
+
     async def _phase3_agents(self) -> None:
         _current_phase.set("agents")
         self._check_cancel()
@@ -896,6 +1056,7 @@ class DeductionOrchestrator:
         from .agent_factory import create_agents_from_graph
         from .entity_registry import build_registry
         cfg_data = self.store.get(self.session.id)
+        cfg: dict = {}
         pre_goals: list[str] = []
         if cfg_data:
             cfg = cfg_data.get("config_json", {}) or {}
@@ -903,14 +1064,24 @@ class DeductionOrchestrator:
                 cfg = _json.loads(cfg)
             pre_goals = cfg.get("pre_goals", [])
 
+        # P3: 解析分支点 → 证据视界（必须先于注册中心/人设构建——
+        # 实体过滤与原文召回都依赖视界已就位）
+        self._resolve_evidence_horizon(cfg if isinstance(cfg, dict) else {})
+        _has_horizon = self._branch_chapter_obj is not None
+        # T0 视界内的源材料（无视界时即原会话源材料，行为不变）
+        _t0_source = (self._t0_limited_source() if _has_horizon
+                      else self.session.source_material)
+
         # 构建实体注册中心（唯一权威数据源）
         entity_registry = await build_registry(
             graph=self.graph,
             preprocessor=getattr(self, "_preprocessor", None),
             intel_list=getattr(self, "_intel_list", None) or None,
-            source_material=self.session.source_material,
+            source_material=_t0_source,
             domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
             log_fn=self._log,
+            evidence_boundary_pos=(self._boundary_pos if _has_horizon else None),
+            evidence_boundary_chapter=(self._boundary_chapter if _has_horizon else -1),
         )
         # 修复（第二轮审计）：注册中心引用存 self——phase5 报告需要它的
         # 频次/保留理由（谁是核心博弈者）注入智能体概览，旧版只在局部变量，
@@ -921,7 +1092,7 @@ class DeductionOrchestrator:
 
         agents = await create_agents_from_graph(
             graph=self.graph,
-            source_material=self.session.source_material,
+            source_material=_t0_source,
             log_fn=self._log,
             preprocessor=getattr(self, "_preprocessor", None),
             pre_interventions=pre_goals if pre_goals else None,
@@ -972,6 +1143,24 @@ class DeductionOrchestrator:
                     pass
             self._log("agents", f"已注入 {len(pre_goals)} 个不可变目标到 LanceDB")
 
+        # P3: 反事实假设注入——全局不可变前提（priority 0.95 > pre_goals 的 0.9）。
+        # 注意：不进 pre_goals（人设 prompt / 轮次目标文案均不出现）——人设必须
+        # 停留在 T0，假设只通过事件记忆召回作用于决策，保证"角色不知道剧本，
+        # 世界按剧本运行"。
+        cf = self._counterfactual
+        if pp and cf:
+            try:
+                pp.add_event_memory(
+                    content=(f"【反事实推演前提】{cf}。这是本推演世界的根本设定："
+                             f"T0 之前的历史依原样发生，T0 之后一切按此假设展开；"
+                             f"所有参与者都必须在此前提下行动，不得回到原历史轨迹。"),
+                    agent_id="system_user", round_number=1,
+                    event_type="immutable_goal", priority=0.95,
+                )
+                self._log("agents", "反事实假设已注入为全局不可变前提（LanceDB 事件表）")
+            except Exception:
+                logger.warning("[Orchestrator] 反事实假设注入 LanceDB 失败")
+
         self._log("agents", f"智能体工厂完成: {len(agents)} 个智能体生成")
         self.store.update(self.session.id, agent_count=len(agents),
                           status=SessionStatus.SIMULATING.value,
@@ -997,8 +1186,14 @@ class DeductionOrchestrator:
                 try:
                     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
                     from strategy_forge.engine.seed_extractor import extract_seed_metrics
+                    # P3: 有证据视界时种子只从 T0 前文本提取（智能体不得从
+                    # 未来内容反推初始状态）；无视界时行为与旧版一致
+                    # （getattr 防御：最小化构造的实例可能未跑 __init__）
+                    _seed_src = (self._t0_limited_source()
+                                 if getattr(self, "_branch_chapter_obj", None) is not None
+                                 else self.session.source_material)
                     seed_metrics = await extract_seed_metrics(
-                        self.session.source_material, re_engine.metrics(), LLMClient(),
+                        _seed_src, re_engine.metrics(), LLMClient(),
                         entity_names=[a.name for a in self._agents])
                     if seed_metrics:
                         detail = ", ".join(f"{n}({len(m)}指标)" for n, m in seed_metrics.items())
@@ -1082,6 +1277,10 @@ class DeductionOrchestrator:
             seed=zlib.crc32(self.session.id.encode("utf-8")) % (2**31),
             algorithm_modules=algorithm_modules,
             fsm_override_store=self._fsm_override_store,
+            # P3: 证据视界——关系播种剔除 T0 后确立的边（智能体不得预知未来盟友/对手）
+            evidence_boundary_pos=(getattr(self, "_boundary_pos", -1)
+                                   if getattr(self, "_branch_chapter_obj", None) is not None
+                                   else None),
         )
         self._engine = engine
 
@@ -1289,6 +1488,17 @@ class DeductionOrchestrator:
             "deviation_analysis": report.deviation_analysis,
             "conclusion": report.conclusion,
         }
+        # P3: 反事实推演信息随报告落盘（前端/API 展示分支点与假设）
+        _cf_branch = getattr(self, "_branch_chapter_obj", None)
+        _cf_hyp = getattr(self, "_counterfactual", "")
+        if _cf_branch is not None or _cf_hyp:
+            report_payload["counterfactual"] = {
+                "branch_title": (_cf_branch.title if _cf_branch is not None else ""),
+                "branch_chapter_index": (_cf_branch.index if _cf_branch is not None else None),
+                "boundary_pos": (getattr(self, "_boundary_pos", -1)
+                                 if _cf_branch is not None else None),
+                "hypothesis": _cf_hyp,
+            }
         if self._rule_engine is not None and self._states:
             report_payload["quantified"] = True
             report_payload["domain"] = self._rule_engine.domain

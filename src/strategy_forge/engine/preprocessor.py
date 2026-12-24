@@ -59,6 +59,9 @@ class DeductionPreprocessor:
         self._result: PreprocessResult | None = None
         # P1: 当前 chunk 表是否带叙事时序坐标列（旧表兼容开关）
         self._table_has_coords: bool = False
+        # P3: 证据视界——分支点 T0 的章节边界（chapter_index ≤ 此值才可见）。
+        # None=无视界（全文可见）；由 orchestrator 解析 branch_point 后设置。
+        self._evidence_horizon: int | None = None
 
         # 检索加速缓存：chunks 表 preprocess 后不可变 + agent 名/查询高度重复，
         # 故缓存"查询文本→向量"与"实体召回结果"，在优化器 M×N 并发共享同一
@@ -187,6 +190,20 @@ class DeductionPreprocessor:
         """注入重建的预处理结果（书籍模式：结果在书籍摄入时构建并持久化，
         会话物化时从 meta.json 重建，供注册中心/报告器使用）。"""
         self._result = result
+
+    def set_evidence_horizon(self, boundary_chapter: int) -> None:
+        """P3: 设置证据视界——retrieve_for_entity 只返回该章节（含）之前的块。
+
+        反事实推演的 T0 语义：智能体只能"知道"分支点之前的历史。
+        - boundary_chapter 为章节索引（0 起）；未标注坐标的块（chapter_index=-1/NULL）
+          保守保留（无法判定是否未来内容）；
+        - 旧表无坐标列时 _table_has_coords=False，视界不生效（调用方降级告警）；
+        - 设置后清空静态召回缓存（缓存键含视界，清空双保险）。
+        须在任何 retrieve_for_entity 调用前设置。
+        """
+        self._evidence_horizon = int(boundary_chapter)
+        with self._cache_lock:
+            self._recall_cache.clear()
 
     def attach_chunk_table(self, table_name: str) -> bool:
         """挂载已存在的 chunk 表（书籍摄入产物 book_chunks_<bid>）做检索。
@@ -502,7 +519,10 @@ class DeductionPreprocessor:
     ) -> list[str]:
         if self._table is None or self._dim <= 0:
             return []
-        cache_key = (entity_name, top_k, frozenset(must_contain) if must_contain else None)
+        # P3: 证据视界生效需表带坐标列（旧表无坐标 → 无视界，召回不降级）
+        horizon = self._evidence_horizon if self._table_has_coords else None
+        cache_key = (entity_name, top_k,
+                     frozenset(must_contain) if must_contain else None, horizon)
         with self._cache_lock:
             cached = self._recall_cache.get(cache_key)
             if cached is not None:
@@ -512,16 +532,38 @@ class DeductionPreprocessor:
             query_vec = self._sync_embed_single(entity_name)
         except Exception:
             return []
+        # P3: 证据视界下推——LanceDB 标量过滤在存储层排除 T0 之后的块；
+        # 有视界时加大取回宽度（过滤后仍需凑满 top_k）。双保险：即便 where
+        # 未生效，下方 Python 侧仍强制剔除未来块。
+        where = (f"chapter_index < 0 OR chapter_index <= {horizon}"
+                 if horizon is not None else None)
+        fetch_k = top_k * (6 if horizon is not None else 3)
         try:
-            raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name, top_k * 3)
+            raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
+                                                fetch_k, where=where)
         except Exception:
-            return []
+            if where is None:
+                return []
+            # where 下推不被支持（旧版 LanceDB/特殊索引组合）→ 降级纯检索 + Python 后过滤
+            try:
+                raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
+                                                    fetch_k, where=None)
+            except Exception:
+                return []
         results: list[str] = []
         seen: set[str] = set()
         for r in raw:
             content = r.get("content", "")
             if not content or content in seen:
                 continue
+            if horizon is not None:
+                ci = r.get("chapter_index")
+                try:
+                    ci = int(ci) if ci is not None else -1
+                except (TypeError, ValueError):
+                    ci = -1
+                if ci > horizon:
+                    continue  # 未来块——证据视界外（where 未生效时的强制兜底）
             if must_contain and not any(kw in content for kw in must_contain):
                 continue
             seen.add(content)
@@ -540,11 +582,15 @@ class DeductionPreprocessor:
         start = max(0, idx - width // 3)
         return content[start:start + width]
 
-    def _hybrid_or_vector_search(self, table, query_vec, query_text, fetch_k):
+    def _hybrid_or_vector_search(self, table, query_vec, query_text, fetch_k,
+                                 where: str | None = None):
         if self._fts_ready and query_text:
             q = table.search(query_type="hybrid").vector(query_vec).text(query_text)
         else:
             q = table.search(query_vec).metric("cosine")
+        if where:
+            # P3: 证据视界标量下推（chapter_index 过滤在存储层完成）
+            q = q.where(where)
         return q.limit(fetch_k).to_list()
 
     # ── Main preprocessing pipeline ──

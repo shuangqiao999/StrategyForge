@@ -1961,12 +1961,19 @@ async def build_registry(
     source_material: str = "",
     domain: str = "",
     log_fn: Any = None,
+    evidence_boundary_pos: int | None = None,
+    evidence_boundary_chapter: int = -1,
 ) -> EntityRegistry:
     """多层 LLM 流水线构建实体注册表。
 
     流程：
       ≤12K 字: Layer 1 (单次归一化) → Layer 2 (逐批判定)
       >12K 字: 分片归一化 → 内存合并 → LLM 精修 → Layer 2
+
+    P3 证据视界（反事实推演）：
+      evidence_boundary_pos 给定且 ≥0 时，T0（分支点）之后才首现的实体
+      整体剔除——不成为博弈者、不占 tier；evidence_boundary_chapter ≥0 时
+      实体描述截断到视界内已建立的切面。无溯源记录的实体保守保留。
     """
 
     # ── 1. 从 Kuzu 读取所有实体 ──
@@ -1982,6 +1989,32 @@ async def build_registry(
 
     if not raw_fragments:
         return EntityRegistry()
+
+    # ── 1.5 P3: 证据视界——T0 之后首现的实体不入注册中心 ──
+    # 反事实推演：智能体不得知道未来。分支点之后才登场的人物/势力整体
+    # 剔除（图谱边仍保留，供推演中"未来事件"的因果追溯）。
+    if evidence_boundary_pos is not None and evidence_boundary_pos >= 0:
+        try:
+            prov = graph.provenance
+            future_ids = prov.entities_first_after(evidence_boundary_pos)
+            if future_ids:
+                before_n = len(raw_fragments)
+                raw_fragments = [f for f in raw_fragments
+                                 if str(f.get("id", "")) not in future_ids]
+                dropped = before_n - len(raw_fragments)
+                if log_fn and dropped:
+                    log_fn("agents",
+                           f"证据视界: 剔除 T0 后首现实体 {dropped} 个"
+                           f"（剩余 {len(raw_fragments)} 个候选）")
+            # 描述切面截断：T0 前已存在的实体只用视界内建立的描述
+            if evidence_boundary_chapter >= 0:
+                for f in raw_fragments:
+                    d = prov.description_at(str(f.get("id", "")),
+                                            evidence_boundary_chapter)
+                    if d:
+                        f["description"] = d
+        except Exception as e:
+            logger.warning("[Registry] 证据视界过滤失败（降级为全量注册）: %s", e)
 
     # ── 2. 频次数据 ──
     freq_map: dict[str, int] = {}

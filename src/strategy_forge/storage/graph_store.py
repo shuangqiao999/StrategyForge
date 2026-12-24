@@ -155,6 +155,32 @@ class GraphProvenance:
                          r.get("relation", "")))
         return out
 
+    def entities_first_after(self, boundary_pos: int) -> set[str]:
+        """T0 之后才首现的实体 id 集合（有溯源记录且 first_pos > boundary）。
+
+        与 entities_up_to 互补且更保守：无溯源记录的实体不在本集合内
+        （即调用方不会误删它们）。证据视界过滤"未来实体"用本方法。
+        """
+        out: set[str] = set()
+        for eid, ent in self._entities.items():
+            fp = int(ent.get("first_pos", -1))
+            if fp >= 0 and fp > boundary_pos:
+                out.add(eid)
+        return out
+
+    def relations_first_after(self, boundary_pos: int) -> set[tuple[str, str, str]]:
+        """T0 之后才确立的关系键集合（source, target, relation）。
+
+        无溯源记录（first_pos < 0）的关系不在本集合内——保守保留。
+        """
+        out: set[tuple[str, str, str]] = set()
+        for r in self._relations:
+            fp = int(r.get("first_pos", -1))
+            if fp >= 0 and fp > boundary_pos:
+                out.add((r.get("source", ""), r.get("target", ""),
+                         r.get("relation", "")))
+        return out
+
     def description_at(self, ent_id: str, boundary_chapter: int) -> str:
         """证据视界内的实体描述：chapter ≤ boundary 的 facet 中最长者。
 
