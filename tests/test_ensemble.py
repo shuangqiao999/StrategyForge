@@ -132,7 +132,9 @@ class _FakeEngine:
             row["error"] = "无报告"
         else:
             row["status"] = "complete"
-            row["report_json"] = json.dumps(rep, ensure_ascii=False)
+            # 真实 session_store.get 返回已反序列化的 dict（实测回归：旧版
+            # 对 dict 做 json.loads 导致"全部运行均未产出报告"假失败）
+            row["report_json"] = rep
 
     _cancel = None
 
@@ -210,6 +212,41 @@ def test_run_ensemble_progress_tracking():
     asyncio.run(run_ensemble(eng, "材料", n_runs=2, progress=prog))
     assert prog["current_run"] == 2 and prog["total_runs"] == 2
     assert len(prog["session_ids"]) == 2
+
+
+def test_run_ensemble_string_report_json_fallback():
+    """兼容返回原始 JSON 字符串的替代存储实现（json.loads 路径）。"""
+    rep = _verdict([_ent("甲", 0.9, True)], winners=["甲"])
+    eng = _fake_engine([rep, rep])
+    _orig = eng.start
+
+    async def _str_start(sid):
+        await _orig(sid)
+        row = eng._rows[sid]
+        if isinstance(row.get("report_json"), dict):
+            row["report_json"] = json.dumps(row["report_json"], ensure_ascii=False)
+
+    eng.start = _str_start
+    out = asyncio.run(run_ensemble(eng, "材料", n_runs=2))
+    assert out["consensus"]["stable_winners"] == ["甲"]
+
+
+def test_run_ensemble_malformed_report_json_treated_as_no_report():
+    """JSON 字符串损坏 → 该次运行记入 errors，不中断整体聚合。"""
+    rep = _verdict([_ent("甲", 0.9, True)], winners=["甲"])
+    eng = _fake_engine([rep, rep])
+    _orig = eng.start
+
+    async def _mixed_start(sid):
+        await _orig(sid)
+        if eng._created == 2:  # 第 2 次运行报告损坏
+            eng._rows[sid]["report_json"] = "{broken json"
+
+    eng.start = _mixed_start
+    out = asyncio.run(run_ensemble(eng, "材料", n_runs=2))
+    assert len(out["errors"]) == 1 and out["errors"][0]["run"] == 2
+    assert out["consensus"]["n_runs"] == 1
+    assert out["consensus"]["stable_winners"] == ["甲"]
 
 
 # ─────────────────── 结果落盘 ───────────────────

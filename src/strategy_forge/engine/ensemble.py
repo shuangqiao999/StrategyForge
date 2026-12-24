@@ -168,7 +168,19 @@ async def run_ensemble(
             row = engine.session_store.get(sid) or {}
             status = str(row.get("status", ""))
             rep_raw = row.get("report_json")
-            rep = json.loads(rep_raw) if rep_raw else {}
+            # session_store.get 已将 report_json 反序列化为 dict
+            # （storage/session_store.py get()）；兼容返回原始 JSON 字符串的
+            # 替代存储实现。实测教训：只对 str 做 json.loads 会把 dict 误判
+            # 为异常，导致"全部运行均未产出报告"的假失败。
+            if isinstance(rep_raw, dict):
+                rep = rep_raw
+            elif isinstance(rep_raw, (str, bytes, bytearray)) and rep_raw:
+                try:
+                    rep = json.loads(rep_raw)
+                except ValueError:
+                    rep = {}
+            else:
+                rep = {}
             if status == "complete" and isinstance(rep, dict) and rep:
                 reports.append(rep)
                 if log_fn:
