@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """第二轮审计回归测试：实体治理 / 规则引擎 / 图谱数据完整性（全离线，无 LLM）。
 
 覆盖（编号对应审计清单）：
@@ -26,6 +25,7 @@
 - P2-20  seed_extractor 0-1 比例值 ×100 重标
 """
 import asyncio
+import contextlib
 import logging
 import os
 import sys
@@ -485,10 +485,8 @@ def gstore(tmp_path):
     from strategy_forge.storage.graph_store import DeductionGraphStore
     g = DeductionGraphStore(str(tmp_path / "kuzu_r2"))
     yield g
-    try:
+    with contextlib.suppress(Exception):
         g.close()
-    except Exception:
-        pass
 
 
 def test_upsert_relation_missing_endpoint_returns_false(gstore, caplog):
@@ -560,9 +558,9 @@ def _bare_preprocessor():
 def test_preprocess_dim0_carries_entity_aliases(monkeypatch):
     """P2-7: 嵌入维度探测失败（dim<=0）路径的 PreprocessResult 仍带 entity_aliases。"""
     import strategy_forge.core.tokenizer as tok_mod
-    from strategy_forge.engine.preprocessor import DeductionPreprocessor
 
-    fake_ne = lambda text, top_k=1000, min_freq=1: {"美国": {"华府"}, "中国": set()}
+    def fake_ne(text, top_k=1000, min_freq=1):
+        return {"美国": {"华府"}, "中国": set()}
     monkeypatch.setattr(tok_mod, "extract_named_entities", fake_ne)
 
     inst = _bare_preprocessor()
@@ -575,11 +573,10 @@ def test_preprocess_dim0_carries_entity_aliases(monkeypatch):
 def test_preprocess_freq_excludes_superset_alias_double_count(monkeypatch):
     """P2-8: std_name ⊂ alias 的别名不再与主名 findall 重复计数。"""
     import strategy_forge.core.tokenizer as tok_mod
-    from strategy_forge.engine.preprocessor import DeductionPreprocessor
 
     # "美国国防部" 包含 std_name "美国"：其每次出现已被主名 findall 计入
-    fake_ne = lambda text, top_k=1000, min_freq=1: {
-        "美国": {"华府", "美国国防部"}}
+    def fake_ne(text, top_k=1000, min_freq=1):
+        return {"美国": {"华府", "美国国防部"}}
     monkeypatch.setattr(tok_mod, "extract_named_entities", fake_ne)
 
     inst = _bare_preprocessor()
@@ -694,7 +691,7 @@ def test_event_embed_failure_counted_and_warned(caplog):
 
 def test_condition_regex_supports_negative():
     """P2-11: 负号阈值可解析（旧版静默失败 → 规则死亡/幽灵剔除失效）。"""
-    from strategy_forge.engine.rule_engine import RuleEngine, _CONDITION_RE
+    from strategy_forge.engine.rule_engine import _CONDITION_RE, RuleEngine
     m = _CONDITION_RE.match("temperature < -5")
     assert m and m.group(1) == "temperature" and m.group(2) == "<"
     assert m.group(3) == "-5"
@@ -802,7 +799,7 @@ def test_extract_keywords_real_jieba_stable():
 def test_inject_mandatory_types_when_full_set():
     """P2-19: 10 种类型（旧版上限）时强制拒收类型仍注入。"""
     from strategy_forge.engine.models import EntityTypeDef, Ontology
-    from strategy_forge.engine.ontology import _inject_mandatory_types, _MANDATORY_DISCARD_TYPES
+    from strategy_forge.engine.ontology import _MANDATORY_DISCARD_TYPES, _inject_mandatory_types
 
     onto = Ontology(entities=[EntityTypeDef(f"T{i}", f"描述{i}") for i in range(10)],
                     relations=[])
@@ -816,7 +813,7 @@ def test_inject_mandatory_types_when_full_set():
 def test_inject_mandatory_types_partial_existing():
     """已存在的强制类型不重复注入，缺的补。"""
     from strategy_forge.engine.models import EntityTypeDef, Ontology
-    from strategy_forge.engine.ontology import _inject_mandatory_types, _MANDATORY_DISCARD_TYPES
+    from strategy_forge.engine.ontology import _MANDATORY_DISCARD_TYPES, _inject_mandatory_types
 
     first = _MANDATORY_DISCARD_TYPES[0]
     onto = Ontology(

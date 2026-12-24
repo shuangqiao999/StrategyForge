@@ -227,10 +227,9 @@ class TextChunker:
             m = self._MD_HEADING.match(stripped)
             if m:
                 level = len(m.group(1))
-                if level <= 2:
-                    if current:
-                        sections.append(current)
-                        current = []
+                if level <= 2 and current:
+                    sections.append(current)
+                    current = []
                 current.append(line)
                 continue
 

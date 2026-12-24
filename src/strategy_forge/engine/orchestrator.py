@@ -1,6 +1,7 @@
 ﻿"""Deduction Orchestrator — five-stage pipeline coordinator with pause/resume."""
 from __future__ import annotations
 
+import contextlib
 import json as _json
 import logging
 import re as _re
@@ -8,13 +9,13 @@ import zlib
 from collections.abc import Callable
 from typing import Any
 
-from strategy_forge.storage.graph_store import DeductionGraphStore
-from strategy_forge.storage.session_store import SessionStore
 from strategy_forge.core.token_counter import (
-    _current_session,
     _current_phase,
     _current_round,
+    _current_session,
 )
+from strategy_forge.storage.graph_store import DeductionGraphStore
+from strategy_forge.storage.session_store import SessionStore
 
 from .models import (
     DeductionAgentProfile,
@@ -178,9 +179,9 @@ def _precheck_entity_quality(graph, preprocessor, log_fn) -> None:
         freq = freq_map.get(name, 0)
 
         # 检查1：高频实体类型属于拒收类型
-        if freq >= 3 and etype in _PRECheck_DISCARD_TYPES:
-            if not any(kw in name for kw in _PRECheck_SKIP_KW):
-                suspicious.append(f"{name}(type={etype}, freq={freq})")
+        if (freq >= 3 and etype in _PRECheck_DISCARD_TYPES
+                and not any(kw in name for kw in _PRECheck_SKIP_KW)):
+            suspicious.append(f"{name}(type={etype}, freq={freq})")
 
         # 检查2：高频实体但描述中无行动动词（描述为空或仅含静态词）
         if freq >= 5 and etype not in _PRECheck_DISCARD_TYPES:
@@ -419,6 +420,7 @@ class DeductionOrchestrator:
 
         # 3. 恢复预处理器 (打开已有 LanceDB 表)
         from strategy_forge.core.config import config as forge_config
+
         from .preprocessor import DeductionPreprocessor
         self._preprocessor = DeductionPreprocessor(
             workspace_root=forge_config.project_root,
@@ -675,8 +677,8 @@ class DeductionOrchestrator:
         # 叙事模式保留全量实体，跳过 IntelSorter 过滤
         if self._rule_engine is not None:
             try:
-                from strategy_forge.engine.intel_sorter import sort_entities
                 from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+                from strategy_forge.engine.intel_sorter import sort_entities
                 entity_names = list(self.graph.get_entity_names())
                 domain = self._rule_engine.domain
                 from strategy_forge.core.rule_templates import get_domain_prompt
@@ -696,8 +698,8 @@ class DeductionOrchestrator:
             # 叙事模式：用 NarrativeSorter (LLM) 做故事角色分类
             self._log("graph", "叙事模式：故事编辑分类实体...")
             try:
-                from strategy_forge.engine.narrative_sorter import sort_narrative_entities
                 from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+                from strategy_forge.engine.narrative_sorter import sort_narrative_entities
                 entity_names = list(self.graph.get_entity_names())
                 # 查询每个实体的图类型（Person/Location/Organization/Position 等），
                 # 传入 sorter 供 LLM 判断角色 vs 背景（地点/机构/职衔应排除）
@@ -866,8 +868,8 @@ class DeductionOrchestrator:
                 self._log("simulation", f"种子数据从快照恢复: {len(seed_metrics)} 个实体")
             else:
                 try:
-                    from strategy_forge.engine.seed_extractor import extract_seed_metrics
                     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+                    from strategy_forge.engine.seed_extractor import extract_seed_metrics
                     seed_metrics = await extract_seed_metrics(
                         self.session.source_material, re_engine.metrics(), LLMClient(),
                         entity_names=[a.name for a in self._agents])
@@ -897,10 +899,8 @@ class DeductionOrchestrator:
                 overrides = matched_seed.get(a.name, {})
                 for m, v in overrides.items():
                     if m in init:
-                        try:
+                        with contextlib.suppress(TypeError, ValueError):
                             init[m] = max(0.0, min(100.0, float(v)))
-                        except (TypeError, ValueError):
-                            pass
                 states[a.entity_id] = EntityState(
                     id=a.entity_id, name=a.name, domain=re_engine.domain,
                     metrics=init, history=[])
@@ -1121,7 +1121,7 @@ class DeductionOrchestrator:
         self._check_cancel()
         self._log("report", "阶段5: 报告生成开始")
 
-        from .reporter import generate_report, compute_objective_verdict
+        from .reporter import compute_objective_verdict, generate_report
         # 修复（E6）：客观裁决——judge() 此前只有优化器在用，主报告的胜负结论
         # 与阈值判定无一致性机制。现对终局状态跑确定性裁决，注入报告 prompt
         # 并随 payload 落盘（前端/API 可展示权威胜负，叙事不得与之矛盾）。

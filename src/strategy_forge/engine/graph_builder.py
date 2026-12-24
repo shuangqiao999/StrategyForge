@@ -9,17 +9,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 from collections.abc import Callable
 from string import Template
 from typing import Any
 
+from strategy_forge.core.llm_client import LLMConnectionError
 from strategy_forge.storage.graph_store import DeductionGraphStore
 
+from ._utils import extract_json
+from ._utils import extract_text as _extract_text
 from .models import Ontology
 from .preprocessor import DeductionPreprocessor
-from ._utils import extract_text as _extract_text, extract_json
-from strategy_forge.core.llm_client import LLMConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +92,6 @@ async def build_graph(
     准确诊断，而不是带着残缺图谱走进阶段3 报误导性错误）。
     """
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
-    from strategy_forge.core.llm_client import Message
-    from strategy_forge.core.config import config
     from strategy_forge.core.providers import registry as _reg
 
     client = LLMClient()
@@ -139,7 +137,6 @@ async def _extract_from_chunks(
     entity_aliases: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     from strategy_forge.core.config import config
-    from strategy_forge.core.providers import registry as _reg
     from strategy_forge.core.llm_client import Message
 
     # P1-3: 反向别名词典（别名 → 标准名）驱动系统提示与写库前归一。
