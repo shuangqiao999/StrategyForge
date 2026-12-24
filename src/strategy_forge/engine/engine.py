@@ -83,6 +83,11 @@ class DeductionEngine:
             self.graph = None
         self._graph_sid = None
 
+    @property
+    def data_dir(self) -> Path:
+        """运行期数据根目录（sessions.db / graphs / ensembles 均在其下）。"""
+        return self._data_dir
+
     def create_session(self, title: str, source_material: str,
                        config: dict[str, Any] | None = None) -> DeductionSession:
         import uuid

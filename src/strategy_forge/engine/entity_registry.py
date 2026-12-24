@@ -238,6 +238,56 @@ class EntityRegistry:
         return None
 
 
+# ────────────────────────────────────────────────────────────
+# 非博弈主体硬规则（P0：实体分类污染修复）
+# ────────────────────────────────────────────────────────────
+# 文档/协议/事件类名称不是具有「独立战略决策权」的博弈主体（见
+# entity_alias.json _methodology.entity_agency 活性检验法）。LLM tier
+# 判定可能误判——实测「黎巴嫩-以色列-美国三方框架协议」被判 tier1 生成
+# 智能体，带军力/支持率指标进入胜负裁决且 win_score 排进前三，严重损害
+# 裁决可信度。LLM 判定之外必须有一道确定性过滤：名称/类型命中即强制
+# DISCARD，白名单豁免无效（白名单只应保护真实主体）。
+
+_NON_ACTOR_NAME_RE = _re.compile(
+    r"协议|协定|公约|条约|备忘录|法案|议案|草案|宣言|声明|决议|公报|"
+    r"倡议|峰会|会谈|谈判|会议|停火|停战|政令|敕令|宪章|大纲"
+)
+_NON_ACTOR_TYPES = frozenset({
+    "事件", "条约", "协议", "文档", "文件", "概念", "经济指标",
+    "军事装备", "战略资源", "基础设施", "地理区域", "技术标准", "产品型号",
+    "Event", "Agreement", "Document", "Concept", "Treaty",
+})
+
+
+def _is_non_actor(name: str, etype: str = "") -> bool:
+    """名称或类型命中非主体特征 → True。"""
+    if _NON_ACTOR_NAME_RE.search(str(name or "")):
+        return True
+    return str(etype or "").strip() in _NON_ACTOR_TYPES
+
+
+def _enforce_actor_hard_rules(registry: EntityRegistry, log_fn: Any = None) -> int:
+    """把已保留但非博弈主体（文档/协议/事件类）的实体强制移出 tier1/tier2。
+
+    在 Layer2 判定（含白名单覆盖）与 Layer3 交叉裁决之后执行，是主体资格
+    的最后一道确定性守卫。返回降级数量。
+    """
+    demoted = 0
+    for e in list(registry.entities.values()):
+        if e.decision != "KEEP" or e.tier not in (1, 2):
+            continue
+        if _is_non_actor(e.name, e.type):
+            registry._mark_discard(e, "硬规则:非博弈主体(文档/协议/事件类)")
+            key = "硬规则(非博弈主体)"
+            registry.discard_reasons[key] = registry.discard_reasons.get(key, 0) + 1
+            demoted += 1
+            logger.info("[EntityRegistry] 硬规则降级非主体实体: %s (type=%s, 原tier=%s)",
+                        e.name, e.type, e.tier)
+    if demoted and log_fn:
+        log_fn("agents", f"非主体硬规则: {demoted} 个文档/协议/事件类实体被强制移出博弈者")
+    return demoted
+
+
 # ── JSON 解析工具 ──
 
 def _extract_balanced(text: str, opener: str, closer: str) -> str | None:
@@ -2116,6 +2166,7 @@ async def build_registry(
         # 形参 → `(cfg or {}).get(...)` 对函数对象调 .get → AttributeError，
         # 无 LLM 兜底路径必崩。必须用关键字传参。
         _resolve_hierarchy(registry, log_fn=log_fn)
+        _enforce_actor_hard_rules(registry, log_fn)  # P0: 非主体硬规则（兜底路径同样生效）
         return registry
 
     # ── 7. Layer 2 ──
@@ -2148,6 +2199,7 @@ async def build_registry(
             registry.entities[re.name] = re
         _fallback_classify(registry, reg_entities, log_fn)
         _resolve_hierarchy(registry, log_fn=log_fn)  # 关键字传参，见上方说明
+        _enforce_actor_hard_rules(registry, log_fn)  # P0: 非主体硬规则（兜底路径同样生效）
         return registry
 
     # ── 8. 应用判定 ──
@@ -2240,6 +2292,10 @@ async def build_registry(
 
     # ── 9. Layer 3: 交叉裁决 ──
     await _layer3_cross_validate(registry, source_material, log_fn, domain)
+
+    # ── 10. 非主体硬规则（P0）：LLM 分级/白名单/L3 之后的确定性守卫——
+    # 文档/协议/事件类实体无论被谁判成什么 tier，一律不得成为博弈者 ──
+    _enforce_actor_hard_rules(registry, log_fn)
 
     if log_fn:
         log_fn("agents", f"EntityRegistry: {registry.total} total, "

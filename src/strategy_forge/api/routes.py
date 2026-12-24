@@ -290,6 +290,101 @@ async def cancel_deduction(session_id: str, request: Request):
     return {"cancelled": False}
 
 
+# ── 集成推演（Ensemble：同材料 N 次独立推演 + 共识/分布聚合） ──
+
+class EnsembleRequest(BaseModel):
+    title: str = Field(default="", description="集成任务标题前缀")
+    source_material: str = Field(default="", description="种子材料/原文")
+    config: dict[str, Any] = Field(default_factory=dict)
+    n_runs: int = Field(default=3, ge=2, le=10, description="独立推演次数 (2-10)")
+
+
+def _ens_state(app):
+    """集成任务注册表（eid → job dict）与取消事件（eid → Event）。"""
+    if not hasattr(app.state, "ens_jobs"):
+        app.state.ens_jobs = {}
+    if not hasattr(app.state, "ens_cancels"):
+        app.state.ens_cancels = {}
+    return app.state.ens_jobs, app.state.ens_cancels
+
+
+@router.post("/ensemble")
+async def create_ensemble(req: EnsembleRequest, request: Request):
+    """同一种子材料跑 N 次独立推演，聚合共识与分布（P1）。
+
+    对冲单次推演的非确定性（会话 RNG 种子 + LLM 采样）：聚合基于各次
+    运行的客观裁决，只统计成功产出报告的运行。任务后台顺序执行（避免
+    并发写共享存储），经 GET /ensemble/{id} 轮询进度与结果。
+    """
+    engine = _get_engine(request)
+    if not (req.source_material or "").strip():
+        raise HTTPException(400, "种子材料为空")
+    import uuid
+
+    from strategy_forge.engine.ensemble import run_ensemble, save_ensemble_result
+    eid = uuid.uuid4().hex[:12]
+    jobs, cancels = _ens_state(request.app)
+    job: dict[str, Any] = {"id": eid, "status": "running", "n_runs": req.n_runs,
+                           "progress": {}, "result": None, "error": None}
+    jobs[eid] = job
+    cancel_event = asyncio.Event()
+    cancels[eid] = cancel_event
+
+    def _log(phase: str, msg: str):
+        logger.info("[Ensemble %s] %s: %s", eid, phase, msg)
+
+    async def _task():
+        try:
+            result = await run_ensemble(
+                engine, req.source_material,
+                title_prefix=(req.title or "").strip() or "ensemble",
+                config=req.config, n_runs=req.n_runs,
+                cancel_event=cancel_event, log_fn=_log,
+                progress=job["progress"])
+            job["result"] = result
+            job["status"] = "cancelled" if result.get("cancelled") else "complete"
+            try:
+                save_ensemble_result(engine.data_dir, eid, result)
+            except Exception as e:
+                logger.warning("[Ensemble] 结果落盘失败（不影响本次返回）: %s", e)
+        except Exception as e:
+            logger.exception("[Ensemble] 任务失败")
+            job["status"] = "failed"
+            job["error"] = str(e)[:500]
+        finally:
+            if cancels.get(eid) is cancel_event:
+                cancels.pop(eid, None)
+
+    _spawn_bg_task(request.app, _task())
+    return {"ensemble_id": eid, "status": "running", "n_runs": req.n_runs}
+
+
+@router.get("/ensemble/{ensemble_id}")
+async def get_ensemble(ensemble_id: str, request: Request):
+    jobs, _ = _ens_state(request.app)
+    job = jobs.get(ensemble_id)
+    if job is not None:
+        return job
+    # 重启后恢复：从落盘结果读取（任务注册表是内存态）
+    engine = _get_engine(request)
+    from strategy_forge.engine.ensemble import load_ensemble_result
+    saved = load_ensemble_result(engine.data_dir, ensemble_id)
+    if saved is not None:
+        return {"id": ensemble_id, "status": "complete", "progress": {},
+                "result": saved, "error": None}
+    raise HTTPException(404, "Ensemble task not found")
+
+
+@router.post("/ensemble/{ensemble_id}/cancel")
+async def cancel_ensemble(ensemble_id: str, request: Request):
+    _, cancels = _ens_state(request.app)
+    ev = cancels.get(ensemble_id)
+    if ev is not None:
+        ev.set()
+        return {"cancelled": True}
+    return {"cancelled": False}
+
+
 @router.post("/session/{session_id}/pause")
 async def pause_deduction(session_id: str, request: Request):
     """暂停推演：保存当前进度到快照，状态变为 paused。"""

@@ -42,6 +42,13 @@ _PRECheck_SKIP_KW = frozenset({
 
 _SEED_NAME_STRIP_RE = _re.compile(r'[\s\u3000""\'\'\"\"\'\'()\[\]（）【】《》、,，.。·\-_—–]+')
 
+# 快速模式（P2 轻量推演档）：轮次与智能体数量双封顶 + 强制单动作，
+# 用覆盖度换 token 成本（模拟阶段占全程 token ~81%，轮数×智能体数是
+# 主要乘数）。config.quick_mode=true 开启；轮次封顶会持久化到 config，
+# 暂停恢复/前端轮次显示与实际推演轮数保持一致。
+_QUICK_MAX_ROUNDS = 5
+_QUICK_MAX_AGENTS = 8
+
 
 def _norm_seed_name(name: str) -> str:
     """种子实体名归一化：lower + 去空白/装饰标点（与 rule_engine._norm_entity_name 同构）。"""
@@ -239,6 +246,7 @@ class DeductionOrchestrator:
         self._enable_narrate: bool = True
         self._enable_multi_action: bool = False
         self._max_actions: int = 3
+        self._quick_mode: bool = False
         self._goal_resolution: str = ""
 
     async def run(self) -> DeductionSession:
@@ -268,6 +276,26 @@ class DeductionOrchestrator:
                     _rcfg = _json.loads(_rcfg)
                 except Exception:
                     _rcfg = {}
+            # 快速模式（P2）：读取标志 + 轮次封顶并持久化——config 与会话行
+            # 同写，暂停恢复（恢复路径不再跑 phase1）与前端轮次显示与实际
+            # 推演轮数保持一致
+            self._quick_mode = bool(isinstance(_rcfg, dict) and _rcfg.get("quick_mode"))
+            if self._quick_mode and isinstance(_rcfg, dict):
+                try:
+                    _tr = int(_rcfg.get("total_rounds", 10) or 10)
+                except (TypeError, ValueError):
+                    _tr = 10
+                _capped = min(_tr, _QUICK_MAX_ROUNDS)
+                if _capped != _tr:
+                    _rcfg["total_rounds"] = _capped
+                    try:
+                        self.store.update(session_id, total_rounds=_capped,
+                                          config_json=_json.dumps(_rcfg, ensure_ascii=False))
+                    except Exception as _e:
+                        logger.warning("[Orchestrator] 快速模式轮次封顶持久化失败: %s", _e)
+                    self.session.total_rounds = _capped
+                    self._log("orchestrator",
+                              f"快速模式: 轮次 {_tr} → {_capped}（封顶 {_QUICK_MAX_ROUNDS} 轮）")
             _has_snapshot = bool(isinstance(_rcfg, dict) and _rcfg.get("state_snapshot"))
             if self._resume_start_round > 0 or _has_snapshot:
                 await self._resume_from_pause()
@@ -396,6 +424,10 @@ class DeductionOrchestrator:
             self._max_actions = 3
         self._weather = str(cfg.get("weather", "") or "").strip()
         self._terrain = str(cfg.get("terrain", "") or "").strip()
+        # 快速模式：恢复路径与 _phase1_5_quantify 同语义强制单动作
+        if self._quick_mode:
+            self._enable_multi_action = False
+            self._max_actions = 1
 
         # 2. 恢复规则包
         domain = (cfg.get("domain") or "").strip()
@@ -483,6 +515,7 @@ class DeductionOrchestrator:
                     preprocessor=self._preprocessor,
                     domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
                     entity_registry=entity_registry,
+                    max_tier1=_QUICK_MAX_AGENTS if self._quick_mode else None,
                 )
                 self._agents = agents
                 self.session.agent_count = len(agents)
@@ -565,6 +598,12 @@ class DeductionOrchestrator:
             self._max_actions = 3
         self._weather = str(cfg.get("weather", "") or "").strip()
         self._terrain = str(cfg.get("terrain", "") or "").strip()
+        # 快速模式：强制单动作——多动作使每轮 LLM 调用增至 3 倍，轻量档舍弃
+        if self._quick_mode:
+            if self._enable_multi_action:
+                self._log("quantify", "快速模式: 强制单动作（禁用多动作）")
+            self._enable_multi_action = False
+            self._max_actions = 1
         domain = (cfg.get("domain") or "narrative").strip()
         custom = cfg.get("custom_rules")
         if domain in ("", "narrative"):
@@ -802,6 +841,7 @@ class DeductionOrchestrator:
             intel_list=getattr(self, "_intel_list", None) or None,
             domain=getattr(self._rule_engine, "domain", "") if self._rule_engine else "",
             entity_registry=entity_registry,
+            max_tier1=_QUICK_MAX_AGENTS if self._quick_mode else None,
         )
         # 修复（第二轮审计 P1-1）：零智能体守卫——与恢复路径（_resume_from_pause）
         # 同语义。LLM 部分故障时注册中心可能全部 DISCARD → persons 空 →

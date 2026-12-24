@@ -103,6 +103,7 @@ async def create_agents_from_graph(
     intel_list: list[dict] | None = None,
     domain: str = "",
     entity_registry: Any = None,
+    max_tier1: int | None = None,
 ) -> list[DeductionAgentProfile]:
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
@@ -112,6 +113,14 @@ async def create_agents_from_graph(
     if entity_registry is not None:
         # 仅一级核心博弈者生成独立智能体
         tier1_entities = entity_registry.get_tier1()
+        # 快速模式（P2）：按频次取前 max_tier1 个核心实体（get_tier1 已按
+        # 频次降序），其余跳过——用覆盖度换 token 成本
+        if max_tier1 is not None and len(tier1_entities) > max_tier1:
+            dropped = [e.name for e in tier1_entities[max_tier1:]]
+            tier1_entities = tier1_entities[:max_tier1]
+            log_fn("agents",
+                   f"快速模式: 仅按频次取前 {max_tier1} 个核心实体生成智能体，"
+                   f"跳过 {len(dropped)} 个: {', '.join(dropped[:6])}")
         tier2_entities = entity_registry.get_tier2()
         log_fn("agents", f"从注册中心读取: tier1={len(tier1_entities)}核心 tier2={len(tier2_entities)}次级 (共{entity_registry.total}个)")
         if tier2_entities:

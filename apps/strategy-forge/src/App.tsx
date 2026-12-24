@@ -72,6 +72,8 @@ interface ReportData {
     threshold_desc?: string;
     logic_desc?: string;
     summary?: string;
+    // P1a：win_score 语义澄清（逼近度连续分≠达标），后端裁决随 payload 下发
+    score_note?: string;
   };
 }
 
@@ -171,6 +173,8 @@ export default function App() {
   const [timelineView, setTimelineView] = useState<"timeline" | "causal">("timeline");
   const [mainTab, setMainTab] = useState<"graph" | "report" | "logs" | "timeline" | "optimize" | "token" | "dashboard">("graph");
   const [domain, setDomain] = useState("auto");
+  // P2 快速模式（轻量推演档）：轮次≤5、智能体≤8、单动作，省 token
+  const [quickMode, setQuickMode] = useState(false);
   const [rounds, setRounds] = useState(10);
   const [roundMode, setRoundMode] = useState<"preset" | "custom">("preset");
   // 修复（第二轮审计 P2-17）：引擎设置里的"默认轮数"旧版是死配置——
@@ -539,7 +543,7 @@ export default function App() {
       const r = await fetch(`${API_BASE}/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title, source_material: sourceMaterial, config: { domain, total_rounds: rounds } }),
+        body: JSON.stringify({ title, source_material: sourceMaterial, config: { domain, total_rounds: rounds, quick_mode: quickMode } }),
       });
       // 修复（第二轮审计 P2-18）：旧版仅 if(r.ok)，创建失败（400/500）
       // 时按钮闪一下即恢复，无会话产生、无任何提示。
@@ -568,7 +572,7 @@ export default function App() {
       alert("创建会话失败: " + (err.message || "未知错误"));
     }
     setCreating(false);
-  }, [title, sourceMaterial, domain, rounds, preGoal]);
+  }, [title, sourceMaterial, domain, rounds, preGoal, quickMode]);
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -1032,6 +1036,13 @@ export default function App() {
             }
             <option value="narrative">📖 纯叙事（不量化）</option>
           </select>
+          <label
+            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#94a3b8", marginBottom: 8, cursor: "pointer" }}
+            title="快速模式：轮次≤5、智能体≤8（按频次取前8）、强制单动作——用覆盖度换 token 成本，适合轻量试探"
+          >
+            <input type="checkbox" checked={quickMode} onChange={e => setQuickMode(e.target.checked)} />
+            ⚡ 快速模式（轻量推演：轮次≤5 · 智能体≤8 · 单动作）
+          </label>
           {domain !== "narrative" && (
             <div style={{ marginBottom: 6 }}>
               <input type="file" accept=".json" style={{ display: "none" }} onChange={async e => {
@@ -1341,6 +1352,11 @@ export default function App() {
                           <div style={{ fontSize: 12, color: "#64748b" }}>
                             胜利条件：{report.verdict.threshold_desc || "—"}（{report.verdict.logic_desc || "—"}）
                           </div>
+                          {report.verdict.score_note && (
+                            <div style={{ fontSize: 12, color: "#64748b", marginTop: 6, lineHeight: 1.5 }}>
+                              ℹ️ {report.verdict.score_note}
+                            </div>
+                          )}
                         </div>
                       )}
 

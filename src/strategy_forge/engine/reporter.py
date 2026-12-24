@@ -30,6 +30,7 @@ _REPORT_PROMPT = """你是一位高级战略分析专家。你面前的资料，
 8. **避免极端断言**：禁止出现"完全孤立""社会崩溃""彻底失败"等表述——此类只能作为风险情景谨慎提及，不作为结论。
 9. **区分"自述意图"与"实际结算"（硬性规则）**：关键事件序列中，每条事件的前半段是参与者**自述的意图/rationale**，结尾括号内的数值变化（如 `（军力 -3.0，士气 +1.0）`）才是**本轮实际结算的结果**；**结尾没有括号的事件表示该行动本轮未产生任何实际数值结算**。叙述与因果判断必须以括号内实际结算为准——若某方宣称"军事打击/技术封锁"但事件没有结算括号、或括号内没有对应指标变化，只能表述为"试图施压/表态/未能达成"，严禁把未结算的意图写成既成事实。
 10. **指标时序一致性（硬性规则）**：全局态势数据中每个实体标注了「首值→末值（最低值）」。若某实体关键指标已从高位跌至低位（如军力 18→0），严禁在叙述中称其"占据主动/保持优势/稳占上风"，必须如实反映其衰落/逼近淘汰线；结论必须与数值时序严格一致。
+11. **win_score/裁决分语义（硬性规则）**：客观裁决中的 win_score 是"各胜利指标相对阈值的平均逼近度"（0-1 连续分），仅反映达标程度，**不是胜负判据**——win_score 高≠达标/获胜（达标须满足胜利条件且未被淘汰）。正文若提及实体强弱排名或引用裁决分数，必须明示这一区别；严禁把高 win_score 表述为"已获胜/已达标/最终赢家"。
 
 ## 推演基础信息
 - 标题: $title · 领域: $domain · 轮次: $round_count
@@ -430,6 +431,14 @@ def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[
         summary_parts.append(f"已淘汰方：{'、'.join(eliminated)}")
     if not_met:
         summary_parts.append(f"未达标方：{'、'.join(not_met)}")
+    # P1a：win_score 语义澄清——它是"各胜利指标相对阈值的平均逼近度"连续分，
+    # 与"达标"硬门槛是两回事（实测 win_score=0.987 仍判未达标，二者并排
+    # 展示极易被误读为"接近获胜"）。随裁决落盘供报告/前端明示。
+    score_note = (
+        "win_score 为各胜利指标相对阈值的平均逼近度（0-1 连续分，封顶 1.0），"
+        "仅反映达标程度、不是胜负判据；达标须满足上述胜利条件且未被淘汰，"
+        "win_score 高≠获胜"
+    )
     return {
         "logic": logic,
         "logic_desc": logic_desc,
@@ -440,6 +449,7 @@ def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[
         "eliminated": eliminated,
         "not_met": not_met,
         "entities": entities,
+        "score_note": score_note,
         "summary": "；".join(summary_parts),
     }
 
