@@ -574,6 +574,45 @@ class DeductionPreprocessor:
             self._recall_cache[cache_key] = list(results)
         return results
 
+    def retrieve_for_report(self, query_text: str, top_k: int = 8) -> list[str]:
+        """P4: 报告/分析专用检索——不应用证据视界。
+
+        证据视界约束的是推演智能体（不得知道未来）；而报告的"分析师"
+        需要看到 T0 之后的原史才能构建正典基线（canon baseline）。本方法
+        只允许 reporter/causal_analyst 调用，绝不能接入智能体决策路径。
+        检索语义同 retrieve_for_entity（hybrid/向量），但返回整块内容
+        （800 字截断）而非实体片段——分析师需要叙事上下文。
+        """
+        if self._table is None or self._dim <= 0 or not query_text:
+            return []
+        cache_key = ("__report__", query_text[:120], top_k)
+        with self._cache_lock:
+            cached = self._recall_cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
+        try:
+            query_vec = self._sync_embed_single(query_text[:200])
+        except Exception:
+            return []
+        try:
+            raw = self._hybrid_or_vector_search(
+                self._table, query_vec, query_text[:120], top_k * 3)
+        except Exception:
+            return []
+        results: list[str] = []
+        seen: set[str] = set()
+        for r in raw:
+            content = (r.get("content", "") or "").strip()
+            if not content or content in seen:
+                continue
+            seen.add(content)
+            results.append(content[:800])
+            if len(results) >= top_k:
+                break
+        with self._cache_lock:
+            self._recall_cache[cache_key] = list(results)
+        return results
+
     def _snippet_around(self, content: str, name: str, width: int) -> str:
         """返回实体名附近的一段文本（width 字，实体名位于前 1/3 处）；找不到则取开头。"""
         idx = content.find(name)

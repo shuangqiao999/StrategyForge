@@ -228,6 +228,12 @@ class DeductionGraphStore:
             self._prov = GraphProvenance(self._db_path.parent / "provenance.json")
         return self._prov
 
+    @property
+    def db_dir(self) -> Path:
+        """图库所在目录——provenance.json / story_causality.json 等 sidecar
+        均落此目录（P4：故事因果 sidecar 与 P1 溯源 sidecar 同址，零 schema 迁移）。"""
+        return self._db_path.parent
+
     def record_entity_provenance(self, ent_id: str, **kwargs: Any) -> None:
         self.provenance.record_entity(ent_id, **kwargs)
 

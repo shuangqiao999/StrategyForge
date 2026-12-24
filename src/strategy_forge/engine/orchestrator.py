@@ -1499,6 +1499,35 @@ class DeductionOrchestrator:
                                  if _cf_branch is not None else None),
                 "hypothesis": _cf_hyp,
             }
+            # P4: 反事实差分分析（分析师视角——可见正典未来，推演智能体
+            # 永不可见）。best-effort：分析器内部已兜底降级，外层再兜一层
+            # 意外异常，绝不阻断报告主链路。
+            try:
+                from .causal_analyst import analyze_counterfactual_diff, save_story_causality
+                diff = await analyze_counterfactual_diff(
+                    hypothesis=_cf_hyp,
+                    branch_title=(_cf_branch.title
+                                  if _cf_branch is not None else ""),
+                    branch_chapter_index=(_cf_branch.index
+                                          if _cf_branch is not None else None),
+                    rounds=getattr(self, "_simulation_rounds", []),
+                    agents=getattr(self, "_agents", []),
+                    states=getattr(self, "_states", None),
+                    rule_engine=self._rule_engine,
+                    preprocessor=getattr(self, "_preprocessor", None),
+                    log_fn=self._log,
+                )
+                report_payload["counterfactual_diff"] = diff
+                try:
+                    _sc_path = save_story_causality(self.graph, diff)
+                    if _sc_path is not None:
+                        self._log("report",
+                                  f"故事因果已持久化: {_sc_path.name}"
+                                  f"（{len(diff.get('causal_chain', []))} 条）")
+                except Exception as e:
+                    logger.warning("[Orchestrator] 故事因果 sidecar 写入失败: %s", e)
+            except Exception as e:
+                self._log("report", f"⚠ 反事实差分分析失败（报告不阻断）: {e}")
         if self._rule_engine is not None and self._states:
             report_payload["quantified"] = True
             report_payload["domain"] = self._rule_engine.domain
