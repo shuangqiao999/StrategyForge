@@ -209,6 +209,14 @@ def test_foreign_service_conflicts_and_never_kills(monkeypatch):
     monkeypatch.setattr(gm, "_port_is_free", lambda *a, **k: False)
     monkeypatch.setattr(gm, "_probe_health",
                         lambda *a, **k: {"service": "nginx"})
+    # 封闭性：打桩真实 PID/映像名查找。health 为外部程序时守卫仍会走
+    # _listening_pids/_image_name 真实路径（main.py ensure_port_available 尾段）；
+    # 若真实 8000 端口恰有残留后端监听，映像名检查会判"无响应后端"并真杀
+    # 真实进程——测试既误报失败，更误杀运行中的后端（2026-12-25 实测：
+    # 冒烟残留 backend 被本测试击杀）。与下方 unresponsive_foreign 测试
+    # 同口径打桩，使判定与真实端口状态无关。
+    monkeypatch.setattr(gm, "_listening_pids", lambda port: [4321])
+    monkeypatch.setattr(gm, "_image_name", lambda pid: "nginx.exe")
     killed = _track_kills(monkeypatch)
     with pytest.raises(SystemExit) as ei:
         gm.ensure_port_available("127.0.0.1", 8000)
