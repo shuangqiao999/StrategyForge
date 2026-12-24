@@ -294,6 +294,9 @@ export default function App() {
   // 修复（F2）：按日志 id 去重——服务端重连时会重推全量日志（catch-up），
   // 前端 append 不去重会导致日志爆炸。id 为 deduction_logs 自增主键，全局唯一。
   const seenLogIdsRef = useRef<Set<number>>(new Set());
+  // 会话详情请求令牌：快速连续切换会话时丢弃迟到响应，
+  // 防止会话 A 的材料/目标覆盖已选中的会话 B 的表单状态
+  const selectReqRef = useRef(0);
 
   const zoomGraph = (rf: React.RefObject<any>, factor: number) => {
     const fg = rf.current; if (!fg) return;
@@ -604,6 +607,23 @@ export default function App() {
     fetchTimeline(id);
     fetchCausal(id);
     fetchTokens(id);
+    // 修复：把会话的种子材料/标题/推演前目标载入创建表单——集成推演按钮
+    // 以表单种子材料为启用条件，旧版选中历史会话不载入，用户把"待推演
+    // 材料"存成会话后选中它也无法发起集成推演。详情失败不阻塞会话查看。
+    const reqToken = ++selectReqRef.current;
+    fetch(`${API_BASE}/session/${id}`)
+      .then(r => (r.ok ? r.json() : null))
+      .then(d => {
+        if (!d || reqToken !== selectReqRef.current) return;  // 迟到响应丢弃
+        if (d.title) setTitle(d.title);
+        setSourceMaterial(d.source_material || "");
+        const goals = Array.isArray(d.pre_goals)
+          ? d.pre_goals.map((g: unknown) => String(g).trim()).filter(Boolean)
+          : [];
+        setPreGoal(goals.join("；"));
+        setUploadNotice("");  // 材料已切换，旧文档的截断提示失效
+      })
+      .catch(() => { /* 详情拉取失败：保留当前表单，不阻塞会话查看 */ });
   }, [fetchGraph, fetchLogs, fetchReport, fetchTimeline, fetchCausal]);
 
   const handleCreate = useCallback(async () => {
@@ -634,15 +654,22 @@ export default function App() {
       // 修复（第二轮审计 P1-2）：用户在创建页填写的"推演前愿景/目标"
       // 旧版被静默丢弃（sendPreGoal 全文件无调用点，pre_goals 机制不可达，
       // 优化器"回退会话 pre_goals"链路永远走不到）。现随创建串行提交。
+      // 修复：提交成功后不再清空目标——用户常"换新种子材料 → 沿用同一
+      // 目标 → 创建下一个会话"，旧版 setPreGoal("") 使目标只有第一次
+      // 创建时生效（第二次起表单已空，会话静默无锚点）。
       if (preGoal.trim()) {
         try {
-          await fetch(`${API_BASE}/session/${data.id}/pre-goal`, {
+          const gr = await fetch(`${API_BASE}/session/${data.id}/pre-goal`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ content: preGoal.trim() }),
           });
-          setPreGoal("");
-        } catch { /* 愿景提交失败不阻塞会话创建 */ }
+          if (!gr.ok) throw new Error(`HTTP ${gr.status}`);
+        } catch {
+          // 愿景提交失败不阻塞会话创建，但必须显式告知——否则用户误以为
+          // 目标已生效（旧版吞掉错误，是"目标丢失"的另一来源）。
+          alert("注意：会话已创建，但推演目标提交失败，本次推演不会携带该目标锚点。");
+        }
       }
     } catch (err: any) {
       alert("创建会话失败: " + (err.message || "未知错误"));
@@ -1234,7 +1261,7 @@ export default function App() {
         <div className="mb-4 bg-bg border border-border rounded-[10px] p-4">
           <div style={{ fontSize: 13, fontWeight: 700, color: "#cbd5e1", marginBottom: 4 }}>🎲 集成推演（共识聚合）</div>
           <div style={{ fontSize: 11, color: "#64748b", marginBottom: 8, lineHeight: 1.6 }}>
-            对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置，含推演前目标锚点），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。
+            对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置，含推演前目标锚点），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。点击左侧会话会自动载入其种子材料与目标，可直接对历史会话发起集成。
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 8 }}>
             <select

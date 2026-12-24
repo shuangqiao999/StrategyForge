@@ -438,6 +438,12 @@ async def get_session(session_id: str, request: Request):
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
+    # 修复：详情端点补充种子材料与推演前目标——前端切换会话时把它们载入
+    # 创建表单，集成推演按钮依赖表单中的种子材料（旧版只回摘要字段，
+    # 选中历史会话后集成推演永远不可点）。/sessions 列表不含这两项
+    # （列表保持轻量），仅本端点按需返回。
+    row = engine.session_store.get(session_id) or {}
+    cfg = row.get("config_json") or {}
     return {
         "id": session.id, "title": session.title, "book_id": session.book_id,
         "status": session.status.value, "phase": session.phase.value,
@@ -445,6 +451,8 @@ async def get_session(session_id: str, request: Request):
         "agent_count": session.agent_count, "current_round": session.current_round,
         "total_rounds": session.total_rounds,
         "created_at": session.created_at, "error": session.error,
+        "source_material": session.source_material,
+        "pre_goals": list(cfg.get("pre_goals") or []),
     }
 
 
