@@ -96,6 +96,14 @@ class DeductionEngine:
                        book_id: str = "") -> DeductionSession:
         import uuid
         sid = uuid.uuid4().hex[:12]
+        # 问句目标归一化：pre_goals 被用作不可变目标注入与胜利条件回退，
+        # 问句（「谁会掌权？」）无法收敛裁决 → 入口统一改写为结果目标
+        # （覆盖 create_session 路由与集成推演 run_ensemble 两条创建路径）
+        if isinstance(config, dict):
+            goals = config.get("pre_goals")
+            if isinstance(goals, list) and goals:
+                from strategy_forge.core.goal_utils import normalize_pre_goals
+                config = {**config, "pre_goals": normalize_pre_goals(goals)}
         data = self.session_store.create(sid, title, source_material, config,
                                          book_id=book_id)
         return self._row_to_session(data)

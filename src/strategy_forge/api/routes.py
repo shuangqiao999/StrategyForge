@@ -900,13 +900,17 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
     # 注入事件，scope:"pre" 的调用方得到语义错误的注入。pre = 推演前
     # 目标（写入 pre_goals，供不可变目标注入与优化器胜利条件回退消费）。
     if (req.scope or "during").strip().lower() == "pre":
+        # 问句目标归一化（与 pre-goal 端点一致）：问句不可收敛裁决
+        from strategy_forge.core.goal_utils import normalize_pre_goal
+        content = normalize_pre_goal(req.content)
+
         def _mutate(cfg: dict) -> dict:
             goals = list(cfg.get("pre_goals", []) or [])
-            goals.append(req.content)
+            goals.append(content)
             cfg["pre_goals"] = goals
             return cfg
         engine.session_store.mutate_config(session_id, _mutate)
-        engine.log(session_id, "intervene", f"用户推演前目标: {req.content}")
+        engine.log(session_id, "intervene", f"用户推演前目标: {content}")
         return {"session_id": session_id, "injected": "pre_goal", "scope": "pre"}
     round_num = req.round_number or (session.current_round + 1)
     try:
@@ -955,14 +959,18 @@ async def set_pre_goal(session_id: str, req: PreGoalRequest, request: Request):
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
+    # 问句目标归一化：「谁会掌权？」→「明确谁会掌权」（可收敛裁决，
+    # 否则推演漂浮到"无实体达标"）。陈述式目标原样保留。
+    from strategy_forge.core.goal_utils import normalize_pre_goal
+    content = normalize_pre_goal(req.content)
     # mutate_config：config_json 读-改-写原子化（避免与暂停快照保存交错丢更新）
     def _mutate(cfg: dict) -> dict:
         pre_goals = list(cfg.get("pre_goals", []) or [])
-        pre_goals.append(req.content)
+        pre_goals.append(content)
         cfg["pre_goals"] = pre_goals
         return cfg
     data = engine.session_store.mutate_config(session_id, _mutate)
-    engine.log(session_id, "pre-goal", f"推演前目标: {req.content}")
+    engine.log(session_id, "pre-goal", f"推演前目标: {content}")
     return {"session_id": session_id, "pre_goals": (data or {}).get("config_json", {}).get("pre_goals", [])}
 
 

@@ -1164,6 +1164,14 @@ export default function App() {
             value={preGoal}
             onChange={e => setPreGoal(e.target.value)}
           />
+          {/* 问句目标提示：后端会自动改写为结果目标（「谁会掌权？」→
+              「明确谁会掌权」），问句作为开放性问题无法被裁决为"已达成"，
+              直接提交会令推演漂浮到"无实体达标"。 */}
+          {/[？?]/.test(preGoal) && (
+            <div className="text-[12px] mb-2 px-2.5 py-1.5 rounded-md" style={{ background: "#172554", color: "#93c5fd", border: "1px solid #1e40af" }}>
+              问句目标将自动改写为结果目标（如「谁会掌权？」→「明确谁会掌权」），确保推演可收敛裁决
+            </div>
+          )}
           <div className="flex gap-1.5 mb-2 items-center">
             <select
               value={roundMode === "preset" ? String(rounds) : "custom"}

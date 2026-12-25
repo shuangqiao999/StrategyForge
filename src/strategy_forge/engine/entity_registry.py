@@ -1174,12 +1174,37 @@ def _is_fallback_dept_name(name: str) -> bool:
     return bool(n.endswith("司"))
 
 
+# ── 政治域兜底：职位职权关键词 ──
+# 政治种子常以个人权力斗争为主线（实测「维东国之变」：总统昏迷→继承
+# 争夺，李振国/张正源/金明哲等才是真正博弈者）。兜底路径无 LLM 判断
+# "该人物是否拥有独立决策权"，用名称/描述中的职位词做确定性代理信号：
+# 命中即判 tier1（智能体来源），避免人物全被降 tier2 → 0 智能体空转。
+# 注意：不含"部长/发言人"——其决策空间被党魁/国家元首覆盖
+# （见 domain_prompts.json politics l2 规则）。
+_POLITICAL_OFFICE_KEYWORDS = (
+    "总统", "总理", "主席", "党魁", "领袖", "院长", "委员长",
+    "将军", "元帅", "州长", "总督", "首辅", "摄政",
+)
+
+
+def _has_political_office(name: str, description: str = "") -> bool:
+    """名称或描述含政治职位职权词（政治域兜底的确定性代理信号）。"""
+    text = f"{name or ''} {description or ''}"
+    return any(kw in text for kw in _POLITICAL_OFFICE_KEYWORDS)
+
+
 def _fallback_classify(
     registry: EntityRegistry,
     entities: list[RegisteredEntity],
     log_fn: Any = None,
+    domain: str = "",
 ) -> None:
-    """LLM 不可用时的兜底规则。优先保留国家/组织为 tier1，人物降为 tier2。"""
+    """LLM 不可用时的兜底规则。优先保留国家/组织为 tier1，人物降为 tier2。
+
+    政治域例外（domain="politics"）：拥有职位职权的人物（总统/总理/
+    宪法法院院长/军方实力派等）升为 tier1——政治种子常以个人权力斗争
+    为主线，一律降人物 tier2 会使智能体工厂 0 智能体、推演空转无结果。
+    """
     # 按 group 分组（兜底时大多数实体无 group，从 entity_alias.json 推断）
     country_group: dict[str, list[str]] = {}
     for e in entities:
@@ -1192,8 +1217,8 @@ def _fallback_classify(
         # 兜底排除（P1-B2）：职能部门（国防部/外交部/发改委等）不得成为 tier1
         # 核心智能体——其决策空间被所属国家覆盖（见本模块头部 tier 表）。旧版
         # 对 freq>=1 的 Organization 一律 KEEP tier1 → 无 LLM 模式下"国防部"
-        # 直接变成博弈智能体。纯头衔（总统/总理）为 Person 类型，兜底路径至多
-        # tier2（不生成智能体），无需额外排除。
+        # 直接变成博弈智能体。纯头衔（总统/总理）为 Person 类型，非政治域
+        # 兜底路径至多 tier2（不生成智能体），无需额外排除；政治域例外见下。
         if (e.type not in ("Country", "国家")
                 and _is_fallback_dept_name(e.name)):
             e.decision = "DISCARD"
@@ -1201,6 +1226,16 @@ def _fallback_classify(
             registry.discarded += 1
             registry.discard_reasons["兜底排除(职能部门)"] = (
                 registry.discard_reasons.get("兜底排除(职能部门)", 0) + 1)
+            continue
+        # 政治域职位职权晋升：名称/描述含职权词的人物 → tier1（无 LLM 时
+        # 职位词是"独立决策权"的确定性代理信号，防止 0 智能体空转）
+        if (domain == "politics" and e.type in ("Person", "人物")
+                and _has_political_office(e.name, e.rich_description)):
+            e.decision = "KEEP"
+            e.tier = 1
+            e.reason = "兜底(政治人物职权)"
+            registry.kept += 1
+            registry.tier1_count += 1
             continue
         if e.type in ("Country", "国家", "Organization", "组织") and e.freq >= 1:
             e.decision = "KEEP"
@@ -1656,7 +1691,8 @@ async def _layer3_cross_validate(
         logger.warning("[Layer3] LLM 调用失败: %s, 回退配置兜底规则", e)
         if log_fn:
             log_fn("agents", f"Layer3 LLM 失败({type(e).__name__})，执行配置兜底规则")
-        _resolve_hierarchy(registry, cfg, log_fn)
+        # 政治域分支：兜底修正不做"人物归入国家"机械丢弃（域感知）
+        _resolve_hierarchy(registry, cfg, log_fn, domain=domain)
         _reconcile_weights(registry)
         return
 
@@ -1840,10 +1876,16 @@ def _resolve_hierarchy(
     registry: EntityRegistry,
     cfg: dict | None = None,
     log_fn: Any = None,
+    domain: str = "",
 ) -> None:
     """Defect #7: 配置驱动的兜底层级修正。
 
     cfg=None 时使用内置硬编码规则 (兼容旧调用)。
+
+    政治域例外（domain="politics"）：跳过"人物归入国家"丢弃——政治域
+    人物是独立博弈主体（权力来自法定职位/选民授权，而非国家附属），
+    LLM 失败时机械套用地缘域"人物→国家"映射会把种子材料的核心人物
+    （代总统/宪法法院院长等）全部误杀。
     """
     kept_entities = registry.get_kept()
     kept_names = {e.name for e in kept_entities}
@@ -1874,7 +1916,8 @@ def _resolve_hierarchy(
             overlap = core & kept_names
             if len(overlap) >= org_threshold:
                 to_discard.append((e, f"组织(成员国重叠:{len(overlap)}国)"))
-        elif e.name in person_map:
+        elif e.name in person_map and domain != "politics":
+            # 政治域例外：人物是独立博弈主体，不做"归入国家"机械丢弃
             country = person_map[e.name]
             if country in kept_names:
                 to_discard.append((e, f"人物(归入{country})"))
@@ -1886,6 +1929,32 @@ def _resolve_hierarchy(
         log_fn("agents", f"兜底层级修正: {len(to_discard)} 个重叠实体降级")
     if to_discard:
         logger.info("[EntityRegistry] 兜底修正: %d 个重叠实体降级", len(to_discard))
+
+
+def _promote_if_no_tier1(registry: EntityRegistry, log_fn: Any = None) -> None:
+    """零智能体安全网：全部判定后不存在任何 tier1 时，晋升最高频 tier2。
+
+    tier1 为空 → 智能体工厂生成 0 个智能体 → 推演空转"无结果"。触发场景：
+    LLM 把实体全部降级 / LLM 失败后兜底规则误判 / 硬规则清退全部 tier1。
+    与其让推演空转，不如晋升唯一最核心候选并显式记日志供人工复核。
+    判定以 get_tier1()/get_tier2() 实际列表为准（不信任可能漂移的计数器）。
+    """
+    if registry.get_tier1():
+        return
+    tier2 = registry.get_tier2()  # 已按 freq 降序
+    if not tier2:
+        return
+    top = tier2[0]
+    top.tier = 1
+    top.reason = f"{top.reason};兜底晋升(无一级实体)".strip(";")
+    if registry.tier2_count > 0:
+        registry.tier2_count -= 1
+    registry.tier1_count += 1
+    msg = (f"兜底晋升: {top.name} (freq={top.freq}) —— 无 tier1 实体，"
+           f"提升最高频 tier2 为核心博弈者以避免推演空转")
+    if log_fn:
+        log_fn("agents", msg)
+    logger.warning("[EntityRegistry] %s", msg)
 
 
 # ────────────────────────────────────────────────────────────
@@ -2161,12 +2230,13 @@ async def build_registry(
             ))
         for re in reg_entities:
             registry.entities[re.name] = re
-        _fallback_classify(registry, reg_entities, log_fn)
+        _fallback_classify(registry, reg_entities, log_fn, domain=domain)
         # 修复：旧写法 `_resolve_hierarchy(registry, log_fn)` 把 log_fn 落入 cfg
         # 形参 → `(cfg or {}).get(...)` 对函数对象调 .get → AttributeError，
         # 无 LLM 兜底路径必崩。必须用关键字传参。
-        _resolve_hierarchy(registry, log_fn=log_fn)
+        _resolve_hierarchy(registry, log_fn=log_fn, domain=domain)
         _enforce_actor_hard_rules(registry, log_fn)  # P0: 非主体硬规则（兜底路径同样生效）
+        _promote_if_no_tier1(registry, log_fn)  # 零智能体安全网（硬规则之后）
         return registry
 
     # ── 7. Layer 2 ──
@@ -2197,9 +2267,10 @@ async def build_registry(
             ))
         for re in reg_entities:
             registry.entities[re.name] = re
-        _fallback_classify(registry, reg_entities, log_fn)
-        _resolve_hierarchy(registry, log_fn=log_fn)  # 关键字传参，见上方说明
+        _fallback_classify(registry, reg_entities, log_fn, domain=domain)
+        _resolve_hierarchy(registry, log_fn=log_fn, domain=domain)  # 关键字传参，见上方说明
         _enforce_actor_hard_rules(registry, log_fn)  # P0: 非主体硬规则（兜底路径同样生效）
+        _promote_if_no_tier1(registry, log_fn)  # 零智能体安全网（硬规则之后）
         return registry
 
     # ── 8. 应用判定 ──
@@ -2296,6 +2367,10 @@ async def build_registry(
     # ── 10. 非主体硬规则（P0）：LLM 分级/白名单/L3 之后的确定性守卫——
     # 文档/协议/事件类实体无论被谁判成什么 tier，一律不得成为博弈者 ──
     _enforce_actor_hard_rules(registry, log_fn)
+
+    # ── 10b. 零智能体安全网：LLM 把实体全部降级/硬规则清退后若无任何
+    # tier1，晋升最高频 tier2，避免智能体工厂 0 智能体、推演空转 ──
+    _promote_if_no_tier1(registry, log_fn)
 
     if log_fn:
         log_fn("agents", f"EntityRegistry: {registry.total} total, "
