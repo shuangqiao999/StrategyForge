@@ -78,6 +78,14 @@ def test_has_political_office():
     # "担任总统"与"报道了总统选举"，宁可多保留（over-keep）也不 0 智能体
     assert _has_political_office("某记者", "报道了总统选举")
 
+    # 审查补全：元首/君主制职权词（politics L3 提示词明列"代国家元首/政府首脑"）
+    assert _has_political_office("某国王", "")
+    assert _has_political_office("某某", "宪法规定的国家元首")
+    assert _has_political_office("某首相", "")
+    assert _has_political_office("某总书记", "")
+    # "苏丹"因国名歧义（国家/职权词同形）不配职权词
+    assert not _has_political_office("某记者", "报道了苏丹选举")
+
 
 # ── 2. 兜底分类：政治域职权人物 tier1 ──────────────────────────────────────
 
