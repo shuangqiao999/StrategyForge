@@ -1,0 +1,257 @@
+"""llm_client 失败处理策略的离线测试（httpx.MockTransport，无真实网络）。
+
+背景（2026-12 Strata 推理引擎 502 事故）：推理模型的思考（reasoning）占满
+max_tokens 输出预算 → 引擎返回 structured_output_failed（502，finish_reason=length）。
+旧客户端将其当作瞬态 5xx 盲目退避重试：同参重试必败，每次重试都重新思考直至
+预算耗尽（实测单次 ~8s、0 输出，一个逻辑请求浪费 4 倍算力），且退避睡眠占用
+全局并发信号量槽位，阻塞其他所有请求（mc=2 时全场停摆）。
+
+对应三层修复：
+1. chat_json 默认注入关思考参数 chat_template_kwargs.enable_thinking=false；
+   引擎不识别（400 Unrecognized argument）→ 剥离重试一次并学习不再注入
+2. structured_output_failed → 倍增输出预算重试（上限 2 次），不做盲目退避；
+   耗尽后抛 LLMResponseError（带引擎消息与最终预算）
+3. 并发信号量按单次请求粒度持有——退避睡眠不占槽位
+"""
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from strategy_forge.core import llm_client as llm_mod
+from strategy_forge.core.llm_client import (
+    DeductionLLMClient,
+    LLMResponseError,
+    Message,
+)
+
+
+def _structured_502() -> httpx.Response:
+    """Strata 实测错误体：结构化输出被 max_tokens 截断。"""
+    return httpx.Response(502, json={
+        "error": {
+            "type": "structured_output_failed",
+            "code": "structured_output_failed",
+            "message": ("structured output was incomplete "
+                        "(finish_reason=length); increase the output budget"),
+        }
+    })
+
+
+def _ok_response() -> httpx.Response:
+    return httpx.Response(200, json={
+        "choices": [{
+            "message": {"role": "assistant", "content": '{"entities": []}'},
+            "finish_reason": "stop",
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    })
+
+
+def _make_client(handler) -> DeductionLLMClient:
+    """构造使用 MockTransport 的客户端（跳过真实网络与 _ensure_client）。"""
+    client = DeductionLLMClient(api_base="http://fake.local/v1",
+                                api_key="k", model="m")
+    client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return client
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """拦截 asyncio.sleep 并记录（预算升级/参数剥离路径不应触发退避睡眠）。"""
+    calls: list[float] = []
+
+    async def _fake(d):
+        calls.append(d)
+
+    monkeypatch.setattr(asyncio, "sleep", _fake)
+    return calls
+
+
+# ── 修复 2：structured_output_failed → 预算倍增，不盲目退避 ──
+
+async def test_structured_failed_escalates_budget(sleeps):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _structured_502() if len(seen) == 1 else _ok_response()
+
+    client = _make_client(handler)
+    resp = await client.chat_json([Message(role="user", content="x")],
+                                  schema_name="l1_entities", max_tokens=1400)
+
+    assert resp.content
+    assert len(seen) == 2, "预算升级后一次成功，不得叠加盲目退避重试"
+    assert seen[0]["max_tokens"] == 1400
+    assert seen[1]["max_tokens"] == 2800, "按引擎提示倍增输出预算"
+    assert sleeps == [], "预算升级重试不走退避睡眠"
+    # 修复 1：结构化调用默认注入关思考参数
+    assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}
+    assert seen[1].get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+async def test_structured_failed_exhausts_then_raises(sleeps):
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _structured_502()
+
+    client = _make_client(handler)
+    with pytest.raises(LLMResponseError) as ei:
+        await client.chat_json([Message(role="user", content="x")],
+                               schema_name="l1_entities", max_tokens=1000)
+
+    assert len(seen) == 3, "1 次初始 + 2 次预算升级后止损（旧版还会追加盲目退避重试）"
+    assert [p["max_tokens"] for p in seen] == [1000, 2000, 4000]
+    assert sleeps == []
+    assert "structured output" in str(ei.value).lower()
+
+
+async def test_transient_503_still_backoffs(sleeps):
+    """普通瞬态 5xx 的指数退避重试行为保持不变。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            return httpx.Response(503, json={"error": {"message": "service unavailable"}})
+        return _ok_response()
+
+    client = _make_client(handler)
+    resp = await client.chat([Message(role="user", content="x")], max_tokens=500)
+
+    assert resp.content
+    assert len(seen) == 2
+    assert seen[0] == seen[1], "瞬态错误按相同参数重试"
+    assert len(sleeps) == 1 and sleeps[0] > 0
+    assert "chat_template_kwargs" not in seen[0], \
+        "plain chat 不注入关思考参数（保留思考质量）"
+
+
+# ── 修复 1：关思考参数注入 + 400 剥离学习 ──
+
+async def test_400_thinking_param_stripped_and_remembered():
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            return httpx.Response(400, json={"error": {
+                "message": "Unrecognized request argument supplied: chat_template_kwargs",
+                "type": "invalid_request_error"}})
+        return _ok_response()
+
+    client = _make_client(handler)
+    await client.chat_json([Message(role="user", content="x")],
+                           schema_name="l1_entities", max_tokens=800)
+    await client.chat_json([Message(role="user", content="x")],
+                           schema_name="l1_entities", max_tokens=800)
+
+    assert len(seen) == 3, "首次 400 后剥离重试一次；第二次调用不应再触发 400"
+    assert "chat_template_kwargs" in seen[0], "首次注入关思考参数"
+    assert "chat_template_kwargs" not in seen[1], "400 → 剥离后重试"
+    assert "chat_template_kwargs" not in seen[2], "已学习：后续调用不再注入"
+    assert client._thinking_params_rejected is True
+
+
+async def test_structured_thinking_knob_disables_injection(monkeypatch):
+    """FORGE_LLM_STRUCTURED_THINKING=1 时不注入关思考参数。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setattr(llm_mod.config, "deduction_llm_structured_thinking", True)
+    client = _make_client(handler)
+    await client.chat_json([Message(role="user", content="x")],
+                           schema_name="l1_entities", max_tokens=800)
+    assert "chat_template_kwargs" not in seen[0]
+
+
+# ── 修复 3：退避睡眠不占用并发槽位 ──
+
+async def test_backoff_sleep_does_not_hold_slot(monkeypatch):
+    """旧版 chat() 全程持有全局信号量：重试退避睡眠占槽，mc=1 时阻塞其他请求。
+    现信号量仅在 HTTP 请求期间持有——A 退避睡眠时 B 必须能立即通过。"""
+    seen: list[dict] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            return httpx.Response(503, json={"error": {"message": "busy"}})
+        return _ok_response()
+
+    async def _fake_sleep(_d):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(asyncio, "sleep", _fake_sleep)
+    monkeypatch.setattr(llm_mod, "_global_sem", asyncio.Semaphore(1))
+
+    client = _make_client(handler)
+
+    task_a = asyncio.create_task(
+        client.chat([Message(role="user", content="A")], max_tokens=10))
+    await asyncio.wait_for(started.wait(), timeout=2.0)  # A 已进入退避睡眠
+    task_b = asyncio.create_task(
+        client.chat([Message(role="user", content="B")], max_tokens=10))
+    # 若信号量仍被 A 的睡眠持有，B 将阻塞在此处直至超时
+    await asyncio.wait_for(task_b, timeout=2.0)
+    release.set()
+    await asyncio.wait_for(task_a, timeout=2.0)
+
+    assert len(seen) == 3, "A 两次请求（首次 503 + 重试）+ B 一次请求"
+
+
+# ── 深度思考开关（UI → registry.deep_thinking → chat() 注入）──
+
+async def test_deep_thinking_off_injects_plain_calls(monkeypatch):
+    """开关关闭时 plain 调用（决策/叙事）注入关思考参数；非推理模型为无害 no-op。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", None)  # 强制走 config 回退
+    monkeypatch.setattr(llm_mod.config, "deduction_llm_deep_thinking", False)
+    client = _make_client(handler)
+    await client.chat([Message(role="user", content="x")], max_tokens=500)
+    assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+async def test_deep_thinking_on_is_current_behavior(monkeypatch):
+    """开关开（默认）：plain 调用不注入，保留思考质量。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", None)
+    monkeypatch.setattr(llm_mod.config, "deduction_llm_deep_thinking", True)
+    client = _make_client(handler)
+    await client.chat([Message(role="user", content="x")], max_tokens=500)
+    assert "chat_template_kwargs" not in seen[0]
+
+
+async def test_deep_thinking_toggle_does_not_touch_structured(monkeypatch):
+    """结构化调用不受深度思考开关影响——恒快速模式（bug 修复不变量）。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", None)
+    monkeypatch.setattr(llm_mod.config, "deduction_llm_deep_thinking", True)
+    client = _make_client(handler)
+    await client.chat_json([Message(role="user", content="x")],
+                           schema_name="l1_entities", max_tokens=800)
+    assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}

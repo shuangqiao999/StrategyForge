@@ -138,6 +138,7 @@ class EngineConfigUpdate(BaseModel):
     similarity_threshold: float = 0.4
     recall_rel_boost: bool = True
     event_hybrid: bool = True
+    deep_thinking: bool = True
     chunk_size: int = 6000
     llm_timeout: int = 300
     connect_timeout: int = 60
@@ -160,6 +161,7 @@ async def get_engine_config():
         "similarity_threshold": float(d.get("similarity_threshold", _cfg.deduction_similarity_threshold)),
         "recall_rel_boost": bool(int(d.get("recall_rel_boost", "1")) if d.get("recall_rel_boost") is not None else True),
         "event_hybrid": bool(int(d.get("event_hybrid", "1")) if d.get("event_hybrid") is not None else True),
+        "deep_thinking": registry.deep_thinking,
         "chunk_size": registry.chunk_size,
         "llm_timeout": int(d.get("llm_timeout", _cfg.deduction_llm_timeout)),
         "connect_timeout": int(d.get("connect_timeout", _cfg.deduction_llm_connect_timeout)),

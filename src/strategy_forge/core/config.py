@@ -59,6 +59,18 @@ class DeductionConfig:
         self.deduction_llm_max_retries = int(os.getenv("FORGE_LLM_MAX_RETRIES", "3"))
         self.deduction_llm_retry_base = float(os.getenv("FORGE_LLM_RETRY_BASE", "1.0"))
         self.deduction_llm_retry_cap = float(os.getenv("FORGE_LLM_RETRY_CAP", "30.0"))
+        # 结构化输出（json_schema）调用是否允许"思考"。默认关闭：推理模型的思考
+        # （reasoning）占满 max_tokens 输出预算 → 结构化 JSON 被截断 → 引擎报
+        # structured_output_failed（502，且同参盲目重试浪费数倍算力）。关闭时
+        # chat_json 注入 chat_template_kwargs.enable_thinking=false；引擎不识别
+        # 该参数而 400 时客户端自动剥离重试，不影响可用性。置 1 恢复思考。
+        self.deduction_llm_structured_thinking = os.getenv("FORGE_LLM_STRUCTURED_THINKING", "0") == "1"
+        # 深度思考总开关（UI 设置暴露）：非结构化调用（agent 决策/叙事生成）是否允许
+        # 推理模型思考。默认开=现状（质量优先）；关闭时注入
+        # chat_template_kwargs.enable_thinking=false，大规模推演显著提速但决策
+        # 质量可能下降。结构化（json_schema）调用不受此开关影响（恒快速模式，
+        # 见 deduction_llm_structured_thinking——思考占满输出预算会触发 502）。
+        self.deduction_llm_deep_thinking = os.getenv("FORGE_LLM_DEEP_THINKING", "1") == "1"
         # httpx 连接池上限（0=按并发自动派生，保证 >= FORGE_MAX_CONCURRENT）
         self.deduction_http_max_connections = int(os.getenv("FORGE_HTTP_MAX_CONNECTIONS", "0"))
         self.deduction_http_max_keepalive = int(os.getenv("FORGE_HTTP_MAX_KEEPALIVE", "0"))

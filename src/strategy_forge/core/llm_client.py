@@ -111,6 +111,37 @@ def _extract_content(data: Any) -> str:
     return str(content)
 
 
+def _error_body(resp: httpx.Response) -> tuple[str, str]:
+    """尽力解析 OpenAI 兼容错误体，返回 (error.code, error.message)。
+
+    响应非 JSON / 结构不符时返回 ("", "")——调用方不得依赖 code 非空。
+    """
+    try:
+        data = resp.json()
+    except Exception:
+        return "", ""
+    if not isinstance(data, dict):
+        return "", ""
+    err = data.get("error")
+    if isinstance(err, dict):
+        code = err.get("code")
+        return (str(code) if code is not None else "", str(err.get("message") or ""))
+    if isinstance(err, str):
+        return "", err
+    return "", ""
+
+
+def _mentions_thinking_param(resp: httpx.Response) -> bool:
+    """错误体是否指向思考控制参数（如 OpenAI 400 Unrecognized request argument）。"""
+    try:
+        text = resp.text.lower()
+    except Exception:
+        return False
+    if "chat_template_kwargs" in text or "reasoning_effort" in text:
+        return True
+    return "unrecognized" in text and "argument" in text
+
+
 # ── 预置 JSON Schema 定义，供 DeductionLLMClient.chat_json() 使用 ──
 _JSON_SCHEMAS: dict[str, dict] = {
     "l1_entities": {
@@ -431,6 +462,9 @@ class DeductionLLMClient:
         self.api_key = api_key or resolved.get("api_key", "")
         self.model = model or resolved.get("model", "")
         self._http: httpx.AsyncClient | None = None
+        # 引擎是否曾拒绝思考控制参数（400 Unrecognized argument）——学习一次后
+        # chat_json 不再注入，避免每次调用都白吃一个 400
+        self._thinking_params_rejected = False
         # 超时种子值在构造时确定（不依赖 _ensure_client），便于测试与环境注入
         # 优先级: FORGE_LLM_*_TIMEOUT env > UI保存值 > config默认值
         _env_conn = os.getenv("FORGE_LLM_CONNECT_TIMEOUT")
@@ -488,12 +522,22 @@ class DeductionLLMClient:
         }
         if max_tokens:
             payload["max_tokens"] = max_tokens
+        # 深度思考开关（UI 设置 → registry.deep_thinking）：关闭时对非结构化调用
+        # （agent 决策/叙事）注入关思考参数，大规模推演显著提速（部分决策质量
+        # 换算力）；非推理模型为无害 no-op。结构化（json_schema）调用不受此开关
+        # 影响——chat_json 已对其恒注入关思考（防推理模型占满输出预算触发
+        # structured_output_failed）；引擎曾拒绝该参数（400 已学习）时亦不注入。
+        if (not _reg.deep_thinking and not self._thinking_params_rejected
+                and "chat_template_kwargs" not in kwargs):
+            kwargs["chat_template_kwargs"] = {"enable_thinking": False}
         payload.update({k: v for k, v in kwargs.items() if v is not None})
 
         t0 = time.monotonic()
         try:
-            async with _ensure_global_sem():
-                resp = await self._request_with_retry(payload)
+            # 并发信号量由 _request_with_retry 按单次请求粒度持有——退避睡眠与
+            # 预算升级重试不再占槽（旧版整体持锁：mc=2 时一个重试睡眠即阻塞
+            # 其他所有请求，故障期等待时间被成倍放大）
+            resp = await self._request_with_retry(payload)
             data = resp.json()
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             # 逐层存在性检查：网关 200+error 体 / content=null 时抛出带响应
@@ -525,58 +569,107 @@ class DeductionLLMClient:
     # 可重试的状态码：429 限流 + 5xx 服务端错误
     _RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 
+    # 结构化输出失败（引擎明确报告 finish_reason=length 截断，如 Strata 的
+    # structured_output_failed）：同参盲目重试必败——推理模型每次重新生成思考
+    # 直至耗尽 max_tokens 预算，单次失败即浪费一整轮推理算力（实测 ~8s、0 输出）。
+    # 正确响应是倍增输出预算后重试（引擎错误消息自身即如此建议）；升级耗尽后
+    # 抛带上下文的 LLMResponseError，不再退避。
+    _MAX_BUDGET_ESCALATIONS = 2
+    _BUDGET_ESCALATION_CAP = 16384
+    # chat_json 注入的思考控制参数（vLLM/SGLang/LM Studio/Strata 约定）；
+    # 引擎不识别而 400 时剥离重试并记住，后续不再注入
+    _THINKING_PARAM_KEYS = ("chat_template_kwargs", "reasoning_effort")
+
     async def _request_with_retry(self, payload: dict) -> httpx.Response:
         """发送 chat 请求，对 429/5xx 与传输类错误做指数退避重试（面向云端高并发）。
 
-        非可重试的 4xx（400/401/403/404 等）立即抛出；重试用 asyncio.sleep（不阻塞其他并发请求）。
+        非可重试的 4xx（400/401/403/404 等）立即抛出；重试用 asyncio.sleep（不阻塞
+        事件循环），并发信号量仅在 HTTP 请求期间持有——退避睡眠不占槽位。
         429 若带 Retry-After 头则优先遵循该延迟。
+        structured_output_failed 单独处理：倍增预算重试、不退避（见 _MAX_BUDGET_ESCALATIONS）。
         """
         url = f"{self.api_base}/chat/completions"
         max_retries = max(0, int(config.deduction_llm_max_retries))
         base = max(0.0, float(config.deduction_llm_retry_base))
         cap = max(base, float(config.deduction_llm_retry_cap))
         attempt = 0
-        try:
-            while True:
-                try:
+        escalations = 0
+        while True:
+            try:
+                # 按请求持锁：仅 HTTP 请求本身占用并发槽位
+                async with _ensure_global_sem():
                     resp = await self._http.post(url, json=payload)
-                    if resp.status_code in self._RETRYABLE_STATUS and attempt < max_retries:
-                        delay = self._retry_delay(attempt, base, cap, resp)
-                        logger.warning("[LLM] %s，第 %d/%d 次重试，%.1fs 后…",
-                                       resp.status_code, attempt + 1, max_retries, delay)
-                        await asyncio.sleep(delay)
-                        attempt += 1
-                        continue
-                    resp.raise_for_status()
-                    return resp
-                except (httpx.TransportError, httpx.TimeoutException) as e:
-                    is_conn = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
-                    is_gen = isinstance(e, (httpx.ReadTimeout, httpx.WriteTimeout))
-                    if attempt >= max_retries:
-                        if is_conn:
-                            raise LLMConnectionError(
-                                f"LLM 无法连接：{url}（{type(e).__name__}: {e}，"
-                                f"已重试 {max_retries} 次仍无法建立连接。请检查服务端是否正在运行、URL 是否正确）",
-                                endpoint=url, retries=max_retries, cause=str(e)) from e
-                        if is_gen:
-                            raise LLMConnectionError(
-                                f"LLM 响应超时：{url}（{type(e).__name__}: {e}，"
-                                f"已等待 {self._gen_timeout:.0f}s 无数据，已重试 {max_retries} 次。"
-                                f"如需设上限可配 FORGE_LLM_GENERATION_TIMEOUT）",
-                                endpoint=url, retries=max_retries, cause=str(e)) from e
+            except (httpx.TransportError, httpx.TimeoutException) as e:
+                is_conn = isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                is_gen = isinstance(e, (httpx.ReadTimeout, httpx.WriteTimeout))
+                if attempt >= max_retries:
+                    if is_conn:
                         raise LLMConnectionError(
-                            f"LLM 请求失败：{url}（{type(e).__name__}: {e}，"
-                            f"已重试 {max_retries} 次仍失败）",
+                            f"LLM 无法连接：{url}（{type(e).__name__}: {e}，"
+                            f"已重试 {max_retries} 次仍无法建立连接。请检查服务端是否正在运行、URL 是否正确）",
                             endpoint=url, retries=max_retries, cause=str(e)) from e
-                    delay = self._retry_delay(attempt, base, cap, None)
-                    att_name = type(e).__name__
-                    logger.warning("[LLM] %s(%s)，第 %d/%d 次重试，%.1fs 后…",
-                                   "网络错误" if is_conn else ("超时" if is_gen else "传输错误"),
-                                   att_name, attempt + 1, max_retries, delay)
-                    await asyncio.sleep(delay)
-                    attempt += 1
-        finally:
-            pass
+                    if is_gen:
+                        raise LLMConnectionError(
+                            f"LLM 响应超时：{url}（{type(e).__name__}: {e}，"
+                            f"已等待 {self._gen_timeout:.0f}s 无数据，已重试 {max_retries} 次。"
+                            f"如需设上限可配 FORGE_LLM_GENERATION_TIMEOUT）",
+                            endpoint=url, retries=max_retries, cause=str(e)) from e
+                    raise LLMConnectionError(
+                        f"LLM 请求失败：{url}（{type(e).__name__}: {e}，"
+                        f"已重试 {max_retries} 次仍失败）",
+                        endpoint=url, retries=max_retries, cause=str(e)) from e
+                delay = self._retry_delay(attempt, base, cap, None)
+                att_name = type(e).__name__
+                logger.warning("[LLM] %s(%s)，第 %d/%d 次重试，%.1fs 后…",
+                               "网络错误" if is_conn else ("超时" if is_gen else "传输错误"),
+                               att_name, attempt + 1, max_retries, delay)
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+
+            # 引擎不识别思考控制参数（如 OpenAI 400 Unrecognized request argument）：
+            # 剥离后重试一次；学习一次后 chat_json 不再注入
+            if (resp.status_code == 400 and not self._thinking_params_rejected
+                    and any(k in payload for k in self._THINKING_PARAM_KEYS)
+                    and _mentions_thinking_param(resp)):
+                self._thinking_params_rejected = True
+                payload = {k: v for k, v in payload.items()
+                           if k not in self._THINKING_PARAM_KEYS}
+                logger.warning("[LLM] 引擎不识别思考控制参数（400），已剥离后重试：%s",
+                               resp.text[:150])
+                continue
+
+            err_code, err_msg = _error_body(resp)
+            structured_fail = (err_code == "structured_output_failed"
+                               or "structured output" in err_msg.lower())
+            if structured_fail and (resp.status_code == 400
+                                    or resp.status_code in self._RETRYABLE_STATUS):
+                if escalations < self._MAX_BUDGET_ESCALATIONS:
+                    escalations += 1
+                    mt = int(payload.get("max_tokens") or 0)
+                    # 纯倍增（可预期）：原预算装不下思考时给思考留完成空间；
+                    # 调用方未设 max_tokens 时按 8192 起算
+                    new_mt = min(self._BUDGET_ESCALATION_CAP,
+                                 (mt * 2) if mt else 8192)
+                    payload = {**payload, "max_tokens": new_mt}
+                    logger.warning("[LLM] structured_output_failed（%s），输出预算 %s→%d 倍增重试（%d/%d）",
+                                   err_msg[:100], mt or "引擎默认", new_mt,
+                                   escalations, self._MAX_BUDGET_ESCALATIONS)
+                    continue
+                raise LLMResponseError(
+                    f"LLM 引擎结构化输出失败：{err_msg[:200]}"
+                    f"（输出预算已升级至 {payload.get('max_tokens')} token 仍不完整——"
+                    f"模型思考过长或输出预算不足，请检查模型的最大输出/上下文窗口配置）")
+
+            if resp.status_code in self._RETRYABLE_STATUS and attempt < max_retries:
+                delay = self._retry_delay(attempt, base, cap, resp)
+                logger.warning("[LLM] %s，第 %d/%d 次重试，%.1fs 后…",
+                               resp.status_code, attempt + 1, max_retries, delay)
+                await asyncio.sleep(delay)
+                attempt += 1
+                continue
+            resp.raise_for_status()
+            return resp
 
     @staticmethod
     def _retry_delay(attempt: int, base: float, cap: float,
@@ -614,6 +707,14 @@ class DeductionLLMClient:
                 "type": "json_schema",
                 "json_schema": {"name": schema_name, "schema": schema},
             }
+            # 推理模型保护：思考（reasoning）占满 max_tokens 输出预算 → 结构化
+            # JSON 被截断 → 引擎报 structured_output_failed（实测 502，且同参
+            # 盲目重试每次浪费一整轮思考算力）。抽取/分类任务无需深思，默认注入
+            # 关思考开关（config.deduction_llm_structured_thinking 可恢复思考）；
+            # 引擎不识别该参数而 400 时由 _request_with_retry 剥离重试并记住。
+            if (not self._thinking_params_rejected
+                    and not config.deduction_llm_structured_thinking):
+                kwargs.setdefault("chat_template_kwargs", {"enable_thinking": False})
         return await self.chat(messages, system=system,
                                max_tokens=max_tokens, temperature=temperature, **kwargs)
 

@@ -306,6 +306,20 @@ class ProviderRegistry:
         return config.deduction_event_hybrid
 
     @property
+    def deep_thinking(self) -> bool:
+        """非结构化调用（agent 决策/叙事）是否允许深度思考；UI 开关，默认开。
+
+        仅影响 plain 调用——结构化（json_schema）调用恒关思考（见
+        llm_client.chat_json），防推理模型思考占满输出预算触发
+        structured_output_failed（502），不受本开关影响。
+        """
+        from .config import config
+        val = self._data.get("deep_thinking")
+        if val is not None:
+            return bool(int(val))
+        return config.deduction_llm_deep_thinking
+
+    @property
     def chunk_size(self) -> int:
         """语义切块大小（graph_builder/preprocessor 消费）。UI 可覆盖，默认走 config/env。"""
         from .config import config
