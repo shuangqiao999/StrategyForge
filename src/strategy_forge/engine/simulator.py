@@ -1877,12 +1877,15 @@ class SimulationEngine:
             prompt = (
                 f"你是环境观察者。角色「{agent_name}」执行了「{action.action_type}」：{action.content[:80]}\n\n"
                 f"当前环境：\n{env_state}\n\n"
-                f"评估该动作对以下 5 个环境变量的影响（每个 -10 到 +10）：\n"
+                f"评估该动作对以下 5 个环境变量的影响（每个取值 -10 到 10 的整数）：\n"
                 f'{{"舆论风向": 0, "抗议规模": 0, "媒体关注": 0, "国际压力": 0, "社会分裂": 0}}\n'
                 f"参考示例：\n"
-                f"角色「X公司」发起 price_war：将全线产品降价30% → {{\"舆论风向\": +5, \"抗议规模\": 0, \"媒体关注\": +8, \"国际压力\": 0, \"社会分裂\": 0}}\n"
-                f"角色「Y政客」公开指责对手通敌并展示证据 → {{\"舆论风向\": -10, \"抗议规模\": +5, \"媒体关注\": +10, \"国际压力\": +3, \"社会分裂\": +7}}\n"
-                f"只输出 JSON。"
+                # 示例必须是合法 JSON：前导 +（如 +5）是非法数字，模型照抄示例 →
+                # 引擎严格解析在 char 9 报 "Expecting value"（2026-12 E2E 实测：
+                # 全部 env_impact 调用 502，预算倍增 100→200→400 三次同错）
+                f"角色「X公司」发起 price_war：将全线产品降价30% → {{\"舆论风向\": 5, \"抗议规模\": 0, \"媒体关注\": 8, \"国际压力\": 0, \"社会分裂\": 0}}\n"
+                f"角色「Y政客」公开指责对手通敌并展示证据 → {{\"舆论风向\": -10, \"抗议规模\": 5, \"媒体关注\": 10, \"国际压力\": 3, \"社会分裂\": 7}}\n"
+                f"只输出 JSON 对象，数字不要带前导加号。"
             )
             try:
                 resp = await client.chat_json(
@@ -2011,6 +2014,13 @@ class SimulationEngine:
         try:
             decision = await self.reasoner.reason(agent, world, round_number, client=client)
             sel = decision.get("selected", {})
+            # 决策调用异常（reasoner 已回退 observe）：写入会话日志。回退动作
+            # 是正常返回值，旧版在 UI 零痕迹——Strata 400 事故中全场静默
+            # observe 20+ 轮，用户无法察觉决策层已整体失效
+            _llm_fail = decision.get("llm_fail")
+            if _llm_fail:
+                self._log("simulation",
+                          f"{agent.name} 决策调用异常（已回退 observe）: {_llm_fail}")
             action_data = {"action": sel.get("action", "observe"),
                            "target": sel.get("target", ""),
                            "content": sel.get("content", f"{agent.name}观察着周围环境")}

@@ -118,22 +118,24 @@ $strategic_context
 
 ## 行动示例
 正确（具体、有因果逻辑、与人格相关）：
-  {"action": "compete", "target": "竞品Y", "content": "X企业宣布开源核心训练框架，同步将商用API价格下调60%——以开源+降价双重施压对手客户迁移", "rationale": "利用对手服务稳定性争议，用价格和技术优势抢占市场", "risk_level": "medium"}
+  {"actions": [{"action": "compete", "target": "竞品Y", "content": "X企业宣布开源核心训练框架，同步将商用API价格下调60%——以开源+降价双重施压对手客户迁移", "rationale": "利用对手服务稳定性争议，用价格和技术优势抢占市场", "risk_level": "medium"}]}
 错误（模糊、模板化）：
-  {"action": "compete", "target": "对手", "content": "继续加大研发投入，推出新产品，提升核心竞争力", "rationale": "为了发展", "risk_level": "low"}
+  {"actions": [{"action": "compete", "target": "对手", "content": "继续加大研发投入，推出新产品，提升核心竞争力", "rationale": "为了发展", "risk_level": "low"}]}
 
-## 输出 — 纯 JSON 数组
-[
-  {
-    "action": "initiate|respond|collaborate|compete|observe",
-    "target": "目标实体名或留空",
-    "content": "行动描述 (30-100字)",
-    "rationale": "行动理由 (20-60字)",
-    "risk_level": "low|medium|high"
-  }
-]
+## 输出 — 纯 JSON 对象（候选列表放在 actions 字段）
+{
+  "actions": [
+    {
+      "action": "initiate|respond|collaborate|compete|observe",
+      "target": "目标实体名或留空",
+      "content": "行动描述 (30-100字)",
+      "rationale": "行动理由 (20-60字)",
+      "risk_level": "low|medium|high"
+    }
+  ]
+}
 
-只输出 JSON 数组，不要 markdown，不要解释。"""
+只输出 JSON 对象（actions 字段为数组），不要 markdown，不要解释。"""
 
 
 class StrategicReasoner:
@@ -394,7 +396,7 @@ class StrategicReasoner:
         recent_own = self._recent_actions.get(agent.entity_id, [])
         recent_own_text = ("\n".join(f"- {a}" for a in recent_own)
                            if recent_own else "（无——这是你的首轮行动）")
-        system = "你是战略顾问，只输出 JSON 数组。"
+        system = "你是战略顾问，只输出 JSON 对象。"
         llm = client if client is not None else LLMClient()
         messages = [Message(role="user", content=Template(_CANDIDATE_PROMPT).substitute(
             candidate_count=self.candidate_count,
@@ -413,12 +415,15 @@ class StrategicReasoner:
         ))]
 
         candidates: list[dict[str, Any]] = []
+        _llm_fail: str | None = None  # 决策调用失败原因（None=正常）——回退必须可见
         try:
             if self._chat_fn is not None:
                 content = await asyncio.to_thread(self._chat_fn, messages, system, self._temperature)
             else:
                 response = await llm.chat_json(messages, system=system, schema_name="strategy_candidates", temperature=self._temperature, max_tokens=2000)
                 content = extract_text(response)
+                if not str(content).strip():
+                    _llm_fail = "LLM 返回空内容（输出预算耗尽或引擎异常）"
             candidates = _parse_candidates(content)
         except LLMConnectionError:
             # 连接类异常必须重抛：调用方（simulator）依赖它做指数退避重试与
@@ -427,6 +432,7 @@ class StrategicReasoner:
             raise
         except Exception as e:
             logger.warning("[Reasoner] LLM candidate generation failed: %s", e)
+            _llm_fail = f"{type(e).__name__}: {str(e)[:200]}"
 
         # 4. Fallback if no candidates
         if not candidates:
@@ -434,6 +440,9 @@ class StrategicReasoner:
                 "selected": {"action": "observe", "target": "", "content": f"{agent.name}观察着周围环境", "rationale": "fallback"},
                 "candidates": [],
                 "trust_used": False,
+                # llm_fail 标记：simulator 据此写会话日志。回退动作是正常返回值，
+                # 旧版 UI 零痕迹——全场静默 observe 与「模型主动选择观察」无法区分
+                **({"llm_fail": _llm_fail} if _llm_fail else {}),
             }
 
         # 5. Heuristic scoring
@@ -801,6 +810,22 @@ def _parse_candidates(raw: str) -> list[dict[str, Any]]:
         if "action" not in c and "action_type" in c:
             c["action"] = c["action_type"]
         return c
+
+    # 对象包裹格式（{"actions": [...]}）：决策 schema 根为 object（Strata/OpenAI
+    # 要求 response_format 根为对象），显式解析优先；旧版裸数组/单对象仍走下方
+    # 正则提取（部分引擎/旧提示词会输出裸数组）
+    try:
+        _wrapped = json.loads(cleaned)
+    except (json.JSONDecodeError, ValueError):
+        _wrapped = None
+    if isinstance(_wrapped, dict) and isinstance(_wrapped.get("actions"), list):
+        cands = [_normalize(c) for c in _wrapped["actions"]
+                 if isinstance(c, dict) and _accept(c)]
+        if not cands and _wrapped["actions"]:
+            logger.warning(
+                "[Reasoner] 候选解析：%d 个对象均无 action/action_type 键，全部丢弃。原始输出前200字: %s",
+                len(_wrapped["actions"]), raw[:200])
+        return cands
 
     for pat in (r'\[[\s\S]*\]', r'\{[\s\S]*\}'):
         m = re.search(pat, cleaned)

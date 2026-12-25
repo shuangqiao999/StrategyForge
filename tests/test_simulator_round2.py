@@ -346,3 +346,31 @@ def test_uncancelled_round_commits_normally():
     rnd = asyncio.run(eng.run_round(1))
     assert len(rnd.actions) == 2
     assert len(eng._event_history) == 2
+
+
+def test_env_impact_prompt_examples_are_valid_json():
+    """env_impact 提示词的参考示例必须是合法 JSON。
+
+    2026-12 E2E 实测：示例值带前导 +（{"舆论风向": +5}）是非法 JSON 数字 →
+    模型照抄示例 → 引擎严格解析报 "Expecting value ... (char 9)"（502），
+    全部 env_impact 调用失败，且预算倍增逻辑误判为截断空耗重试。
+    AST 扫描 simulator 模块全部字符串常量，提取环境变量示例片段逐一验证。
+    """
+    import ast
+    import inspect
+    import re as _re
+
+    import strategy_forge.engine.simulator as sim_mod
+    src = inspect.getsource(sim_mod)
+    frags = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            frags.extend(_re.findall(r'\{"舆论风向"[^}]*\}', node.value))
+    assert len(frags) >= 3, (
+        f"应扫到至少 3 处环境变量示例（格式示例+2 参考示例），实际 {len(frags)}"
+        "（提示词被重构？请同步本护栏）")
+    for frag in frags:
+        try:
+            json.loads(frag)
+        except json.JSONDecodeError as e:
+            pytest.fail(f"env_impact 提示词示例非法 JSON（{e}）: {frag}")

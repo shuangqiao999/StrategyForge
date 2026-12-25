@@ -110,6 +110,55 @@ async def test_structured_failed_exhausts_then_raises(sleeps):
     assert "structured output" in str(ei.value).lower()
 
 
+async def test_structured_failed_format_error_no_escalation(sleeps):
+    """解析错误位置远低于预算 = 格式错误（非截断）→ 不倍增预算，快速失败。
+
+    2026-12 E2E 实测：env_impact 提示词示例带前导 +（非法 JSON）→ 模型照抄 →
+    引擎 "Expecting value: line 1 column 10 (char 9)"（502）。旧逻辑误判为截断，
+    100→200→400 三次倍增全败（错误与长度无关），白白浪费 2 次调用。
+    """
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(502, json={"error": {
+            "type": "structured_output_failed",
+            "code": "structured_output_failed",
+            "message": ("model did not return valid JSON: "
+                        "Expecting value: line 1 column 10 (char 9)")}})
+
+    client = _make_client(handler)
+    with pytest.raises(LLMResponseError) as ei:
+        await client.chat_json([Message(role="user", content="x")],
+                               schema_name="env_impact", max_tokens=100)
+
+    assert len(seen) == 1, "格式错误不得触发预算倍增重试"
+    assert "char 9" in str(ei.value) and "格式非法" in str(ei.value)
+    assert sleeps == []
+
+
+async def test_structured_failed_late_position_still_escalates(sleeps):
+    """解析位置 ≥ 预算（或无位置信息）仍按截断处理倍增——保持 502 思考预算修复。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        if len(seen) == 1:
+            return httpx.Response(502, json={"error": {
+                "type": "structured_output_failed",
+                "code": "structured_output_failed",
+                "message": ("model did not return valid JSON: "
+                            "Expecting ',' delimiter: line 1 column 1136 (char 1135)")}})
+        return _ok_response()
+
+    client = _make_client(handler)
+    resp = await client.chat_json([Message(role="user", content="x")],
+                                  schema_name="l2_agents", max_tokens=1000)
+    assert resp.content
+    assert len(seen) == 2 and seen[1]["max_tokens"] == 2000, \
+        "char 1135 ≥ 预算 1000 → 疑似截断，正常倍增"
+
+
 async def test_transient_503_still_backoffs(sleeps):
     """普通瞬态 5xx 的指数退避重试行为保持不变。"""
     seen: list[dict] = []
@@ -255,3 +304,46 @@ async def test_deep_thinking_toggle_does_not_touch_structured(monkeypatch):
     await client.chat_json([Message(role="user", content="x")],
                            schema_name="l1_entities", max_tokens=800)
     assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+# ── 2026-12 Strata 400 事故：response_format 根必须为 object ──
+# Strata/OpenAI 等引擎拒绝根非 object 的 response_format schema（400
+# "response_format schema must accept only JSON objects at its root"）。
+# 事故根因：strategy_candidates 根为 array → 全部决策调用被拒 → 全场静默
+# 回退 observe（0.0s/次，UI 零痕迹）。
+
+def test_all_json_schemas_root_object():
+    """回归护栏：全部预置 schema 根必须为 object（引擎硬要求，array 根即 400）。"""
+    bad = {k: v.get("type") for k, v in llm_mod._JSON_SCHEMAS.items()
+           if v.get("type") != "object"}
+    assert not bad, f"schema 根非 object（Strata/OpenAI 会 400 拒绝）: {bad}"
+
+
+def test_strategy_candidates_schema_shape():
+    """strategy_candidates：object 根 + actions 数组（提示词与解析器同此形状）。"""
+    s = llm_mod._JSON_SCHEMAS["strategy_candidates"]
+    assert s["type"] == "object"
+    assert s["required"] == ["actions"]
+    actions = s["properties"]["actions"]
+    assert actions["type"] == "array"
+    item = actions["items"]
+    assert "action" in item["properties"] and item["required"] == ["action"]
+
+
+async def test_non_retryable_4xx_raises_with_body_detail():
+    """不可重试 4xx 必须携带引擎拒绝原因（error body）再抛。
+
+    旧版 raise_for_status 只留 "Client error '400 Bad Request'"——400 事故中
+    排查只能重发原始 HTTP 才能看到根因。
+    """
+    def handler(request):
+        return httpx.Response(400, json={"error": {
+            "type": "invalid_request_error",
+            "message": ("response_format schema must accept only JSON objects "
+                        "at its root")}})
+
+    client = _make_client(handler)
+    with pytest.raises(LLMResponseError) as ei:
+        await client.chat([Message(role="user", content="x")], max_tokens=100)
+    assert "400" in str(ei.value)
+    assert "JSON objects at its root" in str(ei.value)

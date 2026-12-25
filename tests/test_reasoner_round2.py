@@ -179,6 +179,95 @@ def test_parse_candidates_all_dropped_logs_warning(caplog):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# 3b. strategic_reasoner：决策 schema 对象包裹形态（Strata 400 事故回归）
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_parse_candidates_wrapped_object():
+    """{"actions": [...]} 包裹形态（新 schema）与旧版裸数组/单对象均正确解析。"""
+    from strategy_forge.engine.strategic_reasoner import _parse_candidates
+
+    wrapped = json.dumps({"actions": [
+        {"action": "compete", "content": "x", "risk_level": "low"},
+        {"action_type": "respond", "content": "y"},
+    ]}, ensure_ascii=False)
+    c = _parse_candidates(wrapped)
+    assert len(c) == 2 and c[0]["action"] == "compete" and c[1]["action"] == "respond"
+    # 旧版裸数组（旧提示词/其他引擎输出）不受影响
+    assert len(_parse_candidates('[{"action": "observe"}]')) == 1
+    # actions 非列表 → 不抛异常，走旧正则路径（无 action 键 → 空）
+    assert _parse_candidates('{"actions": "oops"}') == []
+
+
+def test_reason_wrapped_payload_selected():
+    """chat_fn 返回包裹形态 → reason() 正常解析候选并选中（不触发回退）。"""
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    payload = json.dumps({"actions": [
+        {"action": "compete", "target": "", "content": "立即启动粮食收储专项",
+         "rationale": "r", "risk_level": "medium"}]}, ensure_ascii=False)
+
+    def chat_fn(messages, system, temperature):
+        return payload
+
+    r = StrategicReasoner(candidate_count=1, chat_fn=chat_fn)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(r.reason(agent, {"recent_events": "无"}, 1))
+    assert result["selected"]["action"] == "compete"
+    assert "llm_fail" not in result, "正常解析不应携带失败标记"
+
+
+def test_reason_llm_fail_marker_on_exception():
+    """决策调用异常回退 observe 时必须携带 llm_fail 标记（UI 可见性）。
+
+    Strata 400 事故教训：回退动作是正常返回值，reasoner 静默吞异常 →
+    全场 observe 20+ 轮而 UI 零痕迹，用户无法察觉决策层整体失效。
+    """
+    from strategy_forge.core.llm_client import LLMResponseError
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    class _RaisingClient:
+        async def chat_json(self, messages, **kwargs):
+            raise LLMResponseError("LLM 引擎拒绝请求（HTTP 400）: schema 根非 object")
+
+    r = StrategicReasoner(candidate_count=1)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(
+        r.reason(agent, {"recent_events": "无"}, 1, client=_RaisingClient()))
+    assert result["selected"]["action"] == "observe"
+    assert "llm_fail" in result and "400" in result["llm_fail"]
+
+
+def test_candidate_prompt_matches_object_schema():
+    """决策提示词必须与对象包裹 schema 同步。
+
+    Strata 400 事故的另一半：schema 改 object 根后，若提示词仍说「只输出
+    JSON 数组」，模型输出与 schema 冲突 → 502 structured_output_failed
+    （实测变体 D：the answer is not a JSON object）。
+    """
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    captured: dict = {}
+
+    def chat_fn(messages, system, temperature):
+        m = messages[0]
+        captured["prompt"] = m.content if hasattr(m, "content") else m["content"]
+        captured["system"] = system
+        return json.dumps({"actions": [{"action": "observe", "content": "o"}]},
+                          ensure_ascii=False)
+
+    r = StrategicReasoner(candidate_count=1, chat_fn=chat_fn)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    asyncio.run(r.reason(agent, {"recent_events": "无"}, 1))
+    prompt, system = captured["prompt"], captured["system"]
+    assert "actions" in prompt, "提示词缺少 actions 字段说明（与 object schema 不同步）"
+    assert "纯 JSON 数组" not in prompt and "只输出 JSON 数组" not in prompt
+    assert "JSON 对象" in system
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # 4/5. narrative_sorter：批次失败兜底 + 跨批别名合并
 # ══════════════════════════════════════════════════════════════════════════
 

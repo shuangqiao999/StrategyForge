@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -398,19 +399,29 @@ _JSON_SCHEMAS: dict[str, dict] = {
         },
         "required": ["actions"]
     },
+    # 注意：根必须为 object——Strata/OpenAI 等引擎要求 response_format schema 的
+    # 根为对象（type: array 根直接 400："response_format schema must accept only
+    # JSON objects at its root"）。候选列表包进 actions 字段；决策提示词
+    # （_CANDIDATE_PROMPT）与 _parse_candidates 已同步该格式（兼容旧版裸数组）。
     "strategy_candidates": {
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string"},
-                "target": {"type": "string"},
-                "content": {"type": "string"},
-                "rationale": {"type": "string"},
-                "risk_level": {"type": "string"},
+        "type": "object",
+        "properties": {
+            "actions": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string"},
+                        "target": {"type": "string"},
+                        "content": {"type": "string"},
+                        "rationale": {"type": "string"},
+                        "risk_level": {"type": "string"},
+                    },
+                    "required": ["action"]
+                },
             },
-            "required": ["action"]
         },
+        "required": ["actions"],
     },
     "report_quantified": {
         "type": "object",
@@ -644,6 +655,18 @@ class DeductionLLMClient:
                                or "structured output" in err_msg.lower())
             if structured_fail and (resp.status_code == 400
                                     or resp.status_code in self._RETRYABLE_STATUS):
+                # 截断 vs 格式错误判别：引擎消息带 json.loads 解析位置 "char N" 时，
+                # N 远低于输出预算 → 模型产出的是「完整但非法」的 JSON（如照抄
+                # 提示词示例的前导 +），倍增预算必以同样方式再败——2026-12 E2E
+                # 实测：char 9 错误 100→200→400 三次全败。快速失败并交回引擎原因；
+                # 仅当位置接近/超出预算（或无位置信息）才按截断处理倍增预算
+                _pos = re.search(r"char (\d+)", err_msg)
+                _mt = int(payload.get("max_tokens") or 0)
+                if _pos and _mt > 0 and int(_pos.group(1)) < _mt:
+                    raise LLMResponseError(
+                        f"LLM 引擎结构化输出失败：{err_msg[:200]}"
+                        f"（解析错误位置 char {_pos.group(1)} 远低于输出预算 {_mt}"
+                        f"——模型输出格式非法而非预算截断，同参重试无意义）")
                 if escalations < self._MAX_BUDGET_ESCALATIONS:
                     escalations += 1
                     mt = int(payload.get("max_tokens") or 0)
@@ -668,6 +691,14 @@ class DeductionLLMClient:
                 await asyncio.sleep(delay)
                 attempt += 1
                 continue
+            # 不可重试的 4xx：带上响应体原因再抛。引擎拒绝理由（如 schema 根
+            # 非对象、参数不识别）都在 error body 里，旧版 raise_for_status 只留
+            # "Client error '400 Bad Request'"——Strata 400 事故中排查只能重发
+            # 原始 HTTP 才能看到根因
+            if 400 <= resp.status_code < 500:
+                raise LLMResponseError(
+                    f"LLM 引擎拒绝请求（HTTP {resp.status_code}）: "
+                    f"{(err_msg or resp.text)[:300]}")
             resp.raise_for_status()
             return resp
 
