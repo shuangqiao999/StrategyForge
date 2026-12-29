@@ -3,7 +3,7 @@
 长书（整本《水浒传》等）作为持久资产摄入一次，会话轻量引用 book_id。
 本模块只管注册表元数据（状态/进度/统计）；书籍实体数据在
 `data/books/<book_id>/`（source.txt / meta.json / graph/ / intel.json），
-向量在共享 LanceDB 的 `book_chunks_<book_id>` 表。
+向量在共享向量库（sqlite-vec）的 `book_chunks_<book_id>` 表。
 
 状态机: pending → ingesting → ready | failed | (取消回 pending)
 阶段:   preprocess → ontology → graph → sort → done（meta.json stage_done 断点）

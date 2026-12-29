@@ -5,11 +5,11 @@
 
 覆盖三处修复 + 全流程：
   阶段A（受控，确定性）：针对 retrieve_dynamic_events 混合检索三处修复
-    1. 打分字段：hybrid 返回 _relevance_score，召回非空（防"全被 _distance 滤空"回归）；
+    1. 打分字段：hybrid RRF 融合召回非空（防"全被 _distance 滤空"回归）；
     2. where 泄漏：immutable_goal / user_intervention 永不进入召回（即便字面命中查询词）；
     3. 关键词命中：字面含实体名的事件被 hybrid 召回且不劣于纯向量。
   阶段B（真实全流程）：FORGE_EVENT_HYBRID=1 下跑真实量化推演 3 轮，
-    每轮真实 LLM 决策 + 事件写入 LanceDB + 每轮混合召回，断言无异常、召回生效、无系统事件泄漏。
+    每轮真实 LLM 决策 + 事件写入向量库 + 每轮混合召回，断言无异常、召回生效、无系统事件泄漏。
   阶段C（回归）：默认关闭(纯向量)路径仍正常。
 """
 from __future__ import annotations
@@ -170,8 +170,8 @@ async def _stage_b() -> None:
     print("\n=== 阶段B：真实全流程（FORGE_EVENT_HYBRID=1，量化推演 3 轮）===")
     _set_hybrid(True)
     pp = await _run_quant("eventfts_b", persist=True, rounds=3)
-    ev_count = pp._event_table.count_rows()
-    assert ev_count > 0, "量化推演未向 LanceDB events 表写入事件"
+    ev_count = pp._db.row_count(pp._event_table)
+    assert ev_count > 0, "量化推演未向向量库 events 表写入事件"
     assert pp._event_fts_ready, "推演过程中事件 FTS 未建立（混合检索未生效）"
     print(f"  events 表行数={ev_count}，fts_ready={pp._event_fts_ready}")
     dyn = pp.retrieve_dynamic_events("甲军团 进攻", top_k=5, min_similarity=0.0)
@@ -187,7 +187,7 @@ async def _stage_c() -> None:
     print("\n=== 阶段C：回归（默认关闭=纯向量）全流程 ===")
     _set_hybrid(False)
     pp = await _run_quant("eventfts_c", persist=True, rounds=2)
-    ev_count = pp._event_table.count_rows()
+    ev_count = pp._db.row_count(pp._event_table)
     assert ev_count > 0, "纯向量全流程未写入事件"
     dyn = pp.retrieve_dynamic_events("乙军团 防守", top_k=5, min_similarity=0.0)
     assert len(dyn) > 0, "纯向量动态召回为空"

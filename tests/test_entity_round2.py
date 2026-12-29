@@ -646,64 +646,48 @@ def test_preprocess_freq_excludes_superset_alias_double_count(monkeypatch):
     assert res.entity_frequencies["美国"] == 2
 
 
-class _FakeQuery:
-    def __init__(self, rows):
-        self._rows = rows
-
-    def vector(self, *a, **k):
-        return self
-
-    def text(self, *a, **k):
-        return self
-
-    def metric(self, *a, **k):
-        return self
-
-    def where(self, *a, **k):
-        return self
-
-    def limit(self, n):
-        return self
-
-    def to_list(self):
-        return self._rows
-
-
-class _FakeEventTable:
-    def __init__(self, rows):
-        self._rows = rows
-        self.added: list = []
-
-    def search(self, *a, **k):
-        return _FakeQuery(self._rows)
-
-    def create_fts_index(self, *a, **k):
-        pass
-
-    def add(self, rows):
-        self.added.append(rows)
+def _mk_event_store(rows, dim=8, table="deduction_events_round2"):
+    """真实 sqlite-vec 事件表（内存库）：rows 为含 _vec 键的事件 dict 列表。"""
+    from strategy_forge.storage.vector_store import VecStore
+    store = VecStore(":memory:")
+    store.create_events_table(table, dim=dim)
+    for i, r in enumerate(rows):
+        payload = {k: v for k, v in r.items() if k != "_distance"}
+        payload.setdefault("event_id", f"e{i}")
+        payload.setdefault("agent_id", "")
+        payload.setdefault("session_id", "round2")
+        payload.setdefault("visibility", "public")
+        payload.setdefault("participants", "")
+        store.add_event_row(table, payload)
+    return store, table
 
 
 def _rows_for_visibility():
     return [
-        {"event_type": "combat", "visibility": "public", "content": "公开事件A",
-         "_distance": 0.2, "agent_id": ""},
-        {"event_type": "combat", "visibility": "private",
+        {"vector": [0.1] * 8, "event_type": "combat", "visibility": "public",
+         "content": "公开事件A", "round_number": 1},
+        {"vector": [0.1] * 8, "event_type": "combat", "visibility": "private",
          "participants": "美国国防部|观察员甲", "content": "私密-子串误中",
-         "_distance": 0.2, "agent_id": ""},
-        {"event_type": "combat", "visibility": "private",
+         "round_number": 1},
+        {"vector": [0.1] * 8, "event_type": "combat", "visibility": "private",
          "participants": "美国|观察员乙", "content": "私密-精确命中",
-         "_distance": 0.2, "agent_id": ""},
-        {"event_type": "combat", "visibility": "private",
+         "round_number": 1},
+        {"vector": [0.1] * 8, "event_type": "combat", "visibility": "private",
          "participants": "", "content": "私密-行动者命中",
-         "_distance": 0.2, "agent_id": "美国"},
+         "agent_id": "美国", "round_number": 1},
     ]
 
 
-def test_private_event_visibility_exact_match():
+def test_private_event_visibility_exact_match(monkeypatch):
     """P2-9: participants 按 "|" 拆分精确匹配——子串不再越权可见。"""
+    from strategy_forge.core.providers import registry
+    # 强制纯向量路（隔离混合检索变量，聚焦可见性过滤语义）
+    monkeypatch.setitem(registry._data, "event_hybrid", 0)
+
     inst = _bare_preprocessor()
-    inst._event_table = _FakeEventTable(_rows_for_visibility())
+    store, table = _mk_event_store(_rows_for_visibility())
+    inst._db = store
+    inst._event_table = table
     inst._dim = 8
     inst._dynamic_cache = {}
     inst._fts_ready = False
@@ -725,10 +709,48 @@ def test_private_event_visibility_exact_match():
     assert "私密-行动者命中" not in res_obs
 
 
+def test_dynamic_events_hybrid_path_excludes_directives(monkeypatch):
+    """event_hybrid=1 混合检索接线（retrieve_dynamic_events 生产路径）：
+    jieba FTS 镜像按需重建 + 向量/FTS 双路排除指令类，不得抛异常或泄漏。
+    回归：fts_search 排除分支占位符序错位（k 绑进 NOT IN → datatype
+    mismatch）曾被真实数据 E2E 回放捕获，混合路静默降级纯向量。"""
+    from strategy_forge.core.providers import registry
+    monkeypatch.setitem(registry._data, "event_hybrid", 1)
+
+    inst = _bare_preprocessor()
+    rows = [
+        {"vector": [0.1] * 8, "event_type": "simulation", "content": "情报交易Alpha",
+         "round_number": 1},
+        {"vector": [0.1] * 8, "event_type": "simulation", "content": "情报交易Beta",
+         "round_number": 2},
+        {"vector": [0.1] * 8, "event_type": "immutable_goal", "content": "情报交易目标",
+         "priority": 0.9, "round_number": 0},
+        {"vector": [0.1] * 8, "event_type": "user_intervention", "content": "情报交易干预",
+         "round_number": 3},
+    ]
+    store, table = _mk_event_store(rows)
+    inst._db = store
+    inst._event_table = table
+    inst._dim = 8
+    inst._dynamic_cache = {}
+    inst._fts_ready = False
+    inst._event_fts_ready = False
+    inst._event_fts_dirty = False
+    inst._sync_embed_single = lambda t: [0.1] * 8
+
+    res = inst.retrieve_dynamic_events("情报交易", top_k=10, min_similarity=0.1)
+    assert "情报交易Alpha" in res
+    assert "情报交易Beta" in res
+    assert not any("目标" in c or "干预" in c for c in res), \
+        f"混合检索不得泄漏指令类事件: {res}"
+    assert inst._event_fts_ready is True, "首次混合检索应已建 FTS 镜像"
+
+
 def test_event_embed_failure_counted_and_warned(caplog):
     """P2-10: 事件嵌入失败 → 计数 + warning（不再仅 debug 静默）。"""
     inst = _bare_preprocessor()
-    table = _FakeEventTable([])
+    store, table = _mk_event_store([])
+    inst._db = store
     inst._event_table = table
     inst._dim = 8
     inst.event_embed_failures = 0
@@ -741,7 +763,7 @@ def test_event_embed_failure_counted_and_warned(caplog):
     with caplog.at_level(logging.WARNING, logger="strategy_forge.engine.preprocessor"):
         inst.add_event_memory("某事件内容", "agent1", 1)
     assert inst.event_embed_failures == 1
-    assert table.added == [], "嵌入失败不得写入事件表"
+    assert store.row_count(table) == 0, "嵌入失败不得写入事件表"
     assert any("add_event_memory embed failed" in r.getMessage() for r in caplog.records)
 
 

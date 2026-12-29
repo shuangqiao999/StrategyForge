@@ -1,4 +1,4 @@
-"""Phase 3: Agent Factory — deep persona generation from graph + LanceDB retrieval."""
+"""Phase 3: Agent Factory — deep persona generation from graph + vector-store retrieval."""
 from __future__ import annotations
 
 import asyncio
@@ -229,7 +229,7 @@ async def create_agents_from_graph(
         role = im.get("role", "独立博弈者")
         parent_info = str(im.get("parent") or "无")
         sub_info = ", ".join(str(s) for s in im.get("sub_entities", [])) or "无"
-        # 实体统计：频次+覆盖度帮助LLM区分差异，即使短文本LanceDB片段相同
+        # 实体统计：频次+覆盖度帮助LLM区分差异，即使短文本向量库片段相同
         f = freq_map.get(person_name, 0) if freq_map.get(person_name, 0) > 0 else "?"
         c = preprocessor.result.entity_chunk_coverage.get(person_name, 0) if preprocessor and preprocessor.result else "?"
         entity_stats = f"频次={f}, 覆盖={c}个分块"

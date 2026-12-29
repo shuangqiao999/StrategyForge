@@ -10,7 +10,7 @@
     ├── graph/kuzu/       Kuzu 图谱（实体/关系/溯源 sidecar 同目录）
     └── graph_ckpt.json   图谱抽取块级检查点（仅续传期间存在，完成后删除）
 
-向量索引在共享 LanceDB 的 `book_chunks_<book_id>` 表（摄入时建，会话挂载
+向量索引在共享向量库（sqlite-vec）的 `book_chunks_<book_id>` 表（摄入时建，会话挂载
 只读检索）。
 
 断点续传粒度：
@@ -196,7 +196,7 @@ async def ingest_book(
             if _cancelled():
                 return _finish_cancelled(store, book_id, meta, log_fn)
             store.update(book_id, stage="preprocess")
-            log_fn("book", "书籍摄入 1/4: 语义分块 + 向量索引（LanceDB）")
+            log_fn("book", "书籍摄入 1/4: 语义分块 + 向量索引（sqlite-vec）")
             from strategy_forge.core.config import config
 
             from .preprocessor import DeductionPreprocessor

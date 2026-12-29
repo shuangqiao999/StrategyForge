@@ -127,7 +127,7 @@ async def run_ensemble(
     """对同一材料顺序执行 n_runs 次独立推演并聚合。
 
     engine: DeductionEngine（复用 create_session/start 全管线）。
-    每次运行是独立会话（独立 RNG 种子/图谱/LanceDB 表），顺序执行避免
+    每次运行是独立会话（独立 RNG 种子/图谱/向量表），顺序执行避免
     并发写共享存储。失败运行不中断整体——记入 runs 概览后继续。
 
     progress: 可选外部进度字典（API 层轮询用），运行中实时更新。

@@ -4,7 +4,7 @@
     python scripts/test_recall_relboost_lmstudio.py
 
 做法：
-  1) 全流程跑一次量化推演(persist_events=True)填充 LanceDB events 表 + 建立 _rel_context；
+  1) 全流程跑一次量化推演(persist_events=True)填充向量库 events 表 + 建立 _rel_context；
   2) 对目标 agent，用 base query 与 rel-boost query 分别召回动态事件，
      统计"命中盟友/对手名"的片段数，断言 boost >= base 且都非空；
   3) 全流程健壮性：FORGE_RECALL_REL_BOOST=0 与 =1 各跑一次 engine.start，均需 complete。

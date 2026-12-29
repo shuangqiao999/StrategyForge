@@ -1,4 +1,4 @@
-"""Phase 4: Parallel Simulation — multi-agent with dual-path LanceDB memory recall.
+"""Phase 4: Parallel Simulation — multi-agent with dual-path vector-store memory recall.
 
 Dual-path retrieval:
   Path A (static): retrieval from deduction_chunks table — original source material
@@ -298,8 +298,8 @@ class SimulationEngine:
     """多智能体并行模拟引擎 — 双路语义记忆。
 
     决策上下文优先级:
-      1. 动态事件表 (LanceDB deduction_events) — 模拟中生成的事件, 语义检索
-      2. 静态原文表 (LanceDB deduction_chunks) — 原著背景, 语义检索
+      1. 动态事件表 (sqlite-vec deduction_events) — 模拟中生成的事件, 语义检索
+      2. 静态原文表 (sqlite-vec deduction_chunks) — 原著背景, 语义检索
       3. 近期缓存 (event_history[-5:]) — 最近 5 条全局事件
       4. 智能体自身设定 (persona / background / goals)
     """
@@ -851,7 +851,7 @@ class SimulationEngine:
         recall_top_k: int | None = None,
         recall_chars: int | None = None,
     ) -> tuple[str, str]:
-        """共享双路 LanceDB 召回：Path A 静态原著 + Path B 动态事件。
+        """共享双路向量库召回：Path A 静态原著 + Path B 动态事件。
         叙事和量化模式统一调用本方法，消除 ~40 行重复代码。
         """
         from strategy_forge.core.config import config as _cfg
@@ -886,7 +886,7 @@ class SimulationEngine:
                 logger.warning("[Simulator] 动态召回失败 %s: %s", agent.name, e)
         elif not self._persist_events:
             # 蒙特卡洛隔离模式的内存召回：同样走可见性判定——旧版按名字
-            # 子串匹配，他人私密事件提到该 agent 即泄漏（与 LanceDB 路径
+            # 子串匹配，他人私密事件提到该 agent 即泄漏（与向量库路径
             # 的 observer 过滤对齐）
             mem = [e for e in self._event_history[-20:]
                    if e.get("agent") == agent.entity_id
@@ -1346,7 +1346,7 @@ class SimulationEngine:
                     "participants": _participants,
                 })
 
-        # Write round events to Kuzu graph + LanceDB dynamic event table
+        # Write round events to Kuzu graph + sqlite-vec dynamic event table
         # 蒙特卡洛隔离模式 (persist_events=False): 不落盘、不写向量库，仅保留内存事件历史，
         # 保证 M×N 次模拟相互隔离、可并发，且不污染主会话数据。
         if self._persist_events:
@@ -1358,7 +1358,7 @@ class SimulationEngine:
                 )
                 self.graph.add_acted(action.agent_id, event_id, action.action_type, action.timestamp)
 
-                # ★ 动态事件写入 LanceDB (下一轮决策即可语义召回)
+                # ★ 动态事件写入向量库 (下一轮决策即可语义召回)
                 if self._preprocessor is not None:
                     try:
                         from .narrative_actions import resolve_visibility as _rv
@@ -1368,7 +1368,7 @@ class SimulationEngine:
                             next((a for a in self.agents if a.entity_id == action.agent_id), None),
                             "name", action.agent_id[:8])
                         # 修复（A5）：add_event_memory 内含同步 HTTP 嵌入调用
-                        # （_sync_embed_single，timeout=60s）+ LanceDB 写入，直接在
+                        # （_sync_embed_single，timeout=60s）+ 向量库写入，直接在
                         # 事件循环上执行会阻塞所有并发智能体协程。offload 到线程池。
                         # 事件在"下一轮"决策才被召回，无同轮内顺序依赖，并发安全。
                         await asyncio.to_thread(
@@ -2029,7 +2029,7 @@ class SimulationEngine:
         _catalog_block = ("\n## 你可用的动作（按你的身份）\n" + _catalog_body
                           if _catalog_body else "")
 
-        # ── 共享双路 LanceDB 召回 ──
+        # ── 共享双路向量库召回 ──
         static_text, dynamic_text = await self._shared_dual_recall(agent)
         _tom = self._tom_context(agent.entity_id)
         if _tom:
@@ -3329,10 +3329,10 @@ class SimulationEngine:
             # D5: 量化模式写事件类别日志
             self._log_category_event(actor, dec["action_type"], round_number,
                                      dec.get("rationale", ""))
-            # W4: 量化轮事件写入 LanceDB 动态表(仅主推演 persist_events=True；优化器隔离不写)
+            # W4: 量化轮事件写入向量库动态表(仅主推演 persist_events=True；优化器隔离不写)
             if self._persist_events and self._preprocessor is not None:
                 try:
-                    # 修复（A5）：同叙事路径——嵌入 HTTP 调用 + LanceDB 写入
+                    # 修复（A5）：同叙事路径——嵌入 HTTP 调用 + 向量库写入
                     # offload 到线程池，避免阻塞事件循环上的并发智能体。
                     await asyncio.to_thread(
                         self._preprocessor.add_event_memory,
@@ -3343,7 +3343,7 @@ class SimulationEngine:
                 except Exception as e:
                     # P3-2: 旧版 debug 级——量化模式事件记忆写入失败生产日志
                     # 默认不可见（嵌入服务故障时整场动态记忆缺失无迹可查）
-                    logger.warning("[Simulator] 量化事件写入 LanceDB 失败: %s", e)
+                    logger.warning("[Simulator] 量化事件写入向量库失败: %s", e)
             # B+因果链: 量化轮写 Event 节点 + ACTED 边 + TARGETS/CAUSED(确定性数值归因)
             # 仅主推演 persist_events=True；优化器隔离不写。
             if self._persist_events and self.graph is not None:

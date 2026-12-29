@@ -33,7 +33,9 @@ apps/strategy-forge/src-tauri/resources/strategy-forge-backend/
 /data/sessions.db
 /data/sessions.db-shm
 /data/sessions.db-wal
-/data/lancedb/
+/data/vector_store.db
+/data/vector_store.db-shm
+/data/vector_store.db-wal
 /data/graphs/
 /data/ensembles/
 /data/books/

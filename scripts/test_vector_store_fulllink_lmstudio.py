@@ -1,14 +1,14 @@
-"""LanceDB 全链路充分利用 功能测试 — 连接本地 LM Studio (9B 对话 + embeddinggemma 嵌入)。
+"""sqlite-vec 向量库全链路充分利用 功能测试 — 连接本地 LM Studio (9B 对话 + embeddinggemma 嵌入)。
 
 用法（项目根目录）：
-    python scripts/test_lancedb_fulllink_lmstudio.py
+    python scripts/test_vector_store_fulllink_lmstudio.py
 
 覆盖：
-  A. Preprocessor 直接链路：preprocess→chunks 索引 + FTS(混合检索) + 维度探测；
+  A. Preprocessor 直接链路：preprocess→chunks 索引 + jieba FTS 镜像(混合检索) + 维度探测；
      查询嵌入缓存 / 实体召回结果缓存命中；events 写入；
-     retrieve_dynamic_events 的 .where() 过滤(排除目标/干预)；
-     retrieve_latest_intervention 的 where 下推。
-  B. 量化推演全链路(persist_events=True)：量化轮 R1/R2 语义召回 + W4 写入 LanceDB events 表。
+     retrieve_dynamic_events 的排除过滤(排除目标/干预)；
+     retrieve_latest_intervention 的辅助列 SQL 过滤。
+  B. 量化推演全链路(persist_events=True)：量化轮 R1/R2 语义召回 + W4 写入向量库 events 表。
   C. 优化器隔离(persist_events=False)：量化轮不写 events 表(隔离保持)。
 """
 from __future__ import annotations
@@ -26,7 +26,7 @@ try:
 except Exception:
     pass
 
-_TMP = os.path.join(os.environ.get("TEMP", "."), "sf_lancedb_test_" + uuid.uuid4().hex[:6])
+_TMP = os.path.join(os.environ.get("TEMP", "."), "sf_vecstore_test_" + uuid.uuid4().hex[:6])
 os.environ.setdefault("FORGE_DATA_DIR", _TMP)
 os.environ.setdefault("FORGE_PROVIDER", "lmstudio")
 os.environ.setdefault("FORGE_LLM_BASE", "http://127.0.0.1:1234/v1")
@@ -78,7 +78,7 @@ def _mk_agent(name: str, persona: str):
 
 def _stage_a() -> None:
     from strategy_forge.engine.preprocessor import DeductionPreprocessor
-    print("\n=== 阶段A：Preprocessor 直接链路（缓存 / FTS / where 过滤）===")
+    print("\n=== 阶段A：Preprocessor 直接链路（缓存 / FTS 镜像 / 排除过滤）===")
     pp = DeductionPreprocessor(_TMP, session_id="lancetest_a")
     res = pp.preprocess(SOURCE)
     assert res.total_chunks > 0, "未切出任何 chunk"
@@ -107,17 +107,17 @@ def _stage_a() -> None:
     pp.add_event_memory("不可变目标：夺取雪原要塞", "system_user", 1,
                         event_type="immutable_goal", priority=0.9)
 
-    # 动态召回应排除 干预/目标（.where 过滤）
+    # 动态召回应排除 干预/目标（排除过滤下推）
     dyn = pp.retrieve_dynamic_events("进攻 防守 战斗", top_k=5, min_similarity=0.0)
     joined = " || ".join(dyn)
     assert "最高指令" not in joined and "不可变目标" not in joined, \
         f"动态召回未排除目标/干预: {dyn}"
-    print(f"  retrieve_dynamic_events(.where 排除目标/干预) 返回 {len(dyn)} 条，已正确过滤")
+    print(f"  retrieve_dynamic_events(排除目标/干预) 返回 {len(dyn)} 条，已正确过滤")
 
-    # 干预召回(where 下推)
+    # 干预召回(辅助列 SQL 过滤)
     iv = pp.retrieve_latest_intervention()
     assert iv is not None and iv["priority"] >= 0.9, f"干预召回异常: {iv}"
-    print(f"  retrieve_latest_intervention(where 下推): priority={iv['priority']} \"{iv['content'][:20]}…\"")
+    print(f"  retrieve_latest_intervention(SQL 过滤): priority={iv['priority']} \"{iv['content'][:20]}…\"")
     print("  [OK] 阶段A 通过")
 
 
@@ -147,7 +147,7 @@ async def _run_quant(session_id: str, persist: bool, rounds: int):
 
 
 async def main() -> int:
-    print("=== LanceDB 全链路充分利用 测试（LM Studio）===")
+    print("=== sqlite-vec 向量库全链路充分利用 测试（LM Studio）===")
     if not _check_server():
         return 2
     chat = _discover_chat_model()
@@ -157,8 +157,8 @@ async def main() -> int:
 
     print("\n=== 阶段B：量化推演全链路(persist_events=True) — R1/R2 召回 + W4 写入 ===")
     pp_b = await _run_quant("lancetest_b", persist=True, rounds=3)
-    ev_count = pp_b._event_table.count_rows()
-    assert ev_count > 0, "量化轮未向 LanceDB events 表写入(W4 失效)"
+    ev_count = pp_b._db.row_count(pp_b._event_table)
+    assert ev_count > 0, "量化轮未向向量库 events 表写入(W4 失效)"
     print(f"  W4 写入生效：events 表行数={ev_count}")
     dyn_b = pp_b.retrieve_dynamic_events("进攻 防守 迂回", top_k=5, min_similarity=0.0)
     assert len(dyn_b) > 0, "量化推演后动态语义召回为空(R2 无内容)"
@@ -167,12 +167,12 @@ async def main() -> int:
 
     print("\n=== 阶段C：优化器隔离(persist_events=False) — 量化轮不写 events 表 ===")
     pp_c = await _run_quant("lancetest_c", persist=False, rounds=2)
-    ev_count_c = pp_c._event_table.count_rows()
+    ev_count_c = pp_c._db.row_count(pp_c._event_table)
     assert ev_count_c == 0, f"隔离模式不应写 events 表，但行数={ev_count_c}"
     print(f"  隔离保持：events 表行数={ev_count_c}（未写入）")
     print("  [OK] 阶段C 通过")
 
-    print("\n[全部通过] LanceDB 全链路测试 OK")
+    print("\n[全部通过] sqlite-vec 向量库全链路测试 OK")
     return 0
 
 

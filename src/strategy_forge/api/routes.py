@@ -346,7 +346,7 @@ async def cancel_book(book_id: str, request: Request):
 
 @router.delete("/book/{book_id}")
 async def delete_book(book_id: str, request: Request):
-    """删除书籍资产：取消运行中任务 → 删 LanceDB 表 → 删目录 → 删注册行。
+    """删除书籍资产：取消运行中任务 → 删向量表 → 删目录 → 删注册行。
 
     已物化的会话不受影响（图谱/溯源是复制品）；后续新会话引用将被拒绝。
     """
@@ -372,7 +372,7 @@ async def delete_book(book_id: str, request: Request):
     ev = cancels.get(book_id)
     if ev is not None:
         ev.set()
-    # 清理共享 LanceDB 的书籍 chunk 表
+    # 清理共享向量库的书籍 chunk 表
     try:
         from strategy_forge.core.config import config as _cfg
         from strategy_forge.engine.preprocessor import DeductionPreprocessor
@@ -380,7 +380,7 @@ async def delete_book(book_id: str, request: Request):
         pp.drop_table(f"book_chunks_{book_id}")
         pp.close()
     except Exception as e:
-        logger.warning("[Book] LanceDB 表清理失败（不影响删除）: %s", e)
+        logger.warning("[Book] 向量表清理失败（不影响删除）: %s", e)
     import shutil
     shutil.rmtree(engine.book_dir(book_id), ignore_errors=True)
     engine.book_store.delete(book_id)
@@ -477,7 +477,7 @@ async def delete_session(session_id: str, request: Request):
     # Cleanup accumulator to free memory
     from strategy_forge.core.token_counter import accumulator
     accumulator.remove_session(session_id)
-    # P2 修复：同步清理干预预处理器缓存（持 LanceDB 连接，防无界累积）
+    # P2 修复：同步清理干预预处理器缓存（持向量库连接，防无界累积）
     _pp_cache(request.app).pop(session_id, None)
     # P3-4: 同步清理流事件/轮次数据/快照/FSM override 表——旧版只在
     # engine.start 的 finally 清理，删除从未启动的会话（或强删运行中
@@ -490,7 +490,7 @@ async def delete_session(session_id: str, request: Request):
 async def force_delete_session(session_id: str, request: Request):
     engine = _get_engine(request)
     # 修复（第二轮审计 P2-15）：force 删除旧版不停运行中任务——任务在
-    # 会话行/Kuzu 目录/LanceDB 表被删后继续运行（孤儿日志 INSERT、LLM
+    # 会话行/Kuzu 目录/向量表被删后继续运行（孤儿日志 INSERT、LLM
     # token 继续燃烧、对已删目录操作报错），也不清理 token accumulator。
     # 先置两套取消事件（主推演 + 优化器），再删除。
     cancels, _ = _ded_state(request.app)
@@ -561,7 +561,7 @@ async def start_deduction(session_id: str, request: Request):
     # 修复（P1-6/P2-6）：已处于运行态（含 optimizing）直接拒绝——
     # 旧版放行后 engine.start 对 SIMULATING/REPORTING 静默早退，却仍返回
     # "started" 骗前端；也不拦"优化器运行中并发主推演"（两者并发竞写
-    # Kuzu/LanceDB/SQLite）。僵尸会话由启动对账（lifespan）置 failed 后可重跑。
+    # Kuzu/sqlite-vec/SQLite）。僵尸会话由启动对账（lifespan）置 failed 后可重跑。
     if session.status.value in _RUNNING_STATUSES:
         raise HTTPException(409, f"无法启动：当前状态为 {session.status.value}"
                                  "（若为崩溃残留，请强制删除会话后重建）")
@@ -989,7 +989,7 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
     try:
         from strategy_forge.engine.preprocessor import DeductionPreprocessor
         # P2 修复：缓存有界化——旧版 setattr(app.state, f"_pp_{sid}", pp)
-        # 每会话挂一个属性且会话删除从不清理：预处理器（持 LanceDB 连接）
+        # 每会话挂一个属性且会话删除从不清理：预处理器（持向量库连接）
         # 随历史会话数无界累积。改为集中 dict + 删除端点同步清理。
         cache = _pp_cache(request.app)
         preprocessor = cache.get(session_id)
@@ -997,7 +997,7 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
             preprocessor = DeductionPreprocessor(
                 engine._data_dir.parent.parent, session_id)
             cache[session_id] = preprocessor
-        # 跨区修复：add_event_memory 为同步函数（嵌入 HTTP 调用 + LanceDB
+        # 跨区修复：add_event_memory 为同步函数（嵌入 HTTP 调用 + 向量库
         # 写入，秒级）——直接在事件循环上调用会阻塞全部在途请求（SSE
         # 心跳/状态轮询/其他会话决策）。移入线程池（同 simulator 先例）。
         await asyncio.to_thread(

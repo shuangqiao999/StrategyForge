@@ -1,15 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for StrategyForge backend (onedir)."""
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 hiddenimports = []
 hiddenimports += collect_submodules('strategy_forge')
 hiddenimports += [
     'strategy_forge.engine.reporter',
     'kuzu',
-    'lancedb',
+    'sqlite_vec',
     'jieba',
-    'pyarrow',
     'starlette',
     'sse_starlette',
     'anyio',
@@ -69,6 +68,10 @@ a = Analysis(
         # 注意：frozen 运行期 __file__^4 解析为 exe 同级目录而非 _internal，
         # 此副本是双保险；release.yml 另会显式拷到 exe 同级 data/ 下。
         ('data/custom_dict/classic_names.txt', 'data/custom_dict'),
+        # sqlite-vec 的 vec0 扩展二进制（vec0.dll）：sqlite_vec.load() 经
+        # loadable_path()（按包 __file__ 解析）加载——collect_data_files 把
+        # 它放到 _internal/sqlite_vec/ 下与包同址，frozen 开发同一路径逻辑。
+        *collect_data_files('sqlite_vec'),
     ],
     hiddenimports=hiddenimports,
     hookspath=[],

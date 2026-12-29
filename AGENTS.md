@@ -43,7 +43,7 @@ Copy-Item "apps\strategy-forge\src-tauri\target\release\bundle\nsis\StrategyForg
 │   └── data\rule\rules.json      ← 内置规则包
 └── (前端内嵌在 Tauri WebView，不暴露文件)
 
-运行期数据: %LOCALAPPDATA%\StrategyForge\data\  (Kuzu图数据库 + LanceDB向量库 + SQLite会话)
+运行期数据: %LOCALAPPDATA%\StrategyForge\data\  (Kuzu图数据库 + sqlite-vec向量库 + SQLite会话)
 ```
 
 ### 关键约定

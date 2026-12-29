@@ -683,7 +683,7 @@ async def generate_report(
                         # 修复（P2）：转折事件用真名（旧版 aid[:8] 不透明）
                         all_deltas.append((rnd.round_number, _agent_name(action.agent_id), m, float(v)))
 
-    # 跨轮语义召回：从 LanceDB events 表按场景主题召回最相关事件，补足"只看最近5轮"的盲区
+    # 跨轮语义召回：从向量库 events 表按场景主题召回最相关事件，补足"只看最近5轮"的盲区
     if preprocessor is not None:
         try:
             query = (session.title or session.source_material[:200] or "关键转折与冲突").strip()
@@ -694,7 +694,7 @@ async def generate_report(
                 if line not in key_events:
                     key_events.append(line)
             if recalled:
-                log_fn("report", f"LanceDB 语义召回 {len(recalled)} 条跨轮关键事件")
+                log_fn("report", f"向量库语义召回 {len(recalled)} 条跨轮关键事件")
         except Exception as e:
             logger.debug("[Reporter] 语义召回关键事件失败: %s", e)
 

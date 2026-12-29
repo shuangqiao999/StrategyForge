@@ -60,15 +60,14 @@ async def main():
 
     import tempfile
     tmp = tempfile.mkdtemp(prefix="forge_test_")
-    # Clean up any previous LanceDB tables from same session name
+    # Clean up any previous vector-store tables from same session name
     from strategy_forge.core.config import config as _cfg
-    lance_dir = str(_cfg.deduction_data_dir / "lancedb")
-    import lancedb
-    db_lance = lancedb.connect(lance_dir)
-    for t in list(db_lance.table_names()):
-        if "test_session" in t:
-            with contextlib.suppress(Exception):
-                db_lance.drop_table(t)
+    from strategy_forge.storage.vector_store import VecStore
+    _vs = VecStore(_cfg.deduction_data_dir / "vector_store.db")
+    for _t in ("deduction_chunks_test_session", "deduction_events_test_session"):
+        with contextlib.suppress(Exception):
+            _vs.drop_table(_t)  # 连 FTS 镜像一并删除
+    _vs.close()
     os.path.join(tmp, "test.db")
 
     # ── Phase 1: Ontology ──
@@ -77,7 +76,7 @@ async def main():
     log(f"本体: {len(ontology.entities)} 实体类型, {len(ontology.relations)} 关系类型")
 
     # ── Preprocessor ──
-    log("预处理: 分块 + jieba + LanceDB...")
+    log("预处理: 分块 + jieba + sqlite-vec...")
     pp = DeductionPreprocessor(config.project_root, "test_session")
     await pp.preprocess(source)
     presult = pp.result

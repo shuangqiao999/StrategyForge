@@ -278,7 +278,7 @@ def main():
             logging.getLogger("strategy_forge").info("Backend starting (GUI mode, log=%s)", log_path)
 
         # P1 修复：先导入 api 模块再跑端口守卫——守卫检查与 uvicorn 绑定
-        # 之间存在竞态窗口；旧版守卫先行、随后才做重量级导入（kuzu/lancedb/
+        # 之间存在竞态窗口；旧版守卫先行、随后才做重量级导入（kuzu/sqlite_vec/
         # fastapi 全链，数秒级），窗口内第三方进程可抢占端口造成静默双绑定。
         # 预先导入（模块级缓存）把守卫与绑定之间的间隔缩到毫秒级。
         import strategy_forge.api  # noqa: F401

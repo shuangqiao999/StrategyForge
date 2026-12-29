@@ -1,7 +1,7 @@
 """Phase 2: GraphRAG — entity-driven extraction with hybrid retrieval.
 
 Supports two modes:
-  - With preprocessor: high-freq entities → LanceDB retrieval → targeted LLM extract
+  - With preprocessor: high-freq entities → vector-store retrieval → targeted LLM extract
   - Without preprocessor (fallback): semantic chunk → per-chunk LLM extract
 """
 from __future__ import annotations

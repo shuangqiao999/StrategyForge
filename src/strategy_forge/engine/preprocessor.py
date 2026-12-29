@@ -1,4 +1,4 @@
-"""Deduction Engine Preprocessor — semantic chunking + LanceDB indexing + hybrid retrieval.
+"""Deduction Engine Preprocessor — semantic chunking + sqlite-vec indexing + hybrid retrieval.
 
 Embedding calls use synchronous HTTP (requests); LLM entity discovery uses async.
 """
@@ -74,15 +74,12 @@ class DeductionPreprocessor:
         # 召回时按实体名定位的片段宽度（决策期每片段带回的字符数）。
         self._recall_snippet_chars = max(1, self._env_int("FORGE_RECALL_SNIPPET_CHARS", 600))
 
-        self._db: Any = None
-        self._table: Any = None
-        self._event_table: Any = None
+        self._db: Any = None          # VecStore（storage/vector_store.py）或 None（初始化失败降级）
+        self._table: str | None = None        # chunk 表名（vec0 虚拟表）
+        self._event_table: str | None = None  # 事件表名（会话私有）
         self._event_table_name: str = ""
         self._dim: int = 0
         self._result: PreprocessResult | None = None
-        # P1: 当前 chunk 表是否带叙事时序坐标列（旧表写入兼容开关——
-        # LanceDB 无 ALTER ADD COLUMN，旧表只能按旧 schema 写入）
-        self._table_has_coords: bool = False
 
         # 检索加速缓存：chunks 表 preprocess 后不可变 + agent 名/查询高度重复，
         # 故缓存"查询文本→向量"与"实体召回结果"，在优化器 M×N 并发共享同一
@@ -118,7 +115,7 @@ class DeductionPreprocessor:
         if api_key:
             self._http.headers["Authorization"] = f"Bearer {api_key}"
 
-        self._init_lancedb()
+        self._init_vecstore()
 
     def _resolve_embed_config(self) -> dict:
         """Resolve embedding config via the unified provider registry."""
@@ -134,84 +131,44 @@ class DeductionPreprocessor:
         if base:
             return base.rstrip("/") + "/embeddings"
         logger.warning("[Preprocessor] No embedding_api_base configured — "
-                       "LanceDB indexing will be skipped")
+                       "vector indexing will be skipped")
         return ""
 
     def _resolve_embed_model(self) -> str:
         return self._embed_config.get("model_name", "") or ""
 
-    def _init_lancedb(self) -> None:
-        import lancedb
+    def _init_vecstore(self) -> None:
+        """初始化 sqlite-vec 向量库（单文件，与会话库同属 SQLite 文件族）。
 
-        from strategy_forge.core.config import config
-        lance_dir = str(config.deduction_data_dir / "lancedb")
-        Path(lance_dir).mkdir(parents=True, exist_ok=True)
-        self._db = lancedb.connect(lance_dir)
-
-    def _create_or_open(self, name: str, schema: Any) -> Any:
-        """健壮地获取一张 LanceDB 表：存在则打开，不存在则创建。
-
-        防止重跑/上次崩溃残留导致 table_names() 未列出但 create(mode="create")
-        又报 'already exists' 的冲突：create 失败时回退 open；open 再失败则覆盖重建。
+        初始化失败（扩展加载失败/磁盘只读）不阻断进程：_db=None 时全部
+        检索路径按既有守卫降级为无原文召回，preprocess 显式标记降级。
         """
+        from strategy_forge.core.config import config
+        from strategy_forge.storage.vector_store import VecStore
+
+        db_path = Path(config.deduction_data_dir) / "vector_store.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         try:
-            if name in self._db.table_names():
-                return self._db.open_table(name)
+            self._db = VecStore(db_path)
         except Exception as e:
-            logger.debug("[Preprocessor] table_names/open probe failed for %s: %s", name, e)
-        try:
-            return self._db.create_table(name, schema=schema, mode="create")
-        except Exception as e:
-            logger.warning("[Preprocessor] create '%s' failed (%s); 尝试打开已存在表", name, e)
-            try:
-                return self._db.open_table(name)
-            except Exception as e2:
-                logger.warning("[Preprocessor] open '%s' 也失败 (%s)，覆盖重建", name, e2)
-                return self._db.create_table(name, schema=schema, mode="overwrite")
+            logger.error("[Preprocessor] 向量库初始化失败（sqlite-vec）: %s"
+                         "——本次会话无原文召回/事件记忆", e)
+            self._db = None
 
     def _ensure_table(self, dim: int) -> None:
-        if self._table is not None:
+        if self._table is not None or self._db is None:
             return
-        import pyarrow as pa
-        # P1: 叙事时序坐标列（chunk_index/source_pos/chapter_index/chapter_title）
-        # ——通用叙事时序元数据，摄入时写入，供溯源/审计查询。
-        # 旧表（无坐标列）经 _create_or_open 打开后 _table_has_coords=False，
-        # 写入回退旧 schema——LanceDB 无 ALTER ADD COLUMN，只能双 schema 兼容。
-        schema = pa.schema([
-            pa.field("id", pa.string()),
-            pa.field("vector", pa.list_(pa.float32(), dim)),
-            pa.field("content", pa.string()),
-            pa.field("session_id", pa.string()),
-            pa.field("chunk_index", pa.int64()),
-            pa.field("source_pos", pa.int64()),
-            pa.field("chapter_index", pa.int64()),
-            pa.field("chapter_title", pa.string()),
-        ])
-        self._table = self._create_or_open(self.table_name, schema)
-        try:
-            names = set(self._table.schema.names)
-        except Exception:
-            names = set()
-        self._table_has_coords = "chapter_index" in names
+        # P1 叙事时序坐标列（chunk_index/source_pos/chapter_index/chapter_title）
+        # 为固定 schema 的一部分——sqlite-vec 新表全列建表，无旧 schema 兼容分支
+        self._db.create_chunks_table(self.table_name, dim)
+        self._table = self.table_name
 
     def _ensure_event_table(self, dim: int) -> None:
-        if self._event_table is not None:
+        if self._event_table is not None or self._db is None:
             return
-        import pyarrow as pa
-        schema = pa.schema([
-            pa.field("event_id", pa.string()),
-            pa.field("vector", pa.list_(pa.float32(), dim)),
-            pa.field("content", pa.string()),
-            pa.field("agent_id", pa.string()),
-            pa.field("round_number", pa.int32()),
-            pa.field("session_id", pa.string()),
-            pa.field("priority", pa.float32()),
-            pa.field("event_type", pa.string()),
-            pa.field("visibility", pa.string()),
-            pa.field("participants", pa.string()),
-        ])
         self._event_table_name = f"deduction_events_{self.session_id}"
-        self._event_table = self._create_or_open(self._event_table_name, schema)
+        self._db.create_events_table(self._event_table_name, dim)
+        self._event_table = self._event_table_name
 
     # ── P2: 书籍资产模式（chunk 表挂载，不重建索引） ──
 
@@ -234,22 +191,15 @@ class DeductionPreprocessor:
         if self._db is None:
             return False
         try:
-            if table_name not in self._db.table_names():
+            if not self._db.table_exists(table_name):
                 return False
-            table = self._db.open_table(table_name)
         except Exception as e:
-            logger.warning("[Preprocessor] attach_chunk_table 失败 (%s): %s",
+            logger.warning("[Preprocessor] attach_chunk_table 探测失败 (%s): %s",
                            table_name, e)
             return False
-        self._table = table
-        # 向量维度（检索阈值/嵌入缓存依赖 _dim > 0）
-        try:
-            for f in table.schema:
-                if f.name == "vector":
-                    self._dim = int(f.type.list_size)
-                    break
-        except Exception:
-            pass
+        self._table = table_name
+        # 向量维度（检索阈值/嵌入缓存依赖 _dim > 0）：从 DDL 解析
+        self._dim = self._db.dim_of(table_name)
         # P2-1 修复：维度一致性校验——表由历史嵌入模型建成，当前模型维度不
         # 匹配时向量查询必败（被调用方裸 except 吞掉 → 召回静默归零无迹可查；
         # 维度恰相同而模型不同时更隐蔽：检索"正常"但内容无关）。不匹配时
@@ -266,22 +216,8 @@ class DeductionPreprocessor:
                     "事件记忆按当前模型维度新建。",
                     table_name, self._dim, cur_dim)
                 self._dim = cur_dim
-        try:
-            names = set(table.schema.names)
-        except Exception:
-            names = set()
-        self._table_has_coords = "chapter_index" in names
-        # FTS 索引存在性精确探测：仅当真有 FTS 索引才启用混合检索。
-        # （vector IVF 索引也在 list_indices 里，误判会让 hybrid 查询
-        # 抛异常→整实体召回静默归零，比纯向量更糟。）
-        self._fts_ready = False
-        try:
-            for ix in table.list_indices():
-                if str(getattr(ix, "index_type", "")).upper() == "FTS":
-                    self._fts_ready = True
-                    break
-        except Exception:
-            pass
+        # FTS 镜像存在性精确探测：仅当真有 FTS 镜像才启用混合检索
+        self._fts_ready = self._db.has_fts(table_name)
         # 事件表（会话私有）按需初始化——simulator/reporter 写入依赖它
         if self._dim > 0:
             try:
@@ -301,14 +237,14 @@ class DeductionPreprocessor:
     def rebuild_result_from_table(self) -> PreprocessResult:
         """从已挂载的 chunk 表重建 PreprocessResult（非书籍会话暂停/恢复）。
 
-        chunks 与叙事时序坐标可从 LanceDB 读回；实体频次/别名/覆盖度是
+        chunks 与叙事时序坐标可从向量库读回；实体频次/别名/覆盖度是
         纯内存数据（无持久化），重建后置空——注册中心/智能体工厂退化为
         精确名匹配模式（好过不挂载：原文召回、事件记忆、干预指令全部可用）。
         """
-        if self._table is None:
+        if self._table is None or self._db is None:
             raise RuntimeError("未挂载 chunk 表")
         from strategy_forge.core.chunker import ChunkResult
-        rows = self._table.to_arrow().to_pylist()
+        rows = self._db.all_rows(self._table)
         chunks: list[Any] = []
         for r in rows:
             content = str(r.get("content", "") or "")
@@ -338,9 +274,7 @@ class DeductionPreprocessor:
         if self._db is None:
             return
         try:
-            if name in self._db.table_names():
-                self._db.drop_table(name)
-                logger.info("[Preprocessor] Dropped table: %s", name)
+            self._db.drop_table(name)
         except Exception as e:
             logger.warning("[Preprocessor] Failed to drop %s: %s", name, e)
 
@@ -349,9 +283,9 @@ class DeductionPreprocessor:
         if self._db is None:
             return 0
         try:
-            if name not in self._db.table_names():
+            if not self._db.table_exists(name):
                 return 0
-            return int(self._db.open_table(name).count_rows())
+            return self._db.row_count(name)
         except Exception:
             return 0
 
@@ -445,7 +379,9 @@ class DeductionPreprocessor:
                 logger.warning("[Preprocessor] add_event_memory embed failed (#%d): %s", n, e)
             return
         try:
-            self._event_table.add([{
+            # 固定全列 schema（sqlite-vec 新表全列建表，无旧 schema 回退分支；
+            # 写入失败=维度不匹配/磁盘满，计数留痕见下方 except）
+            self._db.add_event_row(self._event_table, {
                 "event_id": str(uuid.uuid4()),
                 "vector": vec, "content": content,
                 "agent_id": agent_id, "round_number": round_number,
@@ -453,36 +389,17 @@ class DeductionPreprocessor:
                 "priority": priority, "event_type": event_type,
                 "visibility": visibility or "public",
                 "participants": participants or "",
-            }])
-        except Exception:
-            try:
-                # Fallback for tables without visibility/participants columns
-                self._event_table.add([{
-                    "event_id": str(uuid.uuid4()),
-                    "vector": vec, "content": content,
-                    "agent_id": agent_id, "round_number": round_number,
-                    "session_id": self.session_id,
-                    "priority": priority, "event_type": event_type,
-                }])
-            except Exception:
-                try:
-                    # Fallback for old tables without priority/event_type columns
-                    self._event_table.add([{
-                        "event_id": str(uuid.uuid4()),
-                        "vector": vec, "content": content,
-                        "agent_id": agent_id, "round_number": round_number,
-                        "session_id": self.session_id,
-                    }])
-                except Exception as e3:
-                    # P3-2 修复：三段写入全失败（维度不匹配/磁盘满/未知 schema
-                    # 变体）——旧版异常直接上抛、此处无日志，量化模式调用方仅
-                    # debug 级 → 事件记忆缺失近乎不可观测。计数 + 周期 warning。
-                    self.event_write_failures += 1
-                    n = self.event_write_failures
-                    if n <= 3 or n % 50 == 0:
-                        logger.warning(
-                            "[Preprocessor] add_event_memory 写入失败 (#%d): %s", n, e3)
-                    return
+            })
+        except Exception as e3:
+            # P3-2 修复：写入失败（维度不匹配/磁盘满）——旧版异常直接上抛、
+            # 此处无日志，量化模式调用方仅 debug 级 → 事件记忆缺失近乎不可
+            # 观测。计数 + 周期 warning。
+            self.event_write_failures += 1
+            n = self.event_write_failures
+            if n <= 3 or n % 50 == 0:
+                logger.warning(
+                    "[Preprocessor] add_event_memory 写入失败 (#%d): %s", n, e3)
+            return
         # 事件表已变更，标记 FTS 索引需在下次检索前重建（每轮至多一次）
         self._event_fts_dirty = True
 
@@ -503,23 +420,23 @@ class DeductionPreprocessor:
         槽位丢失锚点信息。现按 (-priority, -round_number) 排序、内容去重
         后返回至多 limit 条。
 
-        优先用 LanceDB 的 .where() 过滤下推（避免整表 to_arrow 扫描）；
-        不支持时回退全表扫描。
+        辅助列过滤直接下推 SQL（sqlite-vec 表即 SQLite 虚拟表，无
+        LanceDB 时代 where 不支持的回退扫描分支）。
         """
-        if self._event_table is None:
+        if self._event_table is None or self._db is None:
             return []
         where_clause = ("priority >= 0.9 OR "
                         "event_type IN ('user_intervention', 'immutable_goal')")
-        items: list[dict] = []
         try:
-            rows = self._event_table.search().where(where_clause).limit(100).to_list()
+            rows = self._db.scan_rows(self._event_table, where_clause, limit=100)
             items = [{
                 "content": r.get("content", ""),
                 "round_number": r.get("round_number", 0) or 0,
                 "priority": r.get("priority", 0.0) or 0.0,
             } for r in rows]
-        except Exception:
-            items = self._scan_directives()
+        except Exception as e:
+            logger.debug("[Preprocessor] retrieve_directives 扫描失败: %s", e)
+            items = []
         items.sort(key=lambda x: (-x["priority"], -x["round_number"]))
         out: list[dict] = []
         seen: set[str] = set()
@@ -533,43 +450,23 @@ class DeductionPreprocessor:
                 break
         return out
 
-    def _scan_directives(self) -> list[dict]:
-        """回退路径：全表扫描筛选干预/目标（兼容不支持 where 的环境）。"""
-        try:
-            raw = self._event_table.to_arrow().to_pydict()
-            has_priority = "priority" in raw
-            has_etype = "event_type" in raw
-            items = []
-            for i in range(len(raw["event_id"])):
-                p = raw.get("priority", [0])[i] if has_priority else 0
-                et = raw.get("event_type", [""])[i] if has_etype else ""
-                if p >= 0.9 or et in ("user_intervention", "immutable_goal"):
-                    items.append({
-                        "content": raw["content"][i],
-                        "round_number": raw["round_number"][i],
-                        "priority": p,
-                    })
-            return items
-        except Exception:
-            return []
-
     _EVENT_EXCLUDED_TYPES = frozenset({"immutable_goal", "user_intervention"})
 
     def _ensure_event_fts(self) -> None:
-        """按需为动态事件表建/重建 content 全文索引（混合检索用）。
+        """按需为动态事件表建/重建 jieba FTS5 镜像（混合检索用）。
 
         事件增量写入后置 _event_fts_dirty；此处每轮至多重建一次，控制开销。
-        原生 FTS（lancedb 0.33，无需 tantivy）；失败则保持纯向量检索。
+        失败则保持纯向量检索。
         """
-        if self._event_table is None:
+        if self._event_table is None or self._db is None:
             return
         if self._event_fts_ready and not self._event_fts_dirty:
             return
         try:
-            self._event_table.create_fts_index("content", replace=True)
+            self._db.build_fts(self._event_table)
             self._event_fts_ready = True
             self._event_fts_dirty = False
-            logger.debug("[Preprocessor] Rebuilt event FTS index (hybrid enabled)")
+            logger.debug("[Preprocessor] Rebuilt event FTS mirror (hybrid enabled)")
         except Exception as e:
             self._event_fts_ready = False
             logger.debug("[Preprocessor] event FTS skipped (vector-only): %s", e)
@@ -602,22 +499,20 @@ class DeductionPreprocessor:
             self._ensure_event_fts()
         hybrid = use_hybrid and self._event_fts_ready and bool(query_text)
         fetch_k = top_k * 3
-        where_clause = "event_type NOT IN ('immutable_goal', 'user_intervention')"
+        excl = tuple(self._EVENT_EXCLUDED_TYPES)
         try:
             if hybrid:
-                q = (self._event_table.search(query_type="hybrid")
-                     .vector(query_vec).text(query_text))
+                raw = self._db.hybrid_search(self._event_table, query_vec,
+                                             query_text, fetch_k, excl)
             else:
-                q = self._event_table.search(query_vec).metric("cosine")
-            with contextlib.suppress(Exception):
-                q = q.where(where_clause)
-            raw = q.limit(fetch_k).to_list()
+                raw = self._db.vector_search(self._event_table, query_vec,
+                                             fetch_k, excl)
         except Exception as e:
             # 混合检索若因索引/版本异常失败，兜底回退纯向量
             if hybrid:
                 try:
-                    raw = (self._event_table.search(query_vec).metric("cosine")
-                           .limit(fetch_k).to_list())
+                    raw = self._db.vector_search(self._event_table, query_vec,
+                                                 fetch_k, excl)
                     hybrid = False
                 except Exception as e2:
                     self._note_retrieval_failure(
@@ -676,8 +571,7 @@ class DeductionPreprocessor:
             self._note_retrieval_failure(f"retrieve_for_entity 嵌入('{entity_name}')", e)
             return []
         try:
-            raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
-                                                top_k * 3)
+            raw = self._hybrid_or_vector_search(query_vec, entity_name, top_k * 3)
         except Exception as e:
             self._note_retrieval_failure(f"retrieve_for_entity 搜索('{entity_name}')", e)
             return []
@@ -705,12 +599,15 @@ class DeductionPreprocessor:
         start = max(0, idx - width // 3)
         return content[start:start + width]
 
-    def _hybrid_or_vector_search(self, table, query_vec, query_text, fetch_k):
-        if self._fts_ready and query_text:
-            return (table.search(query_type="hybrid")
-                    .vector(query_vec).text(query_text)
-                    .limit(fetch_k).to_list())
-        return table.search(query_vec).metric("cosine").limit(fetch_k).to_list()
+    def _hybrid_or_vector_search(self, query_vec, query_text, fetch_k):
+        if self._fts_ready and query_text and self._db is not None:
+            try:
+                return self._db.hybrid_search(self._table, query_vec,
+                                              query_text, fetch_k)
+            except Exception as e:
+                # 混合路异常 → 纯向量兜底（与事件检索同策略）
+                logger.debug("[Preprocessor] chunk hybrid 检索失败，回退纯向量: %s", e)
+        return self._db.vector_search(self._table, query_vec, fetch_k)
 
     # ── Main preprocessing pipeline ──
 
@@ -771,12 +668,12 @@ class DeductionPreprocessor:
         logger.info("[Preprocessor] Entities (jieba): %d total, %d high-freq, %d low-freq",
                     len(all_entities), len(high_freq), len(low_freq))
 
-        # 3. LanceDB vector indexing
+        # 3. sqlite-vec 向量索引
         dim = self._auto_detect_dim()
         self._dim = dim
         if dim <= 0:
             logger.error("[Preprocessor] 维度探测失败（嵌入服务不可用或未配置），"
-                         "跳过 LanceDB 索引——本次预处理无原文召回")
+                         "跳过向量索引——本次预处理无原文召回")
             self._result = PreprocessResult(
                 session_id=self.session_id, chunks=list(chunks),
                 high_freq_entities=high_freq, low_freq_entities=low_freq,
@@ -790,12 +687,25 @@ class DeductionPreprocessor:
                 index_degraded="维度探测失败（嵌入服务不可用或未配置）")
             return self._result
 
-        # P0 修复：重跑幂等——旧版 _table.add() 是追加式：阶段 2 重跑
-        # （失败重试 / 早期取消后恢复重跑）时 chunk 向量翻倍、挤占 top_k×3
-        # 检索预算（去重后有效召回缩水），事件表残留还会把上一轮次的事件
-        # 记忆混入新一轮动态召回。会话表私有（deduction_*_<sid>）先清后建；
-        # 书籍共享表（book_chunks_<bid>）不在清理范围（book_ingest 自带
-        # 续传保护，先 drop_table 再 preprocess）。
+        # P0 修复：重跑幂等——旧版追加式写入在阶段 2 重跑（失败重试 / 早期
+        # 取消后恢复重跑）时 chunk 向量翻倍、挤占 top_k×3 检索预算（去重后
+        # 有效召回缩水），事件表残留还会把上一轮次的事件记忆混入新一轮动态
+        # 召回。会话表私有（deduction_*_<sid>）先清后建；书籍共享表
+        # （book_chunks_<bid>）不在清理范围（book_ingest 自带续传保护，
+        # 先 drop_table 再 preprocess）。
+        if self._db is None:
+            # 向量库初始化失败（_init_vecstore 已 ERROR 留痕）——显式降级，
+            # 不白烧嵌入 token
+            logger.error("[Preprocessor] 向量库不可用，本次预处理无原文召回")
+            self._result = PreprocessResult(
+                session_id=self.session_id, chunks=list(chunks),
+                high_freq_entities=high_freq, low_freq_entities=low_freq,
+                entity_aliases=all_entities,
+                total_chunks=len(chunks), total_entities=len(all_entities),
+                entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
+                chapters=chapters_json,
+                index_degraded="向量库初始化失败（sqlite-vec）")
+            return self._result
         self.drop_tables()
         self._table = None
         self._event_table = None
@@ -821,30 +731,31 @@ class DeductionPreprocessor:
                 index_degraded=f"批量嵌入失败: {str(e)[:200]}")
             return self._result
 
-        # P1: 行携带叙事时序坐标（旧表无坐标列时回退旧 schema 写入）
+        # P1: 行携带叙事时序坐标（固定 schema 全列写入——sqlite-vec 新表
+        # 全列建表，无 LanceDB 时代的旧 schema 回退分支）
         rows = [{"id": chunk_ids[i], "vector": vecs[i],
-                 "content": chunks[i].content, "session_id": self.session_id}
+                 "content": chunks[i].content, "session_id": self.session_id,
+                 "chunk_index": i,
+                 "source_pos": int(getattr(chunks[i], "source_pos", 0) or 0),
+                 # P3-1 修复：0 是 falsy——旧版 `or -1` 把序言/第零回块（前导
+                 # 合成章 chapter_index=0）写成 -1，章节归属丢失（与同文件
+                 # rebuild_result_from_table 的 is not None 判断口径对齐）。
+                 "chapter_index": int(getattr(chunks[i], "chapter_index", -1))
+                 if getattr(chunks[i], "chapter_index", -1) is not None else -1,
+                 "chapter_title": str(getattr(chunks[i], "source_title", "") or "")}
                 for i in range(len(chunks))]
-        if self._table_has_coords:
-            for i, r in enumerate(rows):
-                r["chunk_index"] = i
-                r["source_pos"] = int(getattr(chunks[i], "source_pos", 0) or 0)
-                # P3-1 修复：0 是 falsy——旧版 `or -1` 把序言/第零回块（前导
-                # 合成章 chapter_index=0）写成 -1，章节归属丢失（与同文件
-                # rebuild_result_from_table 的 is not None 判断口径对齐）。
-                _ci = getattr(chunks[i], "chapter_index", -1)
-                r["chapter_index"] = int(_ci) if _ci is not None else -1
-                r["chapter_title"] = str(getattr(chunks[i], "source_title", "") or "")
-        self._table.add(rows)
-        self._maybe_create_vector_index(self._table, len(rows))
-        # 为静态切片建全文索引，启用混合检索(向量+BM25)；events 表增量追加，不建 FTS。
+        if self._db is not None:
+            self._db.add_chunk_rows(self.table_name, rows)
+        # 为静态切片建 jieba FTS 镜像，启用混合检索(向量+BM25)；events 表
+        # 增量追加，检索前按需重建。
         try:
-            self._table.create_fts_index("content", replace=True)
+            if self._db is not None:
+                self._db.build_fts(self.table_name)
             self._fts_ready = True
-            logger.info("[Preprocessor] Created FTS index on chunks.content (hybrid search enabled)")
+            logger.info("[Preprocessor] Built FTS mirror on chunks.content (hybrid search enabled)")
         except Exception as e:
-            logger.debug("[Preprocessor] FTS index skipped (fallback to vector-only): %s", e)
-        logger.info("[Preprocessor] LanceDB indexed %d chunks (dim=%d)", len(rows), dim)
+            logger.debug("[Preprocessor] FTS mirror skipped (fallback to vector-only): %s", e)
+        logger.info("[Preprocessor] sqlite-vec indexed %d chunks (dim=%d)", len(rows), dim)
 
         self._result = PreprocessResult(
             session_id=self.session_id, chunks=list(chunks),
@@ -855,18 +766,6 @@ class DeductionPreprocessor:
             chapters=chapters_json)
         return self._result
 
-    @staticmethod
-    def _maybe_create_vector_index(table: Any, n_rows: int) -> None:
-        """数据量足够大时为向量列建 IVF 索引以加速检索；
-        小数据集 (< 256 行) LanceDB 暴力 KNN 更快且 IVF 训练样本不足，跳过。"""
-        if n_rows < 256:
-            return
-        try:
-            table.create_index(metric="cosine", vector_column_name="vector")
-            logger.info("[Preprocessor] Created LanceDB vector index (rows=%d)", n_rows)
-        except Exception as e:
-            logger.debug("[Preprocessor] Vector index skipped: %s", e)
-
     def set_progress_callback(self, cb: Any) -> None:
         """Set callback for long-running phases. Called as cb(current, total)."""
         self._progress_cb = cb
@@ -874,15 +773,19 @@ class DeductionPreprocessor:
     def close(self) -> None:
         self._http.close()
         self._table = None
-        self._db = None
+        self._event_table = None
+        if self._db is not None:
+            with contextlib.suppress(Exception):  # pragma: no cover
+                self._db.close()
+            self._db = None
 
     def drop_tables(self) -> None:
-        """物理删除当前会话的 LanceDB 表，回收磁盘空间。"""
+        """物理删除当前会话的向量表（含 FTS 镜像），回收磁盘空间。"""
         if self._db is None:
             return
         patterns = (f"deduction_chunks_{self.session_id}", f"deduction_events_{self.session_id}")
-        for name in self._db.table_names():
-            if name in patterns:
+        for name in patterns:
+            if self._db.table_exists(name):
                 try:
                     self._db.drop_table(name)
                     logger.info("[Preprocessor] Dropped table: %s", name)

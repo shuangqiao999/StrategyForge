@@ -215,13 +215,13 @@ class DeductionEngine:
         # Always remove from per-session cache
         self._graph_cache.pop(session_id, None)
         self.session_store.delete(session_id)
-        # 清理 LanceDB 向量表 (物理回收磁盘空间)
+        # 清理向量库表 (物理回收磁盘空间)
         try:
             from .preprocessor import DeductionPreprocessor
             pp = DeductionPreprocessor(self._data_dir.parent.parent, session_id)
             pp.drop_tables()
         except Exception as e:
-            logger.warning("[Engine] Failed to clean LanceDB for %s: %s", session_id, e)
+            logger.warning("[Engine] Failed to clean vector store for %s: %s", session_id, e)
         # 清理 Kuzu 物理文件夹
         import shutil
         kuzu_path = self._data_dir / "graphs" / session_id

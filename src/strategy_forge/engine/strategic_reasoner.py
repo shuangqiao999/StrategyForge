@@ -1,7 +1,7 @@
 """Strategic Reasoner — multi-candidate generation + heuristic scoring + trust matrix.
 
 Provides deep strategic reasoning for simulation agents, replacing inline prompt assembly.
-Supports user intervention awareness via LanceDB priority events.
+Supports user intervention awareness via vector-store priority events.
 """
 from __future__ import annotations
 

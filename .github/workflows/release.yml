@@ -79,7 +79,7 @@ jobs:
           echo "=========================================="
           echo " 版本: $RELEASE_TAG"
           echo " Python: 3.11"
-          echo " 依赖: kuzu, lancedb, numba, scipy, numpy"
+          echo " 依赖: kuzu, sqlite-vec, numba, scipy, numpy"
           echo " 输出: StrategyForge_Setup.exe (NSIS)"
           echo "=========================================="
 

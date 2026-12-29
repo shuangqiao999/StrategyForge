@@ -47,7 +47,7 @@ StrategyForge 是一款本地优先的多智能体战略推演工具。以一段
         ┌──────────────────┼──────────────────┐
         │                  │                  │
    ┌────▼────┐      ┌──────▼──────┐    ┌─────▼─────┐
-   │  Kuzu   │      │  LanceDB    │    │  SQLite   │
+   │  Kuzu   │      │ sqlite-vec  │    │  SQLite   │
    │ 图谱存储 │      │ 语义记忆     │    │ 会话存储   │
    └─────────┘      └─────────────┘    └───────────┘
 
@@ -129,7 +129,7 @@ Kuzu 图谱  ──→  build_registry(graph, ontology, domain)
 ```
 Phase 1: 本体生成    → LLM 提取实体/关系类型定义（SHA256 缓存）
 Phase 1.5: 量化      → 领域检测 / 规则包加载 / 种子指标 LLM 提取
-Phase 2: GraphRAG    → jieba 分词 + 语义分块 + LanceDB 索引 + sorter(别名/层级)
+Phase 2: GraphRAG    → jieba 分词 + 语义分块 + sqlite-vec 索引 + sorter(别名/层级)
 Phase 2.5: EntityRegistry → LLM 三层分类（L1归一化/L2 tier判定/L3交叉裁决）+ 无 LLM 规则兜底
 Phase 3: 智能体工厂   → 从注册表读取 KEPT 实体 → LLM 生成 persona
 Phase 4: 并行模拟    → 每轮：FSM 分流 → 并发 LLM → resolve_round → ODE+Physics
@@ -141,7 +141,7 @@ Phase 5: 报告生成    → 量化和叙事双模式，弧线事件采样 + 因
 
 1. 语义分块：TextChunker 递归分层分割源文本
 2. 实体发现：纯 jieba 分词（无 LLM），确定性输出
-3. LanceDB 索引：批量向量嵌入 + FTS 全文索引
+3. sqlite-vec 索引：批量向量嵌入 + jieba 分词 FTS 镜像（混合检索）
 4. 图谱提取：全量 chunk-pass（无 entity-driven），温度 0
 5. Sorter：只输出别名和层级关系（不再参与分类决策）
 
@@ -317,7 +317,7 @@ Relationship Tables:
   CAUSED  (Event → Entity)    metric, amount       ← 确定性因果归因
 ```
 
-### LanceDB 语义记忆
+### sqlite-vec 语义记忆
 
 | 表 | 用途 | 检索方式 |
 |----|------|---------|

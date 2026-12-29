@@ -2704,7 +2704,7 @@ export default function App() {
                 <input style={inp} type="number" min={1} max={30} value={cfgRetrieveTopK} onChange={e => setCfgRetrieveTopK(Math.max(1, Number(e.target.value) || 1))} />
                 <label style={lbl}>相似度阈值: {cfgSimilarity.toFixed(2)} <span style={{ color: "#64748b" }}>— 检索匹配最低相似度</span></label>
                 <input type="range" min={0} max={1} step={0.05} value={cfgSimilarity} onChange={e => setCfgSimilarity(parseFloat(e.target.value))} style={{ width: "100%" }} />
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#64748b" }}>— LanceDB 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
+                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#64748b" }}>— sqlite-vec 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>深度思考 <span style={{ color: "#64748b" }}>— 推理模型决策前是否深思；关闭可大幅加速大规模推演（实体抽取/分类恒为快速模式）</span><Toggle checked={cfgDeepThinking} onChange={setCfgDeepThinking} /></label>
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>关系增强 <span style={{ color: "#64748b" }}>— Kuzu 邻居增强检索</span><Toggle checked={cfgRecallBoost} onChange={setCfgRecallBoost} /></label>
                 <label style={lbl}>分块大小: {cfgChunkSize} <span style={{ color: "#64748b" }}>— 语义分块上限（影响嵌入精度，默认1000）</span></label>

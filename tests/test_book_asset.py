@@ -1,5 +1,5 @@
 """P2 书籍持久资产测试：BookStore / 内容哈希寻址 / 块级检查点 /
-LanceDB chunk 表挂载 / 图谱物化 / 书籍模式阶段 / 断点续传抽取。
+sqlite-vec chunk 表挂载 / 图谱物化 / 书籍模式阶段 / 断点续传抽取。
 
 书籍持久资产二期（P2）：长书摄入一次成为持久资产，会话轻量引用 book_id。
 """
@@ -141,47 +141,38 @@ def test_session_store_migration_adds_book_id(tmp_path):
     store.close()
 
 
-# ── LanceDB chunk 表挂载（书籍模式检索层） ──
+# ── sqlite-vec chunk 表挂载（书籍模式检索层） ──
 
-def _make_book_chunk_table(lance_dir, table_name="book_chunks_b1", dim=4):
-    import lancedb
-    import pyarrow as pa
-    schema = pa.schema([
-        pa.field("id", pa.string()),
-        pa.field("vector", pa.list_(pa.float32(), dim)),
-        pa.field("content", pa.string()),
-        pa.field("session_id", pa.string()),
-        pa.field("chunk_index", pa.int64()),
-        pa.field("source_pos", pa.int64()),
-        pa.field("chapter_index", pa.int64()),
-        pa.field("chapter_title", pa.string()),
-    ])
-    db = lancedb.connect(str(lance_dir))
-    tbl = db.create_table(table_name, schema=schema)
-    tbl.add([{
+def _make_book_chunk_table(db_path, table_name="book_chunks_b1", dim=4):
+    from strategy_forge.storage.vector_store import VecStore
+    store = VecStore(db_path)
+    store.create_chunks_table(table_name, dim=dim)
+    store.add_chunk_rows(table_name, [{
         "id": "c1", "vector": [0.1] * dim, "content": "宋江私放晁盖",
         "session_id": "b1", "chunk_index": 0, "source_pos": 0,
         "chapter_index": 0, "chapter_title": "第十八回",
     }])
-    return db
+    store.close()
 
 
 def test_attach_chunk_table(monkeypatch, tmp_path):
     from strategy_forge.core.config import config
     from strategy_forge.engine.preprocessor import DeductionPreprocessor
 
-    lance_dir = tmp_path / "lancedb"
-    _make_book_chunk_table(lance_dir)
+    db_path = tmp_path / "vector_store.db"
+    _make_book_chunk_table(db_path)
     monkeypatch.setattr(config, "deduction_data_dir", tmp_path)
 
     pp = DeductionPreprocessor(tmp_path, "s1")
+    # 隔离 live 嵌入服务：_auto_detect_dim=0（服务不可用路径）——否则
+    # 开发机 LM Studio 在跑时会触发维度不匹配分支（表 dim=4 ≠ 当前 1024）
+    monkeypatch.setattr(pp, "_auto_detect_dim", lambda: 0)
     try:
         assert pp.attach_chunk_table("book_chunks_b1") is True
-        assert pp._table is not None
+        assert pp._table == "book_chunks_b1"
         assert pp._dim == 4
-        assert pp._table_has_coords is True
         # 事件表按需初始化（会话私有，写入不污染书籍资产）
-        assert "deduction_events_s1" in pp._db.table_names()
+        assert pp._db.table_exists("deduction_events_s1")
         # 不存在的表 → False（调用方降级）
         assert pp.attach_chunk_table("book_chunks_nope") is False
     finally:

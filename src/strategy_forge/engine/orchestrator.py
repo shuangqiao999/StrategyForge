@@ -484,7 +484,7 @@ class DeductionOrchestrator:
                           f"⚠ 规则包恢复失败（{e}），本次恢复降级为叙事模式，"
                           f"已推轮次的量化指标将不再延续")
 
-        # 3. 恢复预处理器 (打开已有 LanceDB 表)
+        # 3. 恢复预处理器 (挂载已有向量表)
         from strategy_forge.core.config import config as forge_config
 
         from .preprocessor import DeductionPreprocessor
@@ -492,7 +492,7 @@ class DeductionOrchestrator:
             workspace_root=forge_config.project_root,
             session_id=self.session.id,
         )
-        # P0 修复：非书籍会话恢复也必须挂载已有 LanceDB 表——旧版只构造
+        # P0 修复：非书籍会话恢复也必须挂载已有向量表——旧版只构造
         # DeductionPreprocessor 不挂载：_table/_event_table/_result 全为 None，
         # 恢复后原文召回恒空、事件记忆写入被静默丢弃、干预指令不可读不可写
         # （下方书籍分支有 attach_chunk_table，此处是漏配对修复）。
@@ -746,8 +746,8 @@ class DeductionOrchestrator:
         self._check_cancel()
         self._log("graph", "阶段2: GraphRAG 知识图谱构建开始")
 
-        # 预处理: 语义分块 + 实体提取 + LanceDB 索引
-        self._log("graph", "  预处理: 语义分块 + 实体提取 + LanceDB 索引")
+        # 预处理: 语义分块 + 实体提取 + 向量索引
+        self._log("graph", "  预处理: 语义分块 + 实体提取 + 向量索引")
         from strategy_forge.core.config import config
 
         from .preprocessor import DeductionPreprocessor
@@ -1049,7 +1049,7 @@ class DeductionOrchestrator:
         self._agents = agents
         self._pre_goals = pre_goals
 
-        # 将预目标写入 LanceDB 动态事件表 (immutable_goal, priority=0.9)
+        # 将预目标写入向量库动态事件表 (immutable_goal, priority=0.9)
         # 确保长期推演中智能体"不忘初心"
         pp = getattr(self, "_preprocessor", None)
         if pp and pre_goals:
@@ -1061,9 +1061,9 @@ class DeductionOrchestrator:
                         priority=0.9,
                     )
                 except Exception:
-                    logger.warning("[Orchestrator] 不可变目标注入 LanceDB 失败")
+                    logger.warning("[Orchestrator] 不可变目标注入向量库失败")
                     pass
-            self._log("agents", f"已注入 {len(pre_goals)} 个不可变目标到 LanceDB")
+            self._log("agents", f"已注入 {len(pre_goals)} 个不可变目标到向量库")
 
         self._log("agents", f"智能体工厂完成: {len(agents)} 个智能体生成")
         self.store.update(self.session.id, agent_count=len(agents),

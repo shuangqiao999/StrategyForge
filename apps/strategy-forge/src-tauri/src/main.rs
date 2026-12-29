@@ -329,7 +329,7 @@ fn launch_backend() {
             let mut cmd = Command::new(path);
             cmd.arg("serve");
             // 固定后端工作目录与数据目录到后端 exe 同级，避免 cwd 漂移
-            // 导致 forge_config.json 与 Kuzu/LanceDB 数据分散到不同位置。
+            // 导致 forge_config.json 与 Kuzu/sqlite-vec 数据分散到不同位置。
             if let Some(backend_dir) = path.parent() {
                 cmd.current_dir(backend_dir);
                 // 运行期数据：%LOCALAPPDATA%\StrategyForge\data（卸载不丢、无 UAC 虚拟化）

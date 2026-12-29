@@ -17,47 +17,26 @@ import pytest
 # 1. preprocessor：retrieve_directives 多条检索（缺口 3b）
 # ══════════════════════════════════════════════════════════════════════════
 
-class _FakeEventTable:
-    """LanceDB 事件表桩：rows 为 to_list() 形态；where 可模拟不支持。"""
+def _mk_event_store(rows):
+    """真实 sqlite-vec 事件表（内存库）：rows 为 (content, priority, round, etype)。"""
+    from strategy_forge.storage.vector_store import VecStore
 
-    def __init__(self, rows, where_supported: bool = True):
-        self._rows = rows
-        self._where_supported = where_supported
-
-    def search(self):
-        outer = self
-
-        class _Search:
-            def where(self, _clause):
-                if not outer._where_supported:
-                    raise RuntimeError("where pushdown unsupported")
-                return self
-
-            def limit(self, _n):
-                return self
-
-            def to_list(self):
-                return outer._rows
-        return _Search()
-
-    def to_arrow(self):
-        outer = self
-
-        class _Arrow:
-            def to_pydict(self):
-                return {
-                    "event_id": [str(i) for i in range(len(outer._rows))],
-                    "content": [r.get("content", "") for r in outer._rows],
-                    "round_number": [r.get("round_number", 0) for r in outer._rows],
-                    "priority": [r.get("priority", 0.0) for r in outer._rows],
-                    "event_type": [r.get("event_type", "") for r in outer._rows],
-                }
-        return _Arrow()
+    store = VecStore(":memory:")
+    store.create_events_table("deduction_events_t1", dim=8)
+    for i, (content, prio, rnd, etype) in enumerate(rows):
+        store.add_event_row("deduction_events_t1", {
+            "event_id": f"e{i}", "vector": [1.0] + [0.0] * 7,
+            "content": content, "agent_id": "", "round_number": rnd,
+            "session_id": "t1", "priority": prio, "event_type": etype,
+            "visibility": "public", "participants": "",
+        })
+    return store
 
 
-def _mk_preprocessor(table):
+def _mk_preprocessor(store, table="deduction_events_t1"):
     from strategy_forge.engine.preprocessor import DeductionPreprocessor
     pp = object.__new__(DeductionPreprocessor)
+    pp._db = store
     pp._event_table = table
     return pp
 
@@ -65,16 +44,12 @@ def _mk_preprocessor(table):
 def test_retrieve_directives_multi_dedup_and_sort():
     """多条高优先级指令按 (-priority, -round) 排序、内容去重、截断到 limit。"""
     rows = [
-        {"content": "【导演提示·第3轮】尚无法判定", "priority": 0.95,
-         "round_number": 3, "event_type": "user_intervention"},
-        {"content": "全局前提：夺位篇已经开启", "priority": 0.95,
-         "round_number": 0, "event_type": "immutable_goal"},
-        {"content": "推演前目标：建立稳定贸易网络", "priority": 0.9,
-         "round_number": 0, "event_type": "immutable_goal"},
-        {"content": "【导演提示·第3轮】尚无法判定", "priority": 0.95,
-         "round_number": 3, "event_type": "user_intervention"},  # 重复内容
+        ("【导演提示·第3轮】尚无法判定", 0.95, 3, "user_intervention"),
+        ("全局前提：夺位篇已经开启", 0.95, 0, "immutable_goal"),
+        ("推演前目标：建立稳定贸易网络", 0.9, 0, "immutable_goal"),
+        ("【导演提示·第3轮】尚无法判定", 0.95, 3, "user_intervention"),  # 重复内容
     ]
-    pp = _mk_preprocessor(_FakeEventTable(rows))
+    pp = _mk_preprocessor(_mk_event_store(rows))
     ds = pp.retrieve_directives(limit=3)
     assert len(ds) == 3, f"重复内容应被去重: {ds}"
     # 同优先级按轮次倒序（导演提示 round=3 在前提 round=0 之前）
@@ -85,17 +60,14 @@ def test_retrieve_directives_multi_dedup_and_sort():
     assert len(pp.retrieve_directives(limit=2)) == 2
 
 
-def test_retrieve_directives_scan_fallback_filters_low_priority():
-    """where 不可用时回退全表扫描：低优先级普通事件被过滤，指令保留。"""
+def test_retrieve_directives_sql_filter_excludes_low_priority():
+    """辅助列过滤下推 SQL：低优先级普通事件被过滤，指令保留。"""
     rows = [
-        {"content": "推演前目标：稳定粮价", "priority": 0.9,
-         "round_number": 0, "event_type": "immutable_goal"},
-        {"content": "普通推演事件", "priority": 0.3,
-         "round_number": 1, "event_type": "simulation"},
-        {"content": "用户干预：注意侧翼", "priority": 0.0,
-         "round_number": 2, "event_type": "user_intervention"},
+        ("推演前目标：稳定粮价", 0.9, 0, "immutable_goal"),
+        ("普通推演事件", 0.3, 1, "simulation"),
+        ("用户干预：注意侧翼", 0.0, 2, "user_intervention"),
     ]
-    pp = _mk_preprocessor(_FakeEventTable(rows, where_supported=False))
+    pp = _mk_preprocessor(_mk_event_store(rows))
     ds = pp.retrieve_directives(limit=3)
     contents = [d["content"] for d in ds]
     assert "普通推演事件" not in contents, "低优先级普通事件不得进入指令槽"
@@ -106,20 +78,18 @@ def test_retrieve_directives_scan_fallback_filters_low_priority():
 def test_retrieve_latest_intervention_compat_and_empty():
     """兼容接口：单条检索返回优先级最高者；空表/无表返回 None/[]。"""
     rows = [
-        {"content": "目标A", "priority": 0.9, "round_number": 0,
-         "event_type": "immutable_goal"},
-        {"content": "假设B", "priority": 0.95, "round_number": 0,
-         "event_type": "immutable_goal"},
+        ("目标A", 0.9, 0, "immutable_goal"),
+        ("假设B", 0.95, 0, "immutable_goal"),
     ]
-    pp = _mk_preprocessor(_FakeEventTable(rows))
+    pp = _mk_preprocessor(_mk_event_store(rows))
     top = pp.retrieve_latest_intervention()
     assert top is not None and top["content"] == "假设B"
 
-    empty = _mk_preprocessor(_FakeEventTable([]))
+    empty = _mk_preprocessor(_mk_event_store([]))
     assert empty.retrieve_latest_intervention() is None
     assert empty.retrieve_directives() == []
 
-    no_table = _mk_preprocessor(None)
+    no_table = _mk_preprocessor(None, table=None)
     assert no_table.retrieve_latest_intervention() is None
     assert no_table.retrieve_directives() == []
 

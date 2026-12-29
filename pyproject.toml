@@ -16,11 +16,13 @@ classifiers = [
 
 dependencies = [
     "kuzu>=0.11.0",
-    "lancedb>=0.33.0",
+    # 向量检索：sqlite-vec（vec0 虚拟表扩展，暴力精确 KNN）+ FTS5 混合检索。
+    # 替换 lancedb+pyarrow（数十 MB 重量级依赖）——万级向量规模 ANN 用不上，
+    # 单文件 SQLite 归一存储/事务/清理故事（见 storage/vector_store.py）。
+    "sqlite-vec>=0.1.6",
     "jieba>=0.42.1",
     "httpx>=0.27.0",
     "requests>=2.31.0",
-    "pyarrow>=14.0.0",
     "pydantic>=2.0",
     "fastapi>=0.104.0",
     # FastAPI Form/UploadFile 路由（/upload、/book/upload 等）运行期必需。
