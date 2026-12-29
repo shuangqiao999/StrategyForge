@@ -413,6 +413,45 @@ def _ensure_min_events(sampled: list[str], source: list[str], min_n: int = 5) ->
     return list(dict.fromkeys(sampled + fallback))
 
 
+def _build_verdict_text(verdict: dict | None, simulation_mode: str = "game") -> str:
+    """构建注入报告 prompt 的客观裁决文本（E6 裁决注入 + 阶段 3 模式分叉）。
+
+    game 模式：裁决是胜负事实的唯一权威，附硬性一致规则（E6 原行为）。
+    forecast 模式（描述性/预测型问题，goal_utils.is_descriptive_goal 判定）：
+    裁决降级为量化参照——报告重心必须是回答核心问题（局势如何演变），
+    不得写成胜负裁决书；达标/淘汰状态的引用仍须与裁决一致。
+    纯函数，可单测（generate_report 内联构建的同逻辑提取）。
+    """
+    if verdict is None:
+        return ("（本次报告未注入客观裁决；胜负表述须严格依据态势数据，"
+                "不得虚构达标/胜出结论）")
+    vlines: list[str] = []
+    if simulation_mode == "forecast":
+        vlines.append(
+            "**模式提示**：本次推演是局势预测型问题——核心问题是局势如何演变，"
+            "而非谁胜出。以下客观裁决仅作量化参照：报告的正文与结论必须聚焦回答"
+            "核心问题（局势的演变脉络、关键驱动力、当前临界点、可能走向），"
+            "不得把报告写成胜负裁决书。")
+    vlines.append(f"- {verdict.get('summary', '')}")
+    for e in verdict.get("entities", []):
+        if e.get("success"):
+            mark = "✔ 达标"
+        elif not e.get("alive"):
+            mark = "✘ 已淘汰"
+        else:
+            mark = "✘ 未达标"
+        vlines.append(f"  - {e.get('name', '?')}: {mark}"
+                      f"（win_score={e.get('win_score', 0):.2f}, cost={e.get('cost', 0):.2f}）")
+    if simulation_mode == "forecast":
+        vlines.append("**一致性规则**：正文引用达标/淘汰状态时须与上述裁决一致，"
+                      "但表述重心是局势演变与驱动因素，而非胜负归属。")
+    else:
+        vlines.append("**硬性规则**：narrative 与 conclusion 的胜负表述必须与上述裁决一致——"
+                      "裁决显示无实体达标时，严禁出现\"某方胜出/ victory 已定/达成最终目标\"等结论，"
+                      "只能写\"相对优势与决定最终胜负的临界变量\"；裁决显示达标方时，不得将其写成败方。")
+    return "\n".join(vlines)
+
+
 def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[str, Any] | None:
     """修复（E6）：用规则包结构化胜利条件对终局状态做客观裁决。
 
@@ -635,6 +674,7 @@ async def generate_report(
     entity_registry: Any = None,
     verdict: dict[str, Any] | None = None,
     rule_engine: Any = None,
+    simulation_mode: str = "game",
 ) -> DeductionReport:
     from strategy_forge.core.config import config
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
@@ -917,22 +957,9 @@ async def generate_report(
         numbered = [f"[事件{i+1}] {e}" for i, e in enumerate(arc_events)]
         # 修复（E6）：客观裁决注入——胜负事实以规则引擎确定性判定为唯一权威，
         # 叙事结论不得与之矛盾（杜绝"报告称A胜出、阈值判定A未达标"的无机制冲突）
-        verdict_text = "（本次报告未注入客观裁决；胜负表述须严格依据态势数据，不得虚构达标/胜出结论）"
-        if verdict:
-            vlines = [f"- {verdict.get('summary', '')}"]
-            for e in verdict.get("entities", []):
-                if e.get("success"):
-                    mark = "✔ 达标"
-                elif not e.get("alive"):
-                    mark = "✘ 已淘汰"
-                else:
-                    mark = "✘ 未达标"
-                vlines.append(f"  - {e.get('name', '?')}: {mark}"
-                              f"（win_score={e.get('win_score', 0):.2f}, cost={e.get('cost', 0):.2f}）")
-            vlines.append("**硬性规则**：narrative 与 conclusion 的胜负表述必须与上述裁决一致——"
-                          "裁决显示无实体达标时，严禁出现\"某方胜出/ victory 已定/达成最终目标\"等结论，"
-                          "只能写\"相对优势与决定最终胜负的临界变量\"；裁决显示达标方时，不得将其写成败方。")
-            verdict_text = "\n".join(vlines)
+        # 阶段 3：forecast 模式（描述性问题）下裁决降级为量化参照，
+        # 报告重心转回核心问题本身（_build_verdict_text 纯函数承载分叉）。
+        verdict_text = _build_verdict_text(verdict, simulation_mode)
         prompt_str = Template(_REPORT_PROMPT).substitute(
             title=session.title or "推演会话",
             domain=domain_text,

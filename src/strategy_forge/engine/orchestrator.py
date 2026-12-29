@@ -1413,6 +1413,14 @@ class DeductionOrchestrator:
                 verdict = compute_objective_verdict(self._rule_engine, self._states)
             except Exception as e:
                 logger.debug("[Orchestrator] 客观裁决计算失败(忽略): %s", e)
+        # ── 架构改造·阶段 3：模拟模式分叉 ──
+        # 描述性/预测型问题（"6个月后的世界局势"）走 forecast 模式：报告
+        # 裁决注入降级为量化参照，报告重心回到回答核心问题；竞争型问题
+        # （"谁胜出"）维持 game 模式胜负框架。判定与收敛检查/导演反馈/
+        # 评估层 D4 共用 goal_utils.is_descriptive_goal（单一事实源）。
+        _simulation_mode = ("forecast"
+                            if _is_descriptive_goal(getattr(self, "_pre_goals", []))
+                            else "game")
         report = await generate_report(
             session=self.session,
             graph=self.graph,
@@ -1431,6 +1439,7 @@ class DeductionOrchestrator:
             # 初值）。旧版两者都不传 → 概览只剩图谱人格、归因极性失准。
             entity_registry=getattr(self, "_entity_registry", None),
             rule_engine=self._rule_engine,
+            simulation_mode=_simulation_mode,
         )
         self.session.report = report
 
@@ -1444,6 +1453,10 @@ class DeductionOrchestrator:
             "deviation_analysis": report.deviation_analysis,
             "conclusion": report.conclusion,
         }
+        # 阶段 3：模拟模式随报告落盘——前端/API 可明示本报告按胜负框架
+        # （game）还是局势预测框架（forecast）生成；score_from_payload
+        # 回测时亦可据此核对模式与目标类型是否匹配。
+        report_payload["simulation_mode"] = _simulation_mode
         # 锚点收敛情况随报告落盘（前端报告页展示"核心锚点收敛了吗、结论
         # 是什么"）——旧版 _goal_resolution 只注入 LLM prompt，用户看不到
         # 结构化结论，只能自己在叙事正文里淘。
