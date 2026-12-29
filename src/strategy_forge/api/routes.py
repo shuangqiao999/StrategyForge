@@ -115,30 +115,34 @@ async def upload_source_file(file: UploadFile = File(...)):
         raise HTTPException(400, f"不支持的文件类型: {suffix}")
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
-        total = 0
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_UPLOAD:
-                raise HTTPException(400, "文件超过 20MB 限制")
-            written = os.write(fd, chunk)
-            if written != len(chunk):
-                raise HTTPException(500, "临时文件写入不完整（短写）")
+        try:
+            total = 0
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_UPLOAD:
+                    raise HTTPException(400, "文件超过 20MB 限制")
+                written = os.write(fd, chunk)
+                if written != len(chunk):
+                    raise HTTPException(500, "临时文件写入不完整（短写）")
+        finally:
+            os.close(fd)
+        try:
+            text, original_size = _extract_text_from_file(tmp_path, suffix)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(500, f"文本提取失败: {e}") from e
     finally:
-        os.close(fd)
-        # P3-1: unlink 移入第一个 finally——旧版 unlink 只在第二个（提取）
-        # 块的 finally 里，上传阶段抛异常（超 20MB/短写/磁盘错误）时临时
-        # 文件泄漏（每次失败上传漏一个文件，长期累积占满磁盘）
+        # P3-1（本轮修正）：临时文件清理必须覆盖上传与提取双阶段。旧版
+        # "修复"把 unlink 移入上传循环的 finally——但提取在其后执行 →
+        # 临时文件必在提取前被删，/upload 必然 ENOENT（用户可见报错
+        # "文本提取失败: [Errno 2] No such file or directory"）。现上传
+        # 异常（超 20MB/短写）/ 提取异常 / 成功三路均删除，无泄漏。
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
-    try:
-        text, original_size = _extract_text_from_file(tmp_path, suffix)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(500, f"文本提取失败: {e}") from e
     # 不做注入截断：全文进入推演。仅当触及提取上限（_EXTRACT_CAP，内存
     # 防护）时显式上报——截断必须让用户可见
     return {
@@ -267,26 +271,29 @@ async def upload_book(file: UploadFile = File(...), request: Request = None):
         raise HTTPException(400, f"不支持的文件类型: {suffix}")
     fd, tmp_path = tempfile.mkstemp(suffix=suffix)
     try:
-        total = 0
-        while True:
-            chunk = await file.read(1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_UPLOAD:
-                raise HTTPException(400, "文件超过 20MB 限制")
-            written = os.write(fd, chunk)
-            if written != len(chunk):
-                raise HTTPException(500, "临时文件写入不完整（短写）")
+        try:
+            total = 0
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_UPLOAD:
+                    raise HTTPException(400, "文件超过 20MB 限制")
+                written = os.write(fd, chunk)
+                if written != len(chunk):
+                    raise HTTPException(500, "临时文件写入不完整（短写）")
+        finally:
+            os.close(fd)
+        try:
+            full_text, _orig = _extract_text_from_file(tmp_path, suffix)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(500, f"文本提取失败: {e}") from e
     finally:
-        os.close(fd)
-    try:
-        full_text, _orig = _extract_text_from_file(tmp_path, suffix)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(500, f"文本提取失败: {e}") from e
-    finally:
+        # 与 /upload 同构：清理覆盖上传+提取双阶段（兼堵 P3-1 原始泄漏——
+        # 旧版 unlink 只在提取 finally，上传阶段抛异常时临时文件泄漏）
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
     if not full_text.strip():
