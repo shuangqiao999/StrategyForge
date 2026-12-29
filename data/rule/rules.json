@@ -2937,10 +2937,11 @@
       "fatigue"
     ],
     "win_targets": {
+      "_doc": "阈值校准（30轮17实体实测 0/17 达标）：support_rate/unity 初值 55，最高 win_score=0.987 反推社交指标≈58.8——60 对头部实体也差一口气；降至 58 后踮脚可及且仍需实质行动（domestic_propaganda 单次 +8/+3）。不取 55：judge 为 >= 语义，开局即达标退化。strength 保持 60（淘汰主因是消耗战拖垮 strength，调高只会更难赢）。",
       "metrics": {
         "strength": 60,
-        "support_rate": 60,
-        "unity": 60
+        "support_rate": 58,
+        "unity": 58
       },
       "threshold_logic": "all"
     }

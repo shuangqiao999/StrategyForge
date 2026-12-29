@@ -484,10 +484,14 @@ _FALLBACK_RULES: dict[str, dict[str, Any]] = {
             },
         },
         "win_targets": {
+            # 阈值校准（与 rules.json 同步）：support_rate/unity 60→58。
+            # 初值 55，30 轮实测 0/17 达标、最高 win_score=0.987 反推社交
+            # 指标≈58.8；58 踮脚可及（domestic_propaganda 单次 +8/+3），
+            # 不取 55（judge 为 >= 语义，开局即达标退化）。
             "metrics": {
                 "strength": 60,
-                "support_rate": 60,
-                "unity": 60,
+                "support_rate": 58,
+                "unity": 58,
             },
             "threshold_logic": "all",
         },
