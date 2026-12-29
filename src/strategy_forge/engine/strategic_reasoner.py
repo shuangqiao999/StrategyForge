@@ -194,7 +194,6 @@ class StrategicReasoner:
         """
         if self._intervention_round == round_number and self._intervention_cache is not None:
             return self._intervention_cache
-        self._intervention_round = round_number
         if self._preprocessor is not None:
             try:
                 fetch_multi = getattr(self._preprocessor, "retrieve_directives", None)
@@ -208,13 +207,22 @@ class StrategicReasoner:
                     c = str((it or {}).get("content", "") or "").strip()
                     if c and c not in contents:
                         contents.append(c)
+                # P3-6 修复：拉取成功后才置轮次标记 + 写缓存——旧版在拉取
+                # 前置 _intervention_round，瞬态失败（嵌入服务抖动）时把 ""
+                # 缓存整轮：同轮后续 agent 全部命中缓存、不再重试，用户
+                # 干预在该轮被静默丢失。现失败路径不置标记不毒化，下一
+                # agent 自动重试。
                 if contents:
                     self._intervention_cache = ("\n".join(f"- {c}" for c in contents)
                                                 if len(contents) > 1 else contents[0])
+                    self._intervention_round = round_number
                     return self._intervention_cache
+                # 拉取成功但无内容：同样置标记（避免整轮重复空拉取）
+                self._intervention_cache = ""
+                self._intervention_round = round_number
+                return ""
             except Exception:
                 pass
-        self._intervention_cache = ""
         return ""
 
     def _cached_action_catalog(self, rule_engine: Any) -> str:
@@ -340,6 +348,16 @@ class StrategicReasoner:
         return "intel_gather" if "intel_gather" in actions else ("diplomatic_engagement" if "diplomatic_engagement" in actions else "observe")
 
     @staticmethod
+    def _tail_str(text: Any, limit: int) -> str:
+        """保留文本末尾 limit 字符并对齐到首个完整行（丢弃首条被截断的行）。"""
+        s = str(text or "")
+        if len(s) <= limit:
+            return s
+        tail = s[-limit:]
+        nl = tail.find("\n")
+        return tail[nl + 1:] if nl != -1 else tail
+
+    @staticmethod
     def _persona_with_evolution(agent: Any) -> str:
         """人格 = 原始人格（不可变） + 推演中演化出的行为准则（信念增量层）。
 
@@ -430,7 +448,10 @@ class StrategicReasoner:
             # 截掉（第 2 轮起目录必丢）。事件流本身已有条数上限（sim_recent_events），
             # 放宽到 2000 作安全阀；目录/镜像/召回已拆为独立槽位（simulator
             # 结构化传入），不再共享事件预算。
-            recent_events=str(recent)[:2000],
+            # P3-1 修复：截断保尾——recent 按时间序（旧→新），旧版 [:2000]
+            # 从头部截断丢的恰是最近事件（与决策最相关）；保尾后对齐到首个
+            # 完整行（丢弃首条被截断的行，避免半行进入 prompt）。
+            recent_events=self._tail_str(recent, 2000),
             trust_summary=trust,
             relationship_context=world_state.get("relationship_context", "") or "（无已知关系）",
             static_knowledge=(world_state.get("static_knowledge") or "").strip() or "（无）",
@@ -642,20 +663,21 @@ class StrategicReasoner:
                 )
 
         # ── 共享前缀（同轮所有 agent 一致，利于云端前缀缓存）──
+        # P3-4 修复：per-agent 内容不得进共享前缀——旧版混入
+        # relationship_context（per-agent，且与私有段重复注入）与
+        # recent_events（per-agent：simulator 传入的是按可见性过滤的
+        # agent_recent，含仅自己可见的他方事件），前缀并非"同轮所有
+        # agent 一致"→ 云端前缀缓存永不命中、整个 prompt 从前缀起即
+        # 分叉。现前缀只保留真正全局的块；两个 per-agent 块移入
+        # agent 私有段（内容不变，仅位置移动）。
         prefix_parts: list[str] = []
         if imm != "无":
             prefix_parts.append(f"## 核心战略问题（你必须回答，贯穿所有轮次）\n{imm}\n")
         prefix_parts.append(f"## 可选行动\n{self._cached_action_catalog(rule_engine)}\n")
-        # 合作目标约束：partner 必须从关系网络中的已知合作方或同行业实体中选择
-        if relationship_context and "（无" not in relationship_context:
-            prefix_parts.append(f"## 合作目标约束\npartner 动作的目标必须从你的关系网络中选择已知合作方，"
-                                f"或同行业/上游供应链实体。禁止选择直接竞对、跨行业无关方。"
-                                f"当前已知关系：\n{relationship_context}\n")
         if env_context:
             prefix_parts.append(f"## 地形与天气\n{env_context}\n")
         if user_cmd:
             prefix_parts.append(f"## 外部干预指令（最高优先级）\n{user_cmd}\n")
-        prefix_parts.append(f"## 近期局势\n{recent_events or '（无）'}\n")
         shared_prefix = "\n".join(prefix_parts) + "\n"
 
         # ── agent 私有部分 ──
@@ -678,7 +700,15 @@ class StrategicReasoner:
             f"## 你对其他参与方的认知（基于公开观察与你的情报渠道，可能不完整或不准确——"
             f"你无法得知他们的真实内部状态）\n{other_context or '（暂无）'}\n",
         ])
+        # P3-4: per-agent 近期局势移自共享前缀（simulator 传入按可见性
+        # 过滤的 agent_recent——信息差是博弈资源，不得进全局前缀）
+        agent_parts.append(f"## 近期局势\n{recent_events or '（无）'}\n")
         if relationship_context:
+            if "（无" not in relationship_context:
+                # P3-4: 合作目标约束随关系网络并入私有段——旧版在共享
+                # 前缀且与关系文本重复注入（同一内容出现两次）
+                agent_parts.append("## 合作目标约束\npartner 动作的目标必须从你的关系网络中选择已知合作方，"
+                                   "或同行业/上游供应链实体。禁止选择直接竞对、跨行业无关方。\n")
             agent_parts.append(f"## 关系网络（盟友/对手）\n{relationship_context}\n")
         if static_knowledge:
             agent_parts.append(f"## 原著背景（语义召回，仅与「{agent.name}」相关的片段）\n{static_knowledge}\n")
@@ -779,7 +809,13 @@ class StrategicReasoner:
                 result["llm_fail"] = _qfail
             return result
 
-        action = self._coerce_action(data.get("action_type", ""), actions, lookup)
+        # P3-2: 空 action_type 属解析质量问题而非策略选择——旧版静默回退
+        # observe，与"合法选择 observe"不可区分，llm_fail 统计漏报。现标记
+        # 使其在 result["llm_fail"] 与运行统计中可见。
+        _raw_action = str(data.get("action_type", "") or "").strip()
+        if not _raw_action and not _qfail:
+            _qfail = "action_type 缺失（LLM 未输出动作类型）"
+        action = self._coerce_action(_raw_action, actions, lookup)
         try:
             intensity = max(0.0, min(1.0, float(data.get("intensity", 0.5))))
         except (TypeError, ValueError):
@@ -825,6 +861,10 @@ class StrategicReasoner:
                     "intensity": first["intensity"],
                     "rationale": first.get("rationale", str(rationale)[:120]),
                     "_candidates": cands,
+                    # P3 修复：恰好 1 个候选时不走 rollout（simulator 要求
+                    # len>1），顶层 dict 直接进事件记录——visibility 只存在
+                    # 于候选内则顶层声明丢失，私密判定退化为关键词兜底
+                    **({"visibility": first["visibility"]} if "visibility" in first else {}),
                 }
         if _qfail:
             result["llm_fail"] = _qfail

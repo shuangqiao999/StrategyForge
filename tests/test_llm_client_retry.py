@@ -57,6 +57,15 @@ def _make_client(handler) -> DeductionLLMClient:
     return client
 
 
+@pytest.fixture(autouse=True)
+def _clear_thinking_rejection():
+    """思考参数拒绝学习现为模块级（按 (api_base, model) 键控、跨实例持久）——
+    测试间必须清空，避免污染。"""
+    llm_mod._rejected_thinking_params.clear()
+    yield
+    llm_mod._rejected_thinking_params.clear()
+
+
 @pytest.fixture
 def sleeps(monkeypatch):
     """拦截 asyncio.sleep 并记录（预算升级/参数剥离路径不应触发退避睡眠）。"""
@@ -203,7 +212,55 @@ async def test_400_thinking_param_stripped_and_remembered():
     assert "chat_template_kwargs" in seen[0], "首次注入关思考参数"
     assert "chat_template_kwargs" not in seen[1], "400 → 剥离后重试"
     assert "chat_template_kwargs" not in seen[2], "已学习：后续调用不再注入"
-    assert client._thinking_params_rejected is True
+    assert client._thinking_rejected is True
+
+
+async def test_thinking_rejection_persists_across_instances():
+    """P3 修复回归：拒绝学习为模块级（按 (api_base, model) 键控）——
+    生产路径每轮新建临时 client，旧版实例级标志跨实例失效，
+    不识别参数的引擎每轮白吃一个 400。新实例（同配置）不得再注入；
+    不同 model 键控隔离，不受影响。"""
+    seen1: list[dict] = []
+
+    def handler_400_then_ok(request):
+        seen1.append(json.loads(request.content))
+        if len(seen1) == 1:
+            return httpx.Response(400, json={"error": {
+                "message": "Unrecognized request argument supplied: chat_template_kwargs",
+                "type": "invalid_request_error"}})
+        return _ok_response()
+
+    c1 = _make_client(handler_400_then_ok)
+    await c1.chat_json([Message(role="user", content="x")],
+                       schema_name="l1_entities", max_tokens=800)
+    assert c1._thinking_rejected is True
+
+    # 新实例（同 api_base+model）：模拟"下一轮新建的临时 client"
+    seen2: list[dict] = []
+
+    def handler_ok(request):
+        seen2.append(json.loads(request.content))
+        return _ok_response()
+
+    c2 = _make_client(handler_ok)
+    await c2.chat_json([Message(role="user", content="x")],
+                       schema_name="l1_entities", max_tokens=800)
+    assert len(seen2) == 1 and "chat_template_kwargs" not in seen2[0], \
+        "跨实例记忆：新 client 不再注入被拒参数"
+
+    # 不同 model（同 api_base）：键控隔离，仍正常注入
+    seen3: list[dict] = []
+
+    def handler_ok3(request):
+        seen3.append(json.loads(request.content))
+        return _ok_response()
+
+    c3 = DeductionLLMClient(api_base="http://fake.local/v1",
+                            api_key="k", model="other-model")
+    c3._http = httpx.AsyncClient(transport=httpx.MockTransport(handler_ok3))
+    await c3.chat_json([Message(role="user", content="x")],
+                       schema_name="l1_entities", max_tokens=800)
+    assert len(seen3) == 1 and "chat_template_kwargs" in seen3[0], "不同模型键控隔离"
 
 
 async def test_structured_thinking_knob_disables_injection(monkeypatch):

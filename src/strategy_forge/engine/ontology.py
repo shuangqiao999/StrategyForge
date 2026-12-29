@@ -1,6 +1,7 @@
 """Phase 1: Ontology Generation — LLM defines entity/relation types from source material."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -13,6 +14,9 @@ from .models import EntityTypeDef, Ontology, RelationTypeDef
 logger = logging.getLogger(__name__)
 
 _ontology_cache: dict[str, Ontology] = {}
+# P3-3: LRU 容量上限——长驻进程按材料累积本体无淘汰；会话重跑/ensemble
+# 多 run 复用同一材料，数十条足以覆盖，超出按插入序淘汰最旧
+_ONTOLOGY_CACHE_MAX = 64
 
 # 强制注入的拒收类型——无论 LLM 是否生成，下游 graph_builder 都需要这些类型
 # 来正确分类"非决策实体"（否则 LLM 会把"非洲"归入"国家"）
@@ -62,9 +66,12 @@ $text"""
 
 async def generate_ontology(text: str) -> Ontology:
     text_hash = hashlib.sha256(text[:8000].encode()).hexdigest()
-    if text_hash in _ontology_cache:
+    cached = _ontology_cache.get(text_hash)
+    if cached is not None:
         logger.info("[Ontology] 缓存命中 (hash=%s...)", text_hash[:8])
-        return _ontology_cache[text_hash]
+        # P3-3: 返回深拷贝——缓存对象跨会话共享，下游就地修改
+        # ontology.entities 会污染所有命中缓存的后续会话
+        return copy.deepcopy(cached)
 
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.llm_client import Message
@@ -73,29 +80,47 @@ async def generate_ontology(text: str) -> Ontology:
     messages = [Message(role="user", content=Template(_PROMPT).substitute(text=text[:8000]))]
     system = "你是知识本体分析专家，只输出 JSON。"
 
+    result: Ontology | None = None
     try:
         response = await client.chat_json(messages, system=system, schema_name="ontology_gen", temperature=0.1)
         content = extract_text(response)
         result = _parse_ontology(content)
     except Exception as e:
         logger.warning("[Deduction] Ontology LLM failed, using defaults: %s", e)
+    if result is None:
+        # P2-1 修复：LLM 瞬时故障/畸形 JSON 输出——回退默认本体但【不缓存】。
+        # 旧版把兜底结果以材料 hash 写入缓存：LLM 恢复后，同材料的新会话
+        # （重跑 / ensemble 多次 run / 新会话粘贴同段材料）命中缓存，永久
+        # 静默使用默认本体、不再重试——一次瞬时故障使该材料在进程生命
+        # 周期内所有后续推演本体退化（类型桶残缺 → 图谱/NER 质量无声劣化）。
         result = _default_ontology()
+        _inject_mandatory_types(result)
+        return result
 
     # 合并强制拒收类型（确保 graph_builder 有正确类型桶）
     _inject_mandatory_types(result)
 
+    # 仅成功结果入缓存（P2-1）+ LRU 容量上限（P3-3）
     _ontology_cache[text_hash] = result
-    return result
+    while len(_ontology_cache) > _ONTOLOGY_CACHE_MAX:
+        _ontology_cache.pop(next(iter(_ontology_cache)))
+    return copy.deepcopy(result)
 
 
-def _parse_ontology(raw: str) -> Ontology:
+def _parse_ontology(raw: str) -> Ontology | None:
+    """解析 LLM 本体输出；畸形 JSON/无实体时返回 None。
+
+    P2-1: 旧版畸形输出静默返回 _default_ontology()，调用方无法区分
+    "LLM 成功产出"与"解析失败兜底"→ 兜底结果被误缓存。现返回 None，
+    由 generate_ontology 统一回退默认本体且不缓存。
+    """
     json_match = re.search(r"\{[\s\S]*\}", raw)
     if not json_match:
-        return _default_ontology()
+        return None
     try:
         data = json.loads(json_match.group(0))
     except json.JSONDecodeError:
-        return _default_ontology()
+        return None
 
     entities = [
         EntityTypeDef(name=e["name"], description=e.get("description", ""),
@@ -107,7 +132,7 @@ def _parse_ontology(raw: str) -> Ontology:
                          from_type=r.get("from_type", ""), to_type=r.get("to_type", ""))
         for r in data.get("relations", [])[:15]
     ]
-    return Ontology(entities=entities, relations=relations) if entities else _default_ontology()
+    return Ontology(entities=entities, relations=relations) if entities else None
 
 
 def _inject_mandatory_types(ontology: Ontology) -> None:

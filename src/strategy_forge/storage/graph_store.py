@@ -424,12 +424,17 @@ class DeductionGraphStore:
             )
 
     def clear_session_data(self) -> int:
-        """清空本会话图的全部节点（Entity/Event）与关系，返回清空前节点数。
+        """清空本会话图的全部节点（Entity/Event/Agent）与关系，返回清空前节点数。
 
         阶段 2 重跑的幂等性保障：会话图库为会话私有（graphs/<sid>/kuzu），
         重跑（失败重试 / 早期取消后恢复重跑）时旧版 MERGE 只增不删——未再
         被抽取出的实体残留为僵尸节点（可被 Layer2 判 tier1 生成幽灵智能体），
         旧事件/关系同样污染检索。首次构建为空操作。清空失败返回 -1。
+
+        P3-7: Agent 表一并清空——重跑后阶段 3 从新实体抽取重建智能体，
+        残留的旧 Agent 节点（LLM 非确定性下可能不再被抽取到）同样成为
+        幽灵智能体来源。断点恢复路径不调用本方法（仅 graph_builder
+        重建路径调用），不受影响。
         """
         self._check_conn()
         with self._lock:
@@ -441,7 +446,8 @@ class DeductionGraphStore:
                     n = int(cnt.get_next()[0])
             except Exception:
                 n = 0
-            for table in (self.NODE_TABLE, getattr(self, "EVENT_TABLE", "")):
+            for table in (self.NODE_TABLE, getattr(self, "EVENT_TABLE", ""),
+                          getattr(self, "AGENT_TABLE", "")):
                 if not table:
                     continue
                 try:

@@ -216,6 +216,33 @@ def ensure_port_available(host: str, port: int) -> None:
     sys.exit(1)
 
 
+def _gui_log_handler() -> tuple[logging.Handler, str]:
+    """GUI 模式（PyInstaller console=False）文件日志 handler 及其路径。
+
+    主路径在可执行文件同级（保持历史行为）；安装目录不可写时（如
+    C:\\Program Files + 非管理员用户，FileHandler 抛 PermissionError 会令
+    后端启动即崩——Tauri 侧已记录"启动成功"、用户只见空窗口）回退
+    %LOCALAPPDATA%\\StrategyForge\\logs（与 Tauri 壳 launcher.log 同处，
+    便于联合排查）；再失败降级 NullHandler 保进程存活（无日志的后端
+    好过没有后端）。
+    """
+    import os
+
+    log_path = os.path.join(os.path.dirname(sys.executable), "strategy_forge.log")
+    try:
+        return logging.FileHandler(log_path, encoding="utf-8"), log_path
+    except OSError:
+        pass
+    local = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    fallback_dir = os.path.join(local, "StrategyForge", "logs")
+    try:
+        os.makedirs(fallback_dir, exist_ok=True)
+        log_path = os.path.join(fallback_dir, "strategy_forge.log")
+        return logging.FileHandler(log_path, encoding="utf-8"), log_path
+    except OSError:
+        return logging.NullHandler(), "<logging unavailable>"
+
+
 # ══════════════════════════ CLI 入口 ══════════════════════════
 
 
@@ -242,12 +269,11 @@ def main():
             # Windows GUI subsystem (PyInstaller console=False): stderr/stdout 为 None,
             # uvicorn 的 DefaultFormatter.__init__ 调用 sys.stderr.isatty() 会崩溃。
             # 改用文件日志，禁用 uvicorn 内部的 dictConfig。
-            import os
-            log_path = os.path.join(os.path.dirname(sys.executable), "strategy_forge.log")
+            _log_handler, log_path = _gui_log_handler()
             logging.basicConfig(
                 level=logging.INFO,
                 format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-                handlers=[logging.FileHandler(log_path, encoding="utf-8")],
+                handlers=[_log_handler],
             )
             logging.getLogger("strategy_forge").info("Backend starting (GUI mode, log=%s)", log_path)
 

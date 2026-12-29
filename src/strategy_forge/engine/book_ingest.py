@@ -354,8 +354,13 @@ async def ingest_book(
                             logger.debug("[Book] 别名合并失败 %s", e.get("name"))
                 if merged:
                     log_fn("book", f"  别名合并: 并入 {merged} 个别名节点")
-                (book_dir / "intel.json").write_text(
+                # P3-3: 原子写——旧版 write_text 崩溃/磁盘满会留半截
+                # intel.json；角色分类是 LLM 产物（token 昂贵），半截文件
+                # 使会话挂载时 json 解析失败、被迫整段重新分类
+                _intel_tmp = book_dir / "intel.json.tmp"
+                _intel_tmp.write_text(
                     json.dumps({"intel": intel}, ensure_ascii=False), encoding="utf-8")
+                os.replace(_intel_tmp, book_dir / "intel.json")
             finally:
                 graph.close()
             done["sort"] = True

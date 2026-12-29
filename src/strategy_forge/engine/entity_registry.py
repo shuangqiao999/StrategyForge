@@ -160,7 +160,10 @@ class RegisteredEntity:
     rich_description: str = ""
     tier: int = 0           # 1=核心博弈者 2=次级参与者 3=纯背景 0=未判定
     tier_evidence: str = "" # 分级证据（原文引用）
-    group: str = ""         # L2 归属分组（所属国家/组织）
+    group: str = ""         # L2 归属分组（所属国家/组织）。当前仅被 tier
+                            # 兜底路径消费（人物按归属国归组）；按分组构建
+                            # 阵营化 prompt/关系网络为预留机制（P3-2 标记，
+                            # 惰性启用——零运行期影响）
 
 
 @dataclass
@@ -802,7 +805,6 @@ def _memory_merge(all_shard_entities: list[dict], domain: str = "") -> tuple[lis
                 alias_map[a] = name
 
     # 2. 别名链归并：某分片把"闯王"当独立实体，但另一分片标注"闯王"为"李自成"的别名
-    merge_sources: set[str] = set()
     name_infos: dict[str, dict] = {}
 
     for name, records in by_name.items():
@@ -826,42 +828,80 @@ def _memory_merge(all_shard_entities: list[dict], domain: str = "") -> tuple[lis
             "ids": all_ids,
         }
 
-    # 归并：别名指向主名 → 主名吸收全部信息
-    for alias, target in alias_map.items():
-        if alias != target and alias in name_infos:
-            if target not in name_infos:
-                name_infos[target] = {"types": [], "descs": [], "aliases": set(), "ids": []}
-            # 迁移
-            name_infos[target]["types"].extend(name_infos[alias]["types"])
-            name_infos[target]["descs"].extend(name_infos[alias]["descs"])
-            name_infos[target]["aliases"].update(name_infos[alias]["aliases"])
-            name_infos[target]["aliases"].add(alias)
-            # P2 修复：别名条目的 Kuzu ID 一并迁移给主名（否则被吸收实体的
-            # ID 随 merge_sources 丢弃）
-            for _rid in name_infos[alias].get("ids", []):
-                if _rid not in name_infos[target]["ids"]:
-                    name_infos[target]["ids"].append(_rid)
-            merge_sources.add(alias)
+    # 归并（P1-1 修复）：别名归并改为并查集等价类。旧版按 alias_map 插入序
+    # 单遍迁移，有两个致命问题：
+    #   a) 别名互引环（分片A 注册"闯王"带别名"李自成"，分片B 注册"李自成"
+    #      带别名"闯王"）——第一次迁移把 A 标记为 merge_sources，第二次仍把
+    #      B 的信息迁进已被丢弃的 A → 两个实体全部丢失（信息凭空消失）；
+    #   b) 链式顺序依赖（A→B、B→C）——信息迁移完整性依赖迭代顺序。
+    # 现：别名→主名视为无向边，连通分量即等价类；规范名按"分片记录最多、
+    # 平手取字典序"选定——完全确定、环安全。
+    parent: dict[str, str] = {}
 
-    # 3. 精确同名合并：投票类型 + 去重描述
+    def _find(x: str) -> str:
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:  # 路径压缩
+            parent[x], x = root, parent[x]
+        return root
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for alias, target in alias_map.items():
+        if alias != target:
+            _union(alias, target)
+
+    # 按等价类分组（仅已注册主名参与信息迁移；非任何分片主名的别名
+    # 仍作为普通别名条目保留——与旧版口径一致）
+    groups: dict[str, list[str]] = defaultdict(list)
+    for name in name_infos:
+        groups[_find(name)].append(name)
+
+    # 主名身份计数：被其他分片别名引用的名字（旧版归并目标语义——
+    # 规范名优先取主名，保证"闯王/李自成"类场景以被引用方为正体）
+    target_counts: dict[str, int] = defaultdict(int)
+    for _t in alias_map.values():
+        target_counts[_t] += 1
+
+    # 3. 等价类合并：规范名 + 投票类型 + 去重描述
     merged = []
-    for name, info in name_infos.items():
-        if name in merge_sources:
-            continue
-        # 类型投票
-        types = [t for t in info["types"] if t and t != "Unknown"]
-        majority_type = max(set(types), key=types.count) if types else "Unknown"
+    for members in groups.values():
+        # 规范名三级键：主名身份 → 分片记录最多（信息量最大）→ 字典序（确定性）
+        canonical = min(members, key=lambda n: (-target_counts[n],
+                                                -len(by_name.get(n, [])), n))
+        all_types: list[str] = []
+        all_descs: list[str] = []
+        all_aliases: set[str] = set()
+        all_ids: list[str] = []
+        for m in members:
+            info = name_infos[m]
+            all_types.extend(info["types"])
+            all_descs.extend(info["descs"])
+            all_aliases.update(info["aliases"])
+            all_aliases.add(m)  # 被吸收的成员名成为别名（同旧版语义）
+            for _rid in info.get("ids", []):
+                if _rid not in all_ids:
+                    all_ids.append(_rid)
+        # 类型投票（P2-3 修复：sorted 后再 max——旧版平票时 max(set(...))
+        # 依赖 set 迭代序（随 PYTHONHASHSEED 变化），实体类型跨进程不确定）
+        types = [t for t in all_types if t and t != "Unknown"]
+        majority_type = max(sorted(set(types)), key=types.count) if types else "Unknown"
         # 描述拼接去重
-        descs = list(dict.fromkeys(d for d in info["descs"] if d))
+        descs = list(dict.fromkeys(d for d in all_descs if d))
         merged_desc = "；".join(descs)[:300]
         merged.append({
-            "name": name,
-            "aliases": sorted(info["aliases"] - {name}),
+            "name": canonical,
+            "aliases": sorted(all_aliases - {canonical}),
             "type": majority_type,
             "description": merged_desc,
             # P2 修复：保留 Kuzu ID（取首个非空）——旧版丢弃 id，经全局精修
             # （LLM 输出无 id）后只能靠名称回填，改名实体必丢 ID → 关系反哺跳过
-            "id": info["ids"][0] if info.get("ids") else "",
+            "id": all_ids[0] if all_ids else "",
         })
 
     # 4. Jaccard 高相似名检测 → 输出为冲突对供 LLM 裁定
@@ -1006,6 +1046,40 @@ async def _layer1_global_refine(
                     break
         if rid:
             e["id"] = rid
+
+    # P2-1 修复：完整性校验——LLM 精修输出被 max_tokens 截断或漏实体时，
+    # 旧版静默丢失输入实体（图谱关系反哺、agent 生成全部缺一角且无痕迹）。
+    # 按名称/别名/Kuzu ID 三重核对：输入实体未被任何输出实体覆盖的，
+    # 原样补回（保留原 ID）——精修只允许合并/去重/改名，不允许静默丢实体。
+    _out_names = {e["name"] for e in result}
+    _out_aliases = {a for e in result for a in e["aliases"]}
+    _out_ids = {str(e.get("id", "")).strip() for e in result if e.get("id")}
+    _missing: list[dict] = []
+    for m in merged:
+        mname = str(m.get("name", "")).strip()
+        mid = str(m.get("id") or "").strip()
+        if mname and mname in _out_names | _out_aliases:
+            continue
+        if mid and mid in _out_ids:
+            continue
+        if any(str(a).strip() in _out_aliases for a in m.get("aliases", [])):
+            continue
+        _missing.append(m)
+    if _missing:
+        logger.warning("[Global Refine] LLM 输出缺失 %d/%d 个实体（截断或漏项），"
+                       "原样补回: %s", len(_missing), len(merged),
+                       ", ".join(str(m.get("name", "?")) for m in _missing[:5]))
+        for m in _missing:
+            _mm = str(m.get("name", "")).strip()
+            if not _mm:
+                continue
+            result.append({
+                "name": _mm,
+                "aliases": [str(a).strip() for a in m.get("aliases", []) if a],
+                "type": str(m.get("type", "Unknown")).strip(),
+                "description": str(m.get("description", "")).strip()[:200],
+                "id": str(m.get("id") or "").strip(),
+            })
 
     if log_fn:
         log_fn("agents", f"Layer1 全局精修: {len(merged)} 预合并 → {len(result)} 规范实体"

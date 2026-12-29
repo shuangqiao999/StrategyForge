@@ -769,8 +769,10 @@ class RuleEngine:
         # 用 replace 注入文本。
         prompt = _detect_base.replace("{text}", text[:4000])
         try:
+            # P3-1: temperature 0.1→0——领域分类是确定性任务，非零温度使
+            # 同一材料跨次识别结果可能漂移（换域即换规则包，推演不可复现）
             resp = await chat_client.chat_json([Message(role="user", content=prompt)],
-                                          system="你是领域分类器，只输出 JSON。", schema_name="domain_detect", temperature=0.1)
+                                          system="你是领域分类器，只输出 JSON。", schema_name="domain_detect", temperature=0)
             data = extract_json(extract_text(resp))
             if isinstance(data, dict):
                 dom = str(data.get("domain", "narrative"))

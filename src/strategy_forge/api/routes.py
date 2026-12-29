@@ -89,9 +89,12 @@ class InterventionRequest(BaseModel):
 class FsmOverrideRequest(BaseModel):
     agent: str = Field(..., description="目标智能体名称或实体ID")
     action_type: str = Field(..., description="强制执行的动作")
-    intensity: float = Field(default=0.6, description="动作强度 0-1")
+    # P3-5: intensity/rounds 入口钳制——旧版 intensity=999/rounds=10^9
+    # 直通模拟器（intensity 参与 delta 计算致指标爆炸；巨轮数使 override
+    # 事实永久生效，用户强制动作变成不可逆接管）
+    intensity: float = Field(default=0.6, ge=0.0, le=1.0, description="动作强度 0-1")
     target: str = Field(default="", description="可选目标实体")
-    rounds: int = Field(default=1, description="强制生效的轮数")
+    rounds: int = Field(default=1, ge=1, le=100, description="强制生效的轮数")
 
 
 class PreGoalRequest(BaseModel):
@@ -125,15 +128,17 @@ async def upload_source_file(file: UploadFile = File(...)):
                 raise HTTPException(500, "临时文件写入不完整（短写）")
     finally:
         os.close(fd)
+        # P3-1: unlink 移入第一个 finally——旧版 unlink 只在第二个（提取）
+        # 块的 finally 里，上传阶段抛异常（超 20MB/短写/磁盘错误）时临时
+        # 文件泄漏（每次失败上传漏一个文件，长期累积占满磁盘）
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
     try:
         text, original_size = _extract_text_from_file(tmp_path, suffix)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(500, f"文本提取失败: {e}") from e
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
     # 不做注入截断：全文进入推演。仅当触及提取上限（_EXTRACT_CAP，内存
     # 防护）时显式上报——截断必须让用户可见
     return {
@@ -474,6 +479,10 @@ async def delete_session(session_id: str, request: Request):
     accumulator.remove_session(session_id)
     # P2 修复：同步清理干预预处理器缓存（持 LanceDB 连接，防无界累积）
     _pp_cache(request.app).pop(session_id, None)
+    # P3-4: 同步清理流事件/轮次数据/快照/FSM override 表——旧版只在
+    # engine.start 的 finally 清理，删除从未启动的会话（或强删运行中
+    # 会话而任务尚未收尾）时这些 dict 条目残留累积
+    engine.cleanup_events(session_id)
     return {"deleted": session_id}
 
 
@@ -497,6 +506,8 @@ async def force_delete_session(session_id: str, request: Request):
     accumulator.remove_session(session_id)
     # P2 修复：同步清理干预预处理器缓存（同普通删除端点）
     _pp_cache(request.app).pop(session_id, None)
+    # P3-4: 同普通删除端点——清理流事件/轮次数据/快照/FSM override 表
+    engine.cleanup_events(session_id)
     return {"deleted": session_id}
 
 
@@ -576,8 +587,23 @@ async def start_deduction(session_id: str, request: Request):
 async def _run_deduction(engine, session_id: str, cancel_event, cancels: dict):
     try:
         await engine.start(session_id, cancel_event=cancel_event)
-    except Exception:
+    except Exception as e:
         logger.exception("[StrategyForge] background deduction failed")
+        # P2-3 修复：兜底落库——engine.start 正常路径内部已吞异常
+        # （orchestrator 置 FAILED+error），但异常处理器自身抛错（DB 写
+        # 失败）或 engine.start 外层抛错（开图失败/收尾持久化失败）时，
+        # 会话停留在运行态：start 守卫拒绝再启动、用户看不到任何错误。
+        # 这里对仍处运行态的会话兜底置 failed+error（不覆盖 failed/
+        # paused/complete 等已有准确信息的状态），并写日志留痕。
+        try:
+            row = engine.session_store.get(session_id) or {}
+            if str(row.get("status", "")) in _RUNNING_STATUSES:
+                engine.session_store.update(session_id, status="failed",
+                                            error=str(e)[:500])
+            engine.log(session_id, "orchestrator", f"推演异常终止: {e}")
+        except Exception:
+            logger.exception("[StrategyForge] 会话 %s 兜底状态落库失败",
+                             session_id)
     finally:
         # 只清理自己的事件：暂停 set() 后任务收尾期间，新任务可能已
         # 注册新 Event，无条件 pop 会把它偷走（新任务从此无法取消）
@@ -675,8 +701,12 @@ async def get_ensemble(ensemble_id: str, request: Request):
     from strategy_forge.engine.ensemble import load_ensemble_result
     saved = load_ensemble_result(engine.data_dir, ensemble_id)
     if saved is not None:
-        return {"id": ensemble_id, "status": "complete", "progress": {},
-                "result": saved, "error": None}
+        # P3-3: 恢复状态按落盘结果的 cancelled 标志——旧版一律 "complete"，
+        # 被取消的任务在后端重启后显示为正常完成（与内存注册表的
+        # :650 口径 "cancelled" if result.get("cancelled") 不一致）
+        return {"id": ensemble_id,
+                "status": "cancelled" if saved.get("cancelled") else "complete",
+                "progress": {}, "result": saved, "error": None}
     raise HTTPException(404, "Ensemble task not found")
 
 
@@ -827,6 +857,11 @@ async def run_optimization(session_id: str, body: OptimizeRequest, request: Requ
             )
 
     iterations = max(1, min(int(body.iterations or 20), 200))
+    # P3-5: max_concurrent 钳制 [1,16]——过大值制造海量并发 LLM 连接压垮
+    # 本地推理服务（Strata/LM Studio 单实例），非正值破坏优化器并发语义
+    if body.max_concurrent is not None:
+        body = body.model_copy(update={
+            "max_concurrent": max(1, min(int(body.max_concurrent), 16))})
 
     # 多动作设置以会话 config_json 为单一真值源（由 /settings 写入），优化器与主推演统一读取
 
@@ -852,11 +887,24 @@ async def run_optimization(session_id: str, body: OptimizeRequest, request: Requ
                 max_concurrent=body.max_concurrent, cancel_event=cancel_event,
                 progress_cb=progress_cb,
             )
-            engine.session_store.update(
-                session_id,
-                optimization_report_json=json.dumps(report, ensure_ascii=False),
-                status="complete",
-            )
+            if cancel_event.is_set() or report.get("cancelled"):
+                # P2-1 修复：用户取消不得标记 complete——此时报告为部分
+                # 结果（优化器已置 cancelled 标志），口径对照 ensemble
+                # 先例（job["status"] = "cancelled" if ...）；保留部分
+                # 结果供前端展示（optReport.cancelled 分支）
+                engine.session_store.update(
+                    session_id,
+                    optimization_report_json=json.dumps(report, ensure_ascii=False),
+                    status="cancelled",
+                    error="优化已被用户取消（保留部分结果）",
+                )
+                engine.log(session_id, "optimize", "优化已取消（保留部分结果）")
+            else:
+                engine.session_store.update(
+                    session_id,
+                    optimization_report_json=json.dumps(report, ensure_ascii=False),
+                    status="complete",
+                )
         except Exception as e:
             logger.exception("[StrategyForge] optimize failed")
             engine.session_store.update(session_id, status="failed", error=str(e)[:500])
@@ -934,6 +982,10 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
         engine.log(session_id, "intervene", f"用户推演前目标: {goal}")
         return {"session_id": session_id, "injected": "pre_goal", "scope": "pre"}
     round_num = req.round_number or (session.current_round + 1)
+    # P3-5: 钳制 [1, total_rounds]——超出总轮数的生效轮次无意义（模拟到
+    # total_rounds 即止），巨值污染事件记忆时序排序；负值上方已拦，
+    # 此处对默认值路径一并钳制
+    round_num = max(1, min(int(round_num), max(1, int(session.total_rounds or 10))))
     try:
         from strategy_forge.engine.preprocessor import DeductionPreprocessor
         # P2 修复：缓存有界化——旧版 setattr(app.state, f"_pp_{sid}", pp)
@@ -945,7 +997,11 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
             preprocessor = DeductionPreprocessor(
                 engine._data_dir.parent.parent, session_id)
             cache[session_id] = preprocessor
-        preprocessor.add_event_memory(
+        # 跨区修复：add_event_memory 为同步函数（嵌入 HTTP 调用 + LanceDB
+        # 写入，秒级）——直接在事件循环上调用会阻塞全部在途请求（SSE
+        # 心跳/状态轮询/其他会话决策）。移入线程池（同 simulator 先例）。
+        await asyncio.to_thread(
+            preprocessor.add_event_memory,
             content=content, agent_id="system_user",
             round_number=round_num,
             event_type="user_intervention", priority=1.0,

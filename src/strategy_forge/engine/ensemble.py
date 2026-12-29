@@ -164,7 +164,12 @@ async def run_ensemble(
         if progress is not None:
             progress["current_run"] = i + 1
         try:
-            await engine.start(sid)
+            # P3-1 修复：cancel_event 透传给 engine——旧版仅在循环顶部检查，
+            # 取消信号只能在两次 run 之间被消费；当前 run 已跑 8/10 轮时
+            # 取消须等该 run 完整跑完（分钟级延迟）。透传后编排器每轮检查、
+            # 立即存 PAUSED 快照退出；该 run 因 status≠complete 计入 errors，
+            # 循环顶部下次迭代即 break 聚合部分结果。
+            await engine.start(sid, cancel_event=cancel_event)
             row = engine.session_store.get(sid) or {}
             status = str(row.get("status", ""))
             rep_raw = row.get("report_json")

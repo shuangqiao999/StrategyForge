@@ -26,6 +26,29 @@ def _build_hash(p: np.ndarray, r: np.ndarray) -> tuple[dict, float]:
     return hmap, cell_size
 
 
+def _build_diffusion_hash(p: np.ndarray, r: np.ndarray,
+                          sigma_scale: float) -> tuple[dict, float]:
+    """扩散专用空间哈希：cell_size 按高斯核有效支撑（3σ）标定。
+
+    碰撞哈希 cell_size=2·max_r 只为碰撞作用距（r_i+r_j ≤ 2·max_r，3×3×3
+    邻域恰好覆盖）标定；扩散核却是 σ=σ_scale·r_i 的高斯（有效支撑 ~3σ），
+    共用碰撞哈希会把 3×3×3 邻域外的高斯权重整体截断——大半径实体欠平滑，
+    且 N=151（哈希路径）与 N≤150（暴力路径）数值发散（阈值不连续）。
+    cell_size 取 max(3·σ_scale·max_r, 2·max_r)：邻域外任一点与 i 的距离
+    > 3σ_i，该处高斯权重 exp(-9)≈1e-4，与暴力路径一致到浮点噪声级；
+    σ_scale 较小（<2/3）时退化为碰撞哈希尺寸——此时 2·max_r 已覆盖 3σ。
+    """
+    max_r = float(np.max(r)) if len(r) else 0.0
+    cell_size = max(3.0 * max(sigma_scale, 0.0) * max_r, 2.0 * max_r) + 1e-3
+    hmap: dict[tuple[int, int, int], list[int]] = {}
+    for i in range(len(p)):
+        c = (int(np.floor(p[i, 0] / cell_size)),
+             int(np.floor(p[i, 1] / cell_size)),
+             int(np.floor(p[i, 2] / cell_size)))
+        hmap.setdefault(c, []).append(i)
+    return hmap, cell_size
+
+
 def _hash_neighbor_candidates(candidates: set[int], hmap: dict, cell: tuple[int, int, int]) -> None:
     """Collect all entity indices in 3x3x3 adjacent cells into the candidates set."""
     seen: set[int] = set()
@@ -204,8 +227,9 @@ class PhysicsModule(AlgorithmModule):
         p = sp.positions
         target_keys = ctx.diffusion_fields if ctx.diffusion_fields else []
         # Spatial hash for large N to avoid O(N²) cost
+        # （扩散专用哈希：cell_size 按 3σ 核支撑标定，见 _build_diffusion_hash）
         if n > 150:
-            hmap, cell_size = _build_hash(sp.positions, sp.radii)
+            hmap, cell_size = _build_diffusion_hash(sp.positions, sp.radii, sigma_scale)
         for key in target_keys:
             if key not in ctx.arrays:
                 continue

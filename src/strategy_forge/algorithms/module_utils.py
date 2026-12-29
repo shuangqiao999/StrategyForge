@@ -301,16 +301,85 @@ def _validate_fsm_config(cfg: dict, metrics: list[str]) -> None:
                 ) from None
 
 
+class _ConditionalModule:
+    """运行时条件执行包装——让 build_module_chain 路径获得 PipelineEngine.run
+    同等的 pipeline.conditionals 语义。
+
+    生产路径（simulator.apply_round）直接迭代 build_module_chain 返回的列表、
+    绕过 PipelineEngine.run——conditionals/REQUIRED_SIGNALS 校验曾是生产死代码，
+    自定义规则包用 conditionals 控制模块启停时被静默忽略（所有模块照跑）。
+    条件求值复用 PipelineEngine._eval_cond（畸形/不支持操作符 fail-closed）。
+    """
+
+    def __init__(self, inner: AlgorithmModule, condition: str) -> None:
+        self._inner = inner
+        self._condition = condition
+        # 透传 finalizer 标记（simulator/调度侧按属性读取）
+        self.IS_FINALIZER: bool = bool(getattr(inner, "IS_FINALIZER", False))
+
+    @property
+    def name(self) -> str:
+        return self._inner.name
+
+    @property
+    def description(self) -> str:
+        return self._inner.description
+
+    def execute(self, ctx: ModuleContext) -> ModuleContext:
+        if not PipelineEngine._eval_cond(self._condition, ctx):
+            return ctx
+        req = getattr(self._inner, "REQUIRED_SIGNALS", None)
+        if req and not self._inner._validate(ctx):
+            logger.warning("[ModuleUtils] 模块 %s 缺少前置信号 %s，本轮跳过",
+                           self.name, req)
+            return ctx
+        return self._inner.execute(ctx)
+
+
 def build_module_chain(rule_engine: Any) -> list[AlgorithmModule]:
-    """Backward-compat: returns module list from build_pipeline."""
+    """Backward-compat: returns module list from build_pipeline.
+
+    语义与 PipelineEngine.run 对齐（生产路径 simulator 直接迭代本列表，
+    绕过 run()）：order 去重、IS_FINALIZER 排末尾、pipeline.conditionals
+    运行时条件执行（_ConditionalModule 包装，fail-closed）。旧版只按 order
+    裸取模块——重复名每轮执行两次、finalizer 排序与 conditionals 均为死代码。
+    """
     engine = build_pipeline(rule_engine)
-    result: list[AlgorithmModule] = []
-    # Get order from pipeline config
     pack: dict[str, Any] = getattr(rule_engine, "pack", {})
-    order = pack.get("modules", {}).get("pipeline", {}).get("order", ["ode_engine", "physics_engine"])
+    pipeline_cfg: dict[str, Any] = (pack.get("modules", {}) or {}).get("pipeline", {}) or {}
+    order: list[str] = list(pipeline_cfg.get("order", ["ode_engine", "physics_engine"]))
+    conditionals: dict[str, Any] = pipeline_cfg.get("conditionals", {}) or {}
+    if not isinstance(conditionals, dict):
+        conditionals = {}
+
+    # 去重：order 中重复模块名旧版会 append 两次 → 该模块每轮执行两次
+    seen: set[str] = set()
+    uniq_order: list[str] = []
     for name in order:
+        if not isinstance(name, str):
+            continue
+        if name in seen:
+            logger.warning("[ModuleUtils] pipeline order 中重复模块名 '%s'，已忽略", name)
+            continue
+        seen.add(name)
+        uniq_order.append(name)
+
+    # IS_FINALIZER 排末尾（对齐 PipelineEngine.run 的自动排序）
+    finalizer_set = {n for n in uniq_order
+                     if engine.get(n) is not None
+                     and getattr(engine.get(n), "IS_FINALIZER", False)}
+    ordered = ([n for n in uniq_order if n not in finalizer_set]
+               + [n for n in uniq_order if n in finalizer_set])
+
+    result: list[AlgorithmModule] = []
+    for name in ordered:
         mod = engine.get(name)
-        if mod is not None:
+        if mod is None:
+            continue
+        cond = conditionals.get(f"execute_{name}", "")
+        if cond:
+            result.append(_ConditionalModule(mod, str(cond)))
+        else:
             result.append(mod)
     return result
 

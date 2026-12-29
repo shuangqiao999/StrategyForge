@@ -131,6 +131,17 @@ class DeductionEngine:
             if isinstance(goals, list) and goals:
                 from strategy_forge.core.goal_utils import normalize_pre_goals
                 config = {**config, "pre_goals": normalize_pre_goals(goals)}
+            # P3-5: total_rounds 钳制 [1,100]——API/ensemble 直传的 config
+            # 无校验：0/负数致空轮循环（0 轮模拟被标记 complete）、巨值
+            # 失控烧 token、非整数在编排器 int() 转换处抛 TypeError。
+            # 非法值移除走默认（编排器 config.get("total_rounds", 10)）
+            if "total_rounds" in config:
+                try:
+                    config = {**config,
+                              "total_rounds": max(1, min(int(config["total_rounds"]), 100))}
+                except (TypeError, ValueError):
+                    config = {k: v for k, v in config.items()
+                              if k != "total_rounds"}
         data = self.session_store.create(sid, title, source_material, config,
                                          book_id=book_id)
         return self._row_to_session(data)
@@ -183,11 +194,24 @@ class DeductionEngine:
             "simulating", "reporting", "optimizing",
         ):
             if not force:
-                raise ValueError("推演/优化进行中，无法删除该会话（可传 force=true 强制删除）")
+                raise ValueError("推演/优化进行中，无法删除该会话"
+                                 "（如需强制删除请调用 DELETE /session/<id>/force）")
             logger.warning("[Engine] 强制删除进行中的会话: %s (status=%s)", session_id, existing.get("status"))
         # Only close graph if it belongs to the session being deleted
         if self.graph is not None and self._graph_sid == session_id:
             self.close_graph()
+        else:
+            # P2-2: 指针已切到其他会话（并发场景）——本会话句柄仍驻留在
+            # _graph_cache。强删必须先关闭它：Windows 上打开的 Kuzu
+            # 文件无法删除，rmtree(ignore_errors=True) 会静默留下孤儿
+            # 目录（含活数据库）。重复关闭安全（close 有 _closed 幂等守卫）。
+            _cached = self._graph_cache.pop(session_id, None)
+            if _cached is not None:
+                try:
+                    _cached.close()
+                except Exception as _ce:
+                    logger.warning("[Engine] 关闭被删会话缓存图失败 %s: %s",
+                                   session_id, _ce)
         # Always remove from per-session cache
         self._graph_cache.pop(session_id, None)
         self.session_store.delete(session_id)
@@ -256,8 +280,11 @@ class DeductionEngine:
                          intensity: float = 0.6, target: str = "", rounds: int = 1) -> None:
         store = self._fsm_overrides.setdefault(session_id, {})
         store[agent] = {
-            "action_type": action_type, "intensity": float(intensity),
-            "target": target or "", "remaining": max(1, int(rounds)),
+            "action_type": action_type,
+            # P3-5: 引擎层二次钳制——API 层已有 pydantic 约束（ge/le），
+            # 本方法同时服务内部代码路径，防御性兜底
+            "intensity": max(0.0, min(1.0, float(intensity))),
+            "target": target or "", "remaining": max(1, min(int(rounds), 100)),
         }
 
     async def start(self, session_id: str, cancel_event=None) -> DeductionSession:
@@ -293,6 +320,25 @@ class DeductionEngine:
             _src = "失败" if session.status == SessionStatus.FAILED else "暂停"
             self.log(session_id, "orchestrator",
                      f"检测到{_src}记录 (第 {resume_start_round} 轮), 从断点继续推演")
+        else:
+            # P1 修复：fresh run（COMPLETE/CREATED 会话重跑）必须清除上一轮
+            # 的 resume 锚点——否则重跑在 phase1-3 早期失败（未存快照：
+            # _simulation_rounds/_states 均空）后，DB current_round 仍是
+            # 旧值 N → 用户点「继续推演」→ is_resume=True、
+            # resume_start_round=N → _can_resume=True 跳过 phase1-3 →
+            # range(N+1, N+1) 为空 → 0 轮模拟 + 空报告被静默标记 COMPLETE
+            # （错误终态）。重置后：重跑早期失败再 resume 会回退全量重跑
+            # （图中无智能体）或从第 1 轮恢复模拟（图中有智能体，预期语义）。
+            # 全新会话 current_round 本就为 0 且无快照，此处为幂等空转。
+            if session.current_round:
+                self.session_store.update(session_id, current_round=0)
+                session.current_round = 0
+            _row = self.session_store.get(session_id) or {}
+            _cfg = _row.get("config_json") or {}
+            if isinstance(_cfg, dict) and "state_snapshot" in _cfg:
+                def _drop_stale_snapshot(cfg: dict) -> None:
+                    cfg.pop("state_snapshot", None)
+                self.session_store.mutate_config(session_id, _drop_stale_snapshot)
 
         orchestrator = DeductionOrchestrator(
             session=session,
@@ -308,17 +354,30 @@ class DeductionEngine:
         try:
             await orchestrator.run()
         finally:
-            self.close_graph()
+            # P1 修复：仅当图指针仍属于本会话时才关闭——并发多会话时
+            # self.graph/_graph_sid 可能已被 get_graph 切到会话 B，无条件
+            # close_graph() 会关掉 B 的运行中句柄（B 下次图操作报
+            # "Kuzu connection is None"，且 B 的溯源数据被提前落盘）。
+            # 已完成会话的陈旧句柄由 _evict_stale_graphs_locked 后续清理，
+            # 不关不泄漏。
+            if self._graph_sid == session_id:
+                self.close_graph()
             self.cleanup_events(session_id)
 
         # Persist token stats
         import json
 
-        from strategy_forge.core.token_counter import accumulator
+        from strategy_forge.core.token_counter import accumulator, merge_persisted_stats
         stats = accumulator.get_session_stats(session_id)
         if stats:
+            # P3-2 修复：后端重启后累加器为空，resume 后首次写入会以
+            # "仅 resume 后"的统计覆写 DB 中暂停前累计值。与 DB 存量
+            # 逐 key max 合并，保证计量只增不减。
+            _old = (self.session_store.get(session_id) or {}).get("token_json")
             self.session_store.update(session_id,
-                                      token_json=json.dumps(stats, ensure_ascii=False))
+                                      token_json=json.dumps(
+                                          merge_persisted_stats(_old, stats),
+                                          ensure_ascii=False))
 
         updated = self.get_session(session_id)
         if updated is None:

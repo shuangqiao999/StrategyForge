@@ -163,6 +163,7 @@ const PHASE_LABELS: Record<string, string> = {
   complete: "已完成",
   failed: "失败",
   paused: "已暂停",
+  cancelled: "已取消",
 };
 const RUNNING_SET = new Set(["ontology_running","graph_running","agents_running","simulating","reporting","optimizing"]);
 
@@ -294,6 +295,8 @@ export default function App() {
   // 修复（F2）：按日志 id 去重——服务端重连时会重推全量日志（catch-up），
   // 前端 append 不去重会导致日志爆炸。id 为 deduction_logs 自增主键，全局唯一。
   const seenLogIdsRef = useRef<Set<number>>(new Set());
+  // P3-6: SSE 放弃重连后的慢轮询定时器（见 SSE effect onerror 分支）
+  const ssePollRef = useRef<number | null>(null);
   // 会话详情请求令牌：快速连续切换会话时丢弃迟到响应，
   // 防止会话 A 的材料/目标覆盖已选中的会话 B 的表单状态
   const selectReqRef = useRef(0);
@@ -1000,6 +1003,11 @@ export default function App() {
   //  - onerror 有限退避重连，仅当会话仍运行且仍被选中时才重连
   const selectedStatus = sessions.find(s => s.id === selectedId)?.status;
   useEffect(() => {
+    // P3-6: 清理上一次运行遗留的 SSE 放弃后慢轮询（切换会话/状态变化时）
+    if (ssePollRef.current !== null) {
+      window.clearInterval(ssePollRef.current);
+      ssePollRef.current = null;
+    }
     // 复用模块级 RUNNING_SET（内容与旧内联列表一致，避免两处漂移）
     const shouldRun = !!selectedId && !!selectedStatus && RUNNING_SET.has(selectedStatus);
 
@@ -1076,7 +1084,15 @@ export default function App() {
         es.close();
         if (esRef.current === es) esRef.current = null;
         sseSidRef.current = null;
-        fetchSessions();   // 交回 sessions 轮询/手动刷新兜底
+        // P3-6: 旧版放弃 SSE 后只调一次 fetchSessions，注释"交回 sessions
+        // 轮询兜底"与实现脱节——不存在全局 sessions 轮询，会话仍在运行时
+        // selectedStatus 不变 → 本 effect 不重跑 → UI 永远停在"推演中"
+        // （仅手动刷新/切换会话可恢复）。现启动慢轮询（15s）：状态离开
+        // 运行态时 effect 重跑并在顶部清理该定时器。
+        if (ssePollRef.current === null) {
+          ssePollRef.current = window.setInterval(() => { fetchSessions(); }, 15000);
+        }
+        fetchSessions();
         return;
       }
       // 其余情况交给 EventSource 自动重连（浏览器内建退避）；重推的日志由去重集吸收。
@@ -1094,6 +1110,11 @@ export default function App() {
       if (esRef.current) { esRef.current.close(); esRef.current = null; }
       sseSidRef.current = null;
       seenLogIdsRef.current = new Set();
+      // P3-6: 清理 SSE 放弃后的慢轮询定时器
+      if (ssePollRef.current !== null) {
+        window.clearInterval(ssePollRef.current);
+        ssePollRef.current = null;
+      }
     };
   }, []);
 

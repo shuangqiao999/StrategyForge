@@ -28,6 +28,11 @@ dependencies = [
     # 抛 "Form data requires python-multipart"（实测 2026-12-25 CI 红）。
     "python-multipart>=0.0.18",
     "uvicorn[standard]>=0.24.0",
+    # entity_registry 顶层 `import yaml`（layer3_config.yaml 加载）直接依赖。
+    # 此前仅经 uvicorn[standard] extras 传递引入（pyyaml>=5.1; extra=='standard'）
+    # ——未声明的传递依赖：上游一旦移出 extras，干净安装即 ImportError
+    # （同 python-multipart 教训，见上方注释）。显式声明兜底。
+    "pyyaml>=6.0",
     "sse-starlette>=2.0",
     "python-dotenv>=1.0",
     "PyPDF2>=3.0.1",

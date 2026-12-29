@@ -378,3 +378,99 @@ def test_global_refine_reattaches_kuzu_id(monkeypatch):
     by_name = {e["name"]: e for e in out}
     assert by_name["史密斯教授"].get("id") == "k1", "改名实体未经别名找回 ID"
     assert not by_name["新造实体"].get("id"), "新造实体不应有 ID（无图谱节点）"
+
+
+# ── 7. 第二轮实体规则批次回归（2026-12：P1-1 环/链、P2-1 完整性、P2-2 _default、P2-3 投票、P3-1 温度） ──
+
+def test_memory_merge_alias_cycle_no_entity_loss():
+    """P1-1：别名互引环不得双实体丢失。
+
+    旧版单遍迁移：分片A 注册"闯王"带别名"李自成"、分片B 注册"李自成"带
+    别名"闯王"→ 两个名字都进 merge_sources，全部实体信息凭空消失。
+    现并查集等价类：环安全，合并为单实体且信息完整。
+    """
+    from strategy_forge.engine.entity_registry import _memory_merge
+    pool = [
+        {"name": "闯王", "aliases": ["李自成"], "type": "人物", "description": "d1", "id": "k1"},
+        {"name": "李自成", "aliases": ["闯王"], "type": "人物", "description": "d2", "id": "k2"},
+    ]
+    merged, _ = _memory_merge(pool, "geo_strategy")
+    assert len(merged) == 1, f"互引环应合并为单实体，实际 {len(merged)} 个: {merged}"
+    m = merged[0]
+    names = {m["name"], *m["aliases"]}
+    assert names == {"闯王", "李自成"}, f"环上两名字应都在输出中: {names}"
+    assert "d1" in m["description"] and "d2" in m["description"], "环上信息不得丢失"
+    assert m["id"], "ID 不得随环归并丢弃"
+
+
+def test_memory_merge_chain_order_independent():
+    """P1-1：别名链（A带别名B、B带别名C）归并与迭代顺序无关，信息完整。"""
+    from strategy_forge.engine.entity_registry import _memory_merge
+    pool = [
+        {"name": "甲组织", "aliases": ["乙组织"], "type": "组织", "description": "da", "id": "k1"},
+        {"name": "乙组织", "aliases": ["丙组织"], "type": "组织", "description": "db", "id": "k2"},
+        {"name": "丙组织", "aliases": [], "type": "组织", "description": "dc", "id": "k3"},
+    ]
+    merged, _ = _memory_merge(pool, "geo_strategy")
+    assert len(merged) == 1, f"链式别名应归并为单实体，实际 {len(merged)} 个: {merged}"
+    m = merged[0]
+    for d in ("da", "db", "dc"):
+        assert d in m["description"], f"链上信息 {d} 丢失"
+    assert m["id"] in ("k1", "k2", "k3"), "链归并后 ID 应保留链上任一非空 ID"
+
+
+def test_memory_merge_type_vote_tie_deterministic():
+    """P2-3：类型投票平票时结果确定（sorted 后 max，不依赖 PYTHONHASHSEED）。"""
+    from strategy_forge.engine.entity_registry import _memory_merge
+    pool = [
+        {"name": "实体X", "aliases": [], "type": "组织", "description": "d", "id": ""},
+        {"name": "实体X", "aliases": [], "type": "人物", "description": "d", "id": ""},
+    ]
+    merged, _ = _memory_merge(pool, "geo_strategy")
+    # 平票（各1票）：确定性规则应选字典序较小者"人物"（sorted 后首个最大值）
+    assert merged[0]["type"] == "人物", f"平票结果不确定: {merged[0]['type']}"
+
+
+def test_global_refine_restores_missing_entities(monkeypatch):
+    """P2-1：LLM 精修输出截断/漏实体时按名称/ID 核对原样补回。"""
+    from strategy_forge.core.llm_client import DeductionLLMClient
+    from strategy_forge.engine import entity_registry as er_mod
+
+    async def fake_chat_json(self, messages, system="", schema_name="", **kw):
+        # 模拟 max_tokens 截断：2 个输入实体只返回 1 个，且无别名交叉引用
+        return SimpleNamespace(content=json.dumps({"entities": [
+            {"name": "史密斯", "aliases": [], "type": "人物", "description": "d"},
+        ]}, ensure_ascii=False))
+
+    monkeypatch.setattr(DeductionLLMClient, "chat_json", fake_chat_json)
+    merged = [
+        {"name": "史密斯", "aliases": [], "type": "人物", "description": "d", "id": "k1"},
+        {"name": "蓝国", "aliases": [], "type": "国家", "description": "d", "id": "k2"},
+    ]
+    out = asyncio.run(er_mod._layer1_global_refine(merged, [], "原文", None))
+    by_name = {e["name"]: e for e in out}
+    assert "史密斯" in by_name and "蓝国" in by_name, f"缺失实体未补回: {list(by_name)}"
+    assert by_name["蓝国"].get("id") == "k2", "补回实体应保留原 Kuzu ID"
+
+
+def test_domain_prompt_default_fallback_alive():
+    """P2-2：_default 兜底链必须存活（旧版 startswith('_') 把它滤掉→恒死）。"""
+    from strategy_forge.core.rule_templates import get_domain_prompt
+    val = get_domain_prompt("不存在的域_xyz", "l2_entity_rules")
+    assert val, "_default 兜底链死亡：未匹配域拿到空 prompt"
+    assert "通用博弈分析专家" in val, f"兜底内容异常: {val[:50]}"
+
+
+def test_detect_domain_temperature_zero():
+    """P3-1：领域识别必须 temperature=0（确定性分类，跨次可复现）。"""
+    from strategy_forge.engine.rule_engine import RuleEngine
+    captured = {}
+
+    class FakeClient:
+        async def chat_json(self, messages, **kw):
+            captured.update(kw)
+            return SimpleNamespace(content='{"domain": "military", "confidence": 0.9}')
+
+    dom = asyncio.run(RuleEngine.detect_domain("两国边境爆发激烈交火", FakeClient()))
+    assert captured.get("temperature") == 0, f"detect_domain 温度非 0: {captured.get('temperature')}"
+    assert dom == "military"

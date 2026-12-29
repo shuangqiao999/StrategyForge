@@ -29,6 +29,9 @@ class SessionStatus(StrEnum):
     PAUSED = "paused"
     FAILED = "failed"
     OPTIMIZING = "optimizing"
+    # P2-1（API 区）：优化器用户取消的终态——保留部分报告；不在
+    # _RUNNING_STATUSES 内，会话可再次启动/优化
+    CANCELLED = "cancelled"
 
 
 @dataclass

@@ -2795,7 +2795,6 @@ class SimulationEngine:
 
         alive_agents = [a for a in self.agents
                         if a.entity_id in states and re_engine.is_alive(states[a.entity_id])]
-        alive_ids = [a.entity_id for a in alive_agents]
         if not alive_agents:
             return sim_round
 
@@ -2803,7 +2802,12 @@ class SimulationEngine:
         self._rng.shuffle(ordered)
 
         # Pre-build O(1) entity-id→index map for spatial lookups
-        alive_id_to_idx = {eid: i for i, eid in enumerate(alive_ids)} if alive_ids else {}
+        # P1 修复：索引口径必须与空间数组一致——sp.positions 由 build_context
+        # 按全量 entity_ids（含死实体，states 不剪枝）构建且经 prev_spatial
+        # 跨轮沿用；旧版按存活列表建索引，首个实体死亡后所有存活实体的空间
+        # 下标系统性错位 → 决策 prompt 渲染到别的实体的坐标/距离/碰撞状态。
+        _full_ids = [a.entity_id for a in self.agents if a.entity_id in states]
+        alive_id_to_idx = {eid: i for i, eid in enumerate(_full_ids)} if _full_ids else {}
 
         def others_ctx(self_id: str) -> str:
             # B1: 只渲染 Top-K 最相关他方(盟友/对手>最近>最危急)，其余仅计数量，
@@ -3051,6 +3055,36 @@ class SimulationEngine:
             self.reasoner._recent_action_types = _dd_q(
                 list, {k: list(v) for k, v in _snap_rat.items()})
 
+        def _return_overrides() -> None:
+            """归还 plan 装配期间已弹出的用户强制 override（_pop_override
+            已消费 remaining）。本轮整体丢弃（连接故障/取消）前必须调用，
+            否则用户显式干预被失败轮静默吞掉。
+            store 条目仍存在（remaining 未耗尽，弹出时已原地减过）则 +1 恢复；
+            已弹出（remaining 耗尽）则按决策 dict 携带的原字段重建，
+            remaining 恢复为弹出前值（_ov_remaining + 1）。"""
+            store = self._fsm_override_store
+            if store is None:
+                return
+            for p in plan:
+                if isinstance(p, dict) and p.get("driver") == "forced":
+                    _key = p.pop("_ov_store_key", None) or p.get("actor_id")
+                    if not _key:
+                        continue
+                    if _key in store:
+                        try:
+                            store[_key]["remaining"] = int(store[_key].get("remaining", 0)) + 1
+                        except (TypeError, ValueError):
+                            store[_key]["remaining"] = 1
+                    else:
+                        try:
+                            _rem = max(1, int(p.get("_ov_remaining", 0)) + 1)
+                        except (TypeError, ValueError):
+                            _rem = 1
+                        _restored = {k: v for k, v in p.items()
+                                     if not k.startswith("_ov_") and k != "driver"}
+                        _restored["remaining"] = _rem
+                        store[_key] = _restored
+
         if llm_idx and not (self._cancel is not None and self._cancel.is_set()):
             from strategy_forge.core.llm_client import LLMConnectionError
             llm_results = await asyncio.gather(
@@ -3061,6 +3095,10 @@ class SimulationEngine:
                 if ratio >= (_cfg.deduction_sim_fail_ratio if '_cfg' in dir() else 0.75):
                     first = next((r for r in llm_results if isinstance(r, LLMConnectionError)), None)
                     _rollback_q_state()
+                    # P2 修复：连接故障 raise 与取消同属"本轮不提交"语义——
+                    # 旧版只归还取消路径的 override，此路径漏归还（用户干预
+                    # 在基础设施故障下被消耗且无日志痕迹）
+                    _return_overrides()
                     raise ConnectionFailureError(str(first) if first else f"连接故障：{conn_fails}/{len(llm_idx)} agent 无法连接 LLM")
             for i, raw in zip(llm_idx, llm_results, strict=False):
                 if isinstance(raw, BaseException):
@@ -3086,30 +3124,7 @@ class SimulationEngine:
             _rollback_q_state()
             # 归还 plan 装配期间已弹出的用户强制 override（_pop_override
             # 已消费 remaining），否则本轮用户干预被静默吞掉。
-            # P2 修复：按 _pop_override 携带的原 store 键归还——store 条目
-            # 仍存在（remaining 未耗尽，弹出时已原地减过）则 +1 恢复；
-            # 已弹出（remaining 耗尽）则按决策 dict 携带的原字段重建，
-            # remaining 恢复为弹出前值（_ov_remaining + 1）。
-            store = self._fsm_override_store
-            for p in plan:
-                if isinstance(p, dict) and p.get("driver") == "forced" and store is not None:
-                    _key = p.pop("_ov_store_key", None) or p.get("actor_id")
-                    if not _key:
-                        continue
-                    if _key in store:
-                        try:
-                            store[_key]["remaining"] = int(store[_key].get("remaining", 0)) + 1
-                        except (TypeError, ValueError):
-                            store[_key]["remaining"] = 1
-                    else:
-                        try:
-                            _rem = max(1, int(p.get("_ov_remaining", 0)) + 1)
-                        except (TypeError, ValueError):
-                            _rem = 1
-                        _restored = {k: v for k, v in p.items()
-                                     if not k.startswith("_ov_") and k != "driver"}
-                        _restored["remaining"] = _rem
-                        store[_key] = _restored
+            _return_overrides()
             raise _PhaseCancelledError()
 
         # ── 前瞻规划：保存本轮真实 LLM 决策为下轮的 Rollout 基线 ──
@@ -3289,8 +3304,20 @@ class SimulationEngine:
             from .narrative_actions import resolve_visibility as _rv_q
             _q_vis = _rv_q(dec["action_type"], content, dec.get("visibility"))
             _q_target = str(dec.get("target", "") or "").strip()
-            _q_tid = getattr(self, "_name_to_id", {}).get(_q_target, "")
-            _q_parts = "|".join(filter(None, [nm, actor, _q_tid or _q_target]))
+            # P2 修复：多目标串（"A, B"）先拆分再逐目标解析 id——旧版整串作为
+            # 单一 token 进 participants，而 _event_visible_to/知识分发/向量召回
+            # 均按 "|" 精确拆分比对，指向自己的私密多目标行动对所有目标不可见
+            # （隐私语义被破坏为"无人知晓"）。拆分先例同 _grant_intel_bonuses/
+            # resolve_round 的 "A,B" 处理。
+            _q_tokens: list[str] = []
+            for _t in re.split(r"[,，、;；]", _q_target):
+                _t = _t.strip()
+                if not _t:
+                    continue
+                _tok = getattr(self, "_name_to_id", {}).get(_t, "") or _t
+                if _tok not in _q_tokens:
+                    _q_tokens.append(_tok)
+            _q_parts = "|".join(filter(None, [nm, actor] + _q_tokens))
             if _q_vis == "private":
                 meta["visibility"] = "private"
             sim_round.actions.append(SimulationAction(
@@ -3314,7 +3341,9 @@ class SimulationEngine:
                         event_type=dec["action_type"], priority=0.5,
                         visibility=_q_vis, participants=_q_parts)
                 except Exception as e:
-                    logger.debug("[Simulator] 量化事件写入 LanceDB 失败: %s", e)
+                    # P3-2: 旧版 debug 级——量化模式事件记忆写入失败生产日志
+                    # 默认不可见（嵌入服务故障时整场动态记忆缺失无迹可查）
+                    logger.warning("[Simulator] 量化事件写入 LanceDB 失败: %s", e)
             # B+因果链: 量化轮写 Event 节点 + ACTED 边 + TARGETS/CAUSED(确定性数值归因)
             # 仅主推演 persist_events=True；优化器隔离不写。
             if self._persist_events and self.graph is not None:

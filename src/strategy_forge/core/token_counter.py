@@ -5,6 +5,7 @@ without requiring any caller signature changes.
 """
 from __future__ import annotations
 
+import contextlib
 import contextvars
 from dataclasses import dataclass
 
@@ -90,6 +91,47 @@ class TokenAccumulator:
 
     def remove_session(self, session_id: str) -> None:
         self._stats.pop(session_id, None)
+
+
+def _merge_int_section(old: object, new: object) -> dict:
+    """{key: {field: int}} 段（phases/rounds）逐 key 逐字段 max 合并。"""
+    out = dict(new) if isinstance(new, dict) else {}
+    if not isinstance(old, dict):
+        return out
+    for key, ov in old.items():
+        nv = out.get(key)
+        if isinstance(ov, dict) and isinstance(nv, dict):
+            merged: dict[str, object] = {}
+            for f in ("prompt", "completion", "total"):
+                try:
+                    merged[f] = max(int(ov.get(f, 0) or 0), int(nv.get(f, 0) or 0))
+                except (TypeError, ValueError):
+                    merged[f] = nv.get(f, ov.get(f, 0))
+            out[key] = merged
+        elif key not in out:
+            out[key] = ov
+    return out
+
+
+def merge_persisted_stats(old: object, new: dict) -> dict:
+    """两份 get_session_stats() 输出的逐 key max 合并（取较大者）。
+
+    P3-2: 后端重启后 TokenAccumulator（纯内存）清空，resume 后首次持久化
+    会以"仅 resume 后"的统计覆写 DB 中暂停前累计的 token_json，计量系统性
+    少计。写入前与 DB 存量合并——重启后内存累计必为 DB 存量的子集，故
+    max 语义即"只增不减"。old 非 dict/空时原样返回 new。
+    """
+    if not isinstance(new, dict):
+        return new
+    if not isinstance(old, dict) or not old:
+        return new
+    out = dict(new)
+    for k in ("total_prompt_tokens", "total_completion_tokens", "total_tokens"):
+        with contextlib.suppress(TypeError, ValueError):
+            out[k] = max(int(old.get(k, 0) or 0), int(new.get(k, 0) or 0))
+    out["phases"] = _merge_int_section(old.get("phases"), new.get("phases") or {})
+    out["rounds"] = _merge_int_section(old.get("rounds"), new.get("rounds") or {})
+    return out
 
 
 accumulator = TokenAccumulator()

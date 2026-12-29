@@ -282,9 +282,21 @@ class StrategyOptimizer:
                 # directive 注入范围：场景带 entity_ref（己方）时只注入己方实体——
                 # 旧版经 pre_goals 全局注入，对手智能体也"知晓"策略，方案对比被污染
                 own_eid = _own_entity_id(agents, sc)
+                _ref_raw = str((sc.get("win_target") or {}).get("entity_ref") or "").strip()
                 if directive and own_eid:
                     run_pre_goals: list[str] = []
                     run_goals_by = {own_eid: [directive]}
+                elif directive and _ref_raw and not own_eid:
+                    # P2-2 修复：entity_ref 显式指定但解析失败（名称失配）——
+                    # 旧版落入 else 全局注入，对手智能体也"知晓"己方策略（正是
+                    # 限定注入要防的污染，且无日志痕迹）。现告警 + 不注入
+                    # directive（本 run 作基线），保持方案间可比性
+                    logger.warning(
+                        "[Optimizer] 场景 '%s' 的 entity_ref='%s' 未解析到任何智能体，"
+                        "directive 不注入（按基线运行）",
+                        sc.get("name", "方案"), _ref_raw)
+                    run_pre_goals = []
+                    run_goals_by = {}
                 else:
                     run_pre_goals = [directive] if directive else []
                     run_goals_by = {}
@@ -307,7 +319,10 @@ class StrategyOptimizer:
                     for rnd in range(1, total_rounds + 1):
                         if cancel_event is not None and cancel_event.is_set():
                             break
-                        await sim.run_round(rnd)
+                        # P3-8: 收集 actions——旧版量化分支不收集，RunResult
+                        # .action_count 恒 0（统计"动作数"失真；叙事分支已有收集）
+                        rd = await sim.run_round(rnd)
+                        actions.extend(rd.actions)
                     outcome = self._judge_quantified(rule_engine, states_copy, sc)
                 else:
                     sim = SimulationEngine(
@@ -362,7 +377,10 @@ class StrategyOptimizer:
         report = self._analyze(results, scenarios, objective, win_condition)
         report["cancelled"] = cancelled
         report["completed_runs"] = len(results)
-        report["total_runs"] = total
+        # P3-8: 按实际创建的任务数计——取消时创建循环 break，len(tasks) <
+        # total；旧版报计划总数，"有效结果 30/100"看似 70 次失败（实际从未
+        # 创建），失败率失真
+        report["total_runs"] = len(tasks)
         report["iterations"] = iterations
         report["failed_runs"] = failed_runs
         _eval_failed = sum(1 for r in results if r.outcome.rationale == "评估失败，取中值")
@@ -370,7 +388,7 @@ class StrategyOptimizer:
             report["eval_failed_runs"] = _eval_failed  # LLM 评估失败取中值的 run 数（稀释统计显著性）
         olog(
             ("优化已取消，" if cancelled else "优化完成，")
-            + f"有效结果 {len(results)}/{total}"
+            + f"有效结果 {len(results)}/{len(tasks)}"
             + (f"，失败 {failed_runs} 次（未计入胜率但已报告）" if failed_runs else "")
             + (f"，评估失败取中值 {_eval_failed} 次" if _eval_failed else "")
             + (f"，推荐方案：{report['recommended']['name']}" if report.get("recommended") else "")
@@ -390,11 +408,27 @@ class StrategyOptimizer:
                     rep_states = {eid: copy.deepcopy(st) for eid, st in base_states.items()}
                     _rec_directive = str(rec_sc.get("directive", "") or "").strip()
                     _rec_own = _own_entity_id(agents, rec_sc)
+                    _rec_ref = str((rec_sc.get("win_target") or {}).get("entity_ref") or "").strip()
+                    # P2-2: 与 one_run 同口径——entity_ref 指定但解析失败时
+                    # 不全局注入（告警 + 基线运行）
+                    if _rec_directive and _rec_own:
+                        _rec_pre_goals: list[str] = []
+                        _rec_goals_by = {_rec_own: [_rec_directive]}
+                    elif _rec_directive and _rec_ref:
+                        logger.warning(
+                            "[Optimizer] 推荐方案 '%s' 的 entity_ref='%s' 未解析到"
+                            "任何智能体，代表性推演不注入 directive（基线运行）",
+                            rec_name, _rec_ref)
+                        _rec_pre_goals = []
+                        _rec_goals_by = {}
+                    else:
+                        _rec_pre_goals = [_rec_directive] if _rec_directive else []
+                        _rec_goals_by = {}
                     rep_sim = SimulationEngine(
                         agents=copy.deepcopy(agents), graph=graph, total_rounds=total_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
-                        pre_goals=[] if (_rec_directive and _rec_own) else ([_rec_directive] if _rec_directive else []),
-                        per_agent_goals={_rec_own: [_rec_directive]} if (_rec_directive and _rec_own) else {},
+                        pre_goals=_rec_pre_goals,
+                        per_agent_goals=_rec_goals_by,
                         seed=20240101, temperature=0.6, persist_events=True, max_concurrent=None,
                         rule_engine=rule_engine, states=rep_states, enable_narrate=False,
                         enable_multi_action=enable_multi_action, max_actions=max_actions,
@@ -413,10 +447,21 @@ class StrategyOptimizer:
                     _rep_verdict = None
                     with contextlib.suppress(Exception):
                         _rep_verdict = compute_objective_verdict(rule_engine, rep_states)
+                    # P2-1 修复：旧版缺 states/thresholds/rule_engine——
+                    # generate_report 的 is_narrative 在 states=None 时恒真 →
+                    # 报告必走叙事分支，而 verdict 只在量化分支注入（E6 修复
+                    # 成死代码），量化摘要/阈值线/initial_metrics 也全缺。
+                    # 现与主推演路径（orchestrator _phase5_report）口径对齐。
+                    # pre_goals 传 directive 作报告"核心问题"语境（注入范围的
+                    # 己方/全局限定是运行期机制，报告为事后分析文档）
                     rep = await generate_report(
                         session=session, graph=graph, rounds=rep_rounds,
                         log_fn=lambda _p, _m: None, preprocessor=None,
-                        verdict=_rep_verdict)
+                        verdict=_rep_verdict,
+                        states=rep_states,
+                        thresholds=rule_engine.pack.get("thresholds", {}) if rule_engine else None,
+                        rule_engine=rule_engine,
+                        pre_goals=[_rec_directive] if _rec_directive else [])
                     payload = {
                         "summary": rep.summary,
                         "key_events": rep.key_events,
@@ -565,7 +610,10 @@ class StrategyOptimizer:
             n = len(runs)
             succ = sum(1 for r in runs if r.outcome.success)
             mean = statistics.mean(wins) if wins else 0.0
-            sd = statistics.pstdev(wins) if n > 1 else 0.0
+            # P3-5: pstdev→stdev——wins 是迭代抽样的样本，样本标准差（n-1）
+            # 才是无偏估计；总体标准差系统性低估方差 → CI95 过窄、高估方案
+            # 差异显著性
+            sd = statistics.stdev(wins) if n > 1 else 0.0
             ci = 1.96 * sd / math.sqrt(n) if n > 0 else 0.0
             cost_mean = statistics.mean(costs) if costs else 0.0
             stats_list.append({
@@ -599,7 +647,11 @@ class StrategyOptimizer:
         recommended = None
         if stats_list:
             if objective == "max_win_rate":
-                best = max(stats_list, key=lambda x: x["win_mean"])
+                # P3-5: 目标名"最高胜率"（前端标签），旧版仅按 win_mean（平均
+                # 达成度）排序、与名称不符。现以 success_rate（达成率）为主键、
+                # win_mean 为 tie-break（达成率全 0 时仍保留区分度，不退化为
+                # 首选项选择）
+                best = max(stats_list, key=lambda x: (x["success_rate"], x["win_mean"]))
             elif objective == "min_cost":
                 best = min(stats_list, key=lambda x: x["cost_mean"])
             else:  # balanced: 帕累托前沿上 (胜率-成本) 最大，同分取更稳定（CI更窄）

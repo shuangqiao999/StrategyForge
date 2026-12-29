@@ -198,6 +198,15 @@ _TRUNCATION_HINT = (
     "1) 输出紧凑完整的 JSON——所有括号必须闭合，前后不得有任何解释文字；"
     "2) 控制正文长度、不要发散，确保一次性输出完整可解析的 JSON。")
 
+# 调用级失败（模型输出非法 JSON，解析错误位置远低于输出预算）时追加的纠正指令。
+# E2E 实测（qwen4-35b，报告三次连败 char 367/492/788）：本地模型偶发在 JSON
+# 字符串内输出未转义换行/杂散字符——同参重试几乎必然复现同型非法格式。
+_FORMAT_HINT = (
+    "\n\n【重要】上一次输出不是合法 JSON，无法解析（错误位置远在输出末尾之前，"
+    "不是长度问题）。本次必须："
+    "1) 只输出严格合法的 JSON：字符串内的换行/引号/制表符必须转义为 \\n、\\\"、\\t；"
+    "2) 不得输出注释、尾逗号、单引号；JSON 前后不得有任何解释文字。")
+
 # 客观裁决一致性后置校验用：胜出断言关键词 + 否定前缀（命中否定则不算断言）
 _WIN_CLAIM_KW = ("胜出", "获胜", "胜利", "达成目标")
 _WIN_NEG_PREFIX = ("未能", "没有", "无从", "难以", "不得", "绝不", "未", "没")
@@ -936,16 +945,25 @@ async def generate_report(
     # max_tokens 截断，减半预算只会截得更碎，三连败落"报告生成失败"占位。
     # 现按失败模式区分：疑似截断（括号未闭合/JSON 不完整）→ 保持预算并追加
     # "紧凑完整"强化指令；仅输出明显发散（括号闭合仍解析失败）时才减半。
+    # 修复（E2E 报告三连败）：调用级失败（模型输出非法 JSON）此前归入"发散"
+    # 分支——减半预算同参重试。但解析错误位置远在输出末尾之前（实测 char
+    # 367/15000），减半毫无意义还制造真截断风险；同参重试几乎必然复现同型
+    # 非法格式（本地模型偶发未转义换行）。现追加 _FORMAT_HINT 纠正指令并
+    # 保持预算；会话日志同时带错误详情（旧版只记类型名，UI 无法定位原因）。
     report_data: dict[str, Any] = {}
     max_retries = 3
     last_error: str = ""
-    _last_truncated = False
+    # 失败模式："truncated"=疑似截断 / "format"=调用级非法 JSON / "parse"=其他解析失败
+    _last_fail_mode = ""
     for attempt in range(1, max_retries + 1):
-        _current_max = (report_max_tokens if (attempt == 1 or _last_truncated)
+        _current_max = (report_max_tokens
+                        if (attempt == 1 or _last_fail_mode in ("truncated", "format"))
                         else max(1500, report_max_tokens // 2))
         _msgs = messages
-        if attempt > 1 and _last_truncated:
+        if attempt > 1 and _last_fail_mode == "truncated":
             _msgs = [Message(role="user", content=prompt_str + _TRUNCATION_HINT)]
+        elif attempt > 1 and _last_fail_mode == "format":
+            _msgs = [Message(role="user", content=prompt_str + _FORMAT_HINT)]
         try:
             response = await client.chat_json(
                 _msgs, system=system,
@@ -958,15 +976,20 @@ async def generate_report(
             # 区块并存，自相矛盾。
             if isinstance(report_data, dict) and report_data.get("narrative"):
                 break  # 解析成功且含正文
-            _last_truncated = _looks_truncated(content)
+            _last_fail_mode = "truncated" if _looks_truncated(content) else "parse"
             raw_preview = (content or "")[:200].replace("\n", "\\n")
-            last_error = (f"parse_fail(attempt={attempt}, truncated={_last_truncated}, "
+            last_error = (f"parse_fail(attempt={attempt}, truncated={_last_fail_mode == 'truncated'}, "
                           f"preview='{raw_preview}')")
-            log_fn("report", f"报告 JSON 解析失败(第{attempt}次, 疑似截断={_last_truncated})，"
-                             f"{'保持预算并强化紧凑完整指令' if _last_truncated else '降 max_tokens'}重试")
+            log_fn("report", f"报告 JSON 解析失败(第{attempt}次, 疑似截断={_last_fail_mode == 'truncated'})，"
+                             f"{'保持预算并强化紧凑完整指令' if _last_fail_mode == 'truncated' else '降 max_tokens'}重试")
         except Exception as e:
             last_error = f"llm_fail(attempt={attempt}, err={e})"
-            log_fn("report", f"报告 LLM 调用失败(第{attempt}次)：{type(e).__name__}")
+            # 修复：会话日志必须带错误详情——旧版只记类型名（"LLMResponseError"），
+            # UI 日志无法定位失败原因（详情只进后端日志，用户侧不可见）
+            log_fn("report", f"报告 LLM 调用失败(第{attempt}次)：{type(e).__name__}: {str(e)[:200]}")
+            # 调用级失败：非法 JSON 输出（llm_client 错误信息含 "valid JSON" 及
+            # 解析位置/预算）→ 格式纠正指令重试；连接类错误保持旧减半策略
+            _last_fail_mode = "format" if "valid JSON" in str(e) else "parse"
             if attempt < max_retries:
                 import asyncio
                 await asyncio.sleep(1.0 * attempt)

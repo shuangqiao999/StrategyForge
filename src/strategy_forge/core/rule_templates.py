@@ -652,12 +652,47 @@ def _deep_merge(base: dict, child: dict) -> dict:
 
 
 def _apply_inheritance() -> None:
-    """后处理：对标记了 inherited_from 的域，从祖先域合并规则。"""
+    """后处理：对标记了 inherited_from 的域，从祖先域合并规则。
+
+    按继承图拓扑排序处理（祖先先于后代）：多级继承 A←B←C 若按加载序先处理
+    A，A 合并到的是 B 的"未继承 C"模板，静默丢失祖父域配置。成环域告警后
+    按原序处理（尽力合并，不阻塞加载）。
+    """
     import copy as _copy
-    for domain, tpl in list(_RULE_CACHE.items()):
+    from collections import deque
+
+    def _ancestors_of(tpl: dict) -> list[str]:
         ancestors = tpl.get("inherited_from", [])
         if not ancestors and tpl.get("extends"):
             ancestors = [tpl["extends"]]
+        return [a for a in ancestors if isinstance(a, str)]
+
+    # Kahn 拓扑排序（同批内保持插入序，结果稳定）
+    indegree: dict[str, int] = dict.fromkeys(_RULE_CACHE, 0)
+    dependents: dict[str, list[str]] = {d: [] for d in _RULE_CACHE}
+    for domain, tpl in _RULE_CACHE.items():
+        for anc in _ancestors_of(tpl):
+            if anc not in _RULE_CACHE:
+                continue  # 未知祖先：合并阶段自然跳过（既有行为）
+            indegree[domain] += 1
+            dependents[anc].append(domain)
+    queue = deque(d for d in _RULE_CACHE if indegree[d] == 0)
+    order: list[str] = []
+    while queue:
+        d = queue.popleft()
+        order.append(d)
+        for dep in dependents[d]:
+            indegree[dep] -= 1
+            if indegree[dep] == 0:
+                queue.append(dep)
+    if len(order) < len(_RULE_CACHE):
+        cyclic = [d for d in _RULE_CACHE if d not in set(order)]
+        logger.warning("[RuleTemplates] 检测到继承环，以下域按原序尽力合并: %s", cyclic)
+        order.extend(cyclic)
+
+    for domain in order:
+        tpl = _RULE_CACHE[domain]
+        ancestors = _ancestors_of(tpl)
         if not ancestors:
             continue
         merged = {}
@@ -705,8 +740,11 @@ def reload_domain_prompts() -> None:
         data = json.loads(path.read_text("utf-8"))
         if isinstance(data, dict):
             # Filter out metadata keys like "_comment"
+            # P2-2 修复：只滤 _comment——旧版 startswith("_") 连 "_default"
+            # 一并滤掉，get_domain_prompt 的 "_default" 兜底链恒死
+            # （未匹配域永远拿到空 prompt，域感知提示词静默失效）
             prompts = {k: v for k, v in data.items()
-                       if not k.startswith("_") and isinstance(v, dict)}
+                       if k != "_comment" and isinstance(v, dict)}
             if prompts:
                 _DOMAIN_PROMPTS.clear()
                 _DOMAIN_PROMPTS.update(prompts)

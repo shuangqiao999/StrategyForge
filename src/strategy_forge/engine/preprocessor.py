@@ -33,9 +33,26 @@ class PreprocessResult:
     entity_chunk_coverage: dict[str, int] = field(default_factory=dict)
     # P1: 章节索引（[{index,title,number,start,end}]；无章节结构为 []）
     chapters: list[dict[str, Any]] = field(default_factory=list)
+    # P3-4②: 向量索引降级标记（维度探测失败/批量嵌入失败时非空）——
+    # 本次预处理无原文召回可用，编排器写入会话日志让用户可见
+    # （书籍模式有行数守卫快速失败，会话模式旧版静默带残缺跑完全程）。
+    index_degraded: str = ""
 
 
 class DeductionPreprocessor:
+    @staticmethod
+    def _env_int(name: str, default: int) -> int:
+        """环境变量整数解析：非法值回退默认 + warning（见 __init__ P3-5 注释）。"""
+        raw = os.getenv(name, "")
+        if not raw:
+            return default
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            logger.warning("[Preprocessor] 环境变量 %s=%r 非整数，回退默认 %d",
+                           name, raw, default)
+            return default
+
     def __init__(self, workspace_root: str | Path, session_id: str,
                  table_name: str | None = None) -> None:
 
@@ -48,9 +65,14 @@ class DeductionPreprocessor:
         # 嵌入文本前缀长度：默认跟随 chunk_size（覆盖整块）；可用 FORGE_INDEX_PREFIX_LEN 显式覆盖。
         # 注意：前缀需适配嵌入模型上下文窗口——大上下文模型（如 qwen3-embedding）可覆盖整块。
         from strategy_forge.core.providers import registry as _reg
-        self._INDEX_PREFIX_LEN = int(os.getenv("FORGE_INDEX_PREFIX_LEN", "") or _reg.chunk_size)
+        # P3-5 修复：env 解析旧版裸 int()——.env 手误（如 =auto）会从构造器抛
+        # 裸 ValueError，全部会话创建/书籍摄入瘫痪且难定位；"0" 前缀长度会让
+        # 所有嵌入输入变空串 → 全库向量趋同、检索静默变垃圾。现非法值回退
+        # 默认 + warning，前缀/片段宽度钳制 ≥1。
+        self._INDEX_PREFIX_LEN = max(
+            1, self._env_int("FORGE_INDEX_PREFIX_LEN", int(_reg.chunk_size)))
         # 召回时按实体名定位的片段宽度（决策期每片段带回的字符数）。
-        self._recall_snippet_chars = int(os.getenv("FORGE_RECALL_SNIPPET_CHARS", "600"))
+        self._recall_snippet_chars = max(1, self._env_int("FORGE_RECALL_SNIPPET_CHARS", 600))
 
         self._db: Any = None
         self._table: Any = None
@@ -79,6 +101,13 @@ class DeductionPreprocessor:
         # P2-10: 事件嵌入失败计数——旧版仅 logger.debug 后静默 return，
         # 嵌入服务故障时整个会话的动态事件记忆无声缺失且无迹可查。
         self.event_embed_failures: int = 0
+        # P3-2: 事件表写入失败计数（三段 schema fallback 全失败——维度不匹配/
+        # 磁盘满/未知 schema 变体）。旧版异常直接上抛、preprocessor 内无日志，
+        # 量化模式调用方仅 debug 级 → 事件记忆缺失近乎不可观测。
+        self.event_write_failures: int = 0
+        # P2-1: 召回/检索失败计数——旧版 4 处裸 return []（嵌入失败/搜索异常），
+        # 嵌入服务故障或换模型后召回全灭无迹可查。
+        self.retrieval_failures: int = 0
 
         self._embed_config = self._resolve_embed_config()
         self._embed_url = self._resolve_embed_url()
@@ -221,6 +250,22 @@ class DeductionPreprocessor:
                     break
         except Exception:
             pass
+        # P2-1 修复：维度一致性校验——表由历史嵌入模型建成，当前模型维度不
+        # 匹配时向量查询必败（被调用方裸 except 吞掉 → 召回静默归零无迹可查；
+        # 维度恰相同而模型不同时更隐蔽：检索"正常"但内容无关）。不匹配时
+        # ERROR 留痕并把 _dim 切到当前模型维度——事件表是会话私有的，按当前
+        # 维度建（动态事件记忆仍可用）；旧表原文检索牺牲（失败留痕，见
+        # _note_retrieval_failure）。
+        if self._dim > 0:
+            cur_dim = self._auto_detect_dim()
+            if cur_dim > 0 and cur_dim != self._dim:
+                logger.error(
+                    "[Preprocessor] 嵌入模型维度不匹配：表 %s dim=%d（历史模型建成），"
+                    "当前模型 dim=%d——该表原文检索将不可用（失败会留痕）。"
+                    "请重建索引（书籍：删除后重新摄入；会话：清数据重推）或换回原嵌入模型。"
+                    "事件记忆按当前模型维度新建。",
+                    table_name, self._dim, cur_dim)
+                self._dim = cur_dim
         try:
             names = set(table.schema.names)
         except Exception:
@@ -312,6 +357,16 @@ class DeductionPreprocessor:
 
     # ── Sync Embedding (no asyncio) ──
 
+    def _note_retrieval_failure(self, where: str, e: Exception) -> None:
+        """P2-1②: 召回/检索失败可观测性——计数 + 前 3 次/周期 warning。
+
+        旧版 4 处裸 return []：嵌入服务故障/维度不匹配时召回全灭、
+        智能体在无原文状态下继续运行，服务端无任何日志可查。"""
+        self.retrieval_failures += 1
+        n = self.retrieval_failures
+        if n <= 3 or n % 50 == 0:
+            logger.warning("[Preprocessor] %s 失败 (#%d): %s", where, n, e)
+
     def _sync_embed_single(self, text: str) -> list[float]:
         key = text[:self._INDEX_PREFIX_LEN]
         with self._cache_lock:
@@ -330,12 +385,34 @@ class DeductionPreprocessor:
         return vec
 
     def _sync_embed_batch(self, texts: list[str]) -> list[list[float]]:
-        r = self._http.post(self._embed_url, json={
-            "input": [t[:self._INDEX_PREFIX_LEN] for t in texts],
-            "model": self._embed_model,
-        }, timeout=120)
-        r.raise_for_status()
-        return [d["embedding"] for d in r.json()["data"]]
+        """分批嵌入 POST（16 条/批）+ 按响应 index 字段重排。
+
+        P3-4: 旧版全量单 POST（100 万字符材料 ≈167 块 ~1MB payload），慢硬件
+        上 120s 超时即整体失败且恒超时则书永远无法摄入；分批后每批独立超时。
+        P3-8: OpenAI 兼容规范允许响应 data 乱序（index 字段即为重排而设），
+        旧版依赖服务端保序——某代理重排时向量与块静默错位（维度一致、无报错、
+        语义垃圾）。另加返回数量校验，缺失向量显式报错而非下游 IndexError。
+        """
+        prefixed = [t[:self._INDEX_PREFIX_LEN] for t in texts]
+        out: list[list[float]] = []
+        batch = 16
+        for start in range(0, len(prefixed), batch):
+            chunk = prefixed[start:start + batch]
+            r = self._http.post(self._embed_url, json={
+                "input": chunk,
+                "model": self._embed_model,
+            }, timeout=120)
+            r.raise_for_status()
+            data = r.json()["data"]
+            with contextlib.suppress(TypeError, ValueError, AttributeError):
+                # 无 index 字段时 sorted 键退化不报错，保持服务端顺序（向后兼容）
+                data = sorted(data, key=lambda d: int(d.get("index", 0)))
+            if len(data) != len(chunk):
+                raise RuntimeError(
+                    f"嵌入服务返回 {len(data)} 条向量，期望 {len(chunk)} 条"
+                    f"（batch {start // batch}）")
+            out.extend(d["embedding"] for d in data)
+        return out
 
     def _auto_detect_dim(self) -> int:
         try:
@@ -388,13 +465,24 @@ class DeductionPreprocessor:
                     "priority": priority, "event_type": event_type,
                 }])
             except Exception:
-                # Fallback for old tables without priority/event_type columns
-                self._event_table.add([{
-                    "event_id": str(uuid.uuid4()),
-                    "vector": vec, "content": content,
-                    "agent_id": agent_id, "round_number": round_number,
-                    "session_id": self.session_id,
-                }])
+                try:
+                    # Fallback for old tables without priority/event_type columns
+                    self._event_table.add([{
+                        "event_id": str(uuid.uuid4()),
+                        "vector": vec, "content": content,
+                        "agent_id": agent_id, "round_number": round_number,
+                        "session_id": self.session_id,
+                    }])
+                except Exception as e3:
+                    # P3-2 修复：三段写入全失败（维度不匹配/磁盘满/未知 schema
+                    # 变体）——旧版异常直接上抛、此处无日志，量化模式调用方仅
+                    # debug 级 → 事件记忆缺失近乎不可观测。计数 + 周期 warning。
+                    self.event_write_failures += 1
+                    n = self.event_write_failures
+                    if n <= 3 or n % 50 == 0:
+                        logger.warning(
+                            "[Preprocessor] add_event_memory 写入失败 (#%d): %s", n, e3)
+                    return
         # 事件表已变更，标记 FTS 索引需在下次检索前重建（每轮至多一次）
         self._event_fts_dirty = True
 
@@ -506,7 +594,9 @@ class DeductionPreprocessor:
             return cached
         try:
             query_vec = self._sync_embed_single(query_text)
-        except Exception:
+        except Exception as e:
+            self._note_retrieval_failure(
+                f"retrieve_dynamic_events 嵌入('{query_text[:40]}')", e)
             return []
         if use_hybrid:
             self._ensure_event_fts()
@@ -522,16 +612,19 @@ class DeductionPreprocessor:
             with contextlib.suppress(Exception):
                 q = q.where(where_clause)
             raw = q.limit(fetch_k).to_list()
-        except Exception:
+        except Exception as e:
             # 混合检索若因索引/版本异常失败，兜底回退纯向量
             if hybrid:
                 try:
                     raw = (self._event_table.search(query_vec).metric("cosine")
                            .limit(fetch_k).to_list())
                     hybrid = False
-                except Exception:
+                except Exception as e2:
+                    self._note_retrieval_failure(
+                        "retrieve_dynamic_events 向量搜索(hybrid 回退)", e2)
                     return []
             else:
+                self._note_retrieval_failure("retrieve_dynamic_events 向量搜索", e)
                 return []
         if not raw:
             return []
@@ -579,12 +672,14 @@ class DeductionPreprocessor:
                 return list(cached)
         try:
             query_vec = self._sync_embed_single(entity_name)
-        except Exception:
+        except Exception as e:
+            self._note_retrieval_failure(f"retrieve_for_entity 嵌入('{entity_name}')", e)
             return []
         try:
             raw = self._hybrid_or_vector_search(self._table, query_vec, entity_name,
                                                 top_k * 3)
-        except Exception:
+        except Exception as e:
+            self._note_retrieval_failure(f"retrieve_for_entity 搜索('{entity_name}')", e)
             return []
         results: list[str] = []
         seen: set[str] = set()
@@ -680,7 +775,8 @@ class DeductionPreprocessor:
         dim = self._auto_detect_dim()
         self._dim = dim
         if dim <= 0:
-            logger.warning("[Preprocessor] Dimension is 0, skipping LanceDB indexing")
+            logger.error("[Preprocessor] 维度探测失败（嵌入服务不可用或未配置），"
+                         "跳过 LanceDB 索引——本次预处理无原文召回")
             self._result = PreprocessResult(
                 session_id=self.session_id, chunks=list(chunks),
                 high_freq_entities=high_freq, low_freq_entities=low_freq,
@@ -690,7 +786,8 @@ class DeductionPreprocessor:
                 entity_aliases=all_entities,
                 total_chunks=len(chunks), total_entities=len(all_entities),
                 entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
-                chapters=chapters_json)
+                chapters=chapters_json,
+                index_degraded="维度探测失败（嵌入服务不可用或未配置）")
             return self._result
 
         # P0 修复：重跑幂等——旧版 _table.add() 是追加式：阶段 2 重跑
@@ -711,14 +808,17 @@ class DeductionPreprocessor:
         try:
             vecs = self._sync_embed_batch(chunk_prefixes)
         except Exception as e:
-            logger.warning("[Preprocessor] Batch embed failed: %s", e)
+            # P3-4②: 旧版仅 warning 后带空向量表跑完全程——大会话静默退化
+            # 为无原文召回且用户无感知。现显式标记降级（编排器写会话日志）。
+            logger.error("[Preprocessor] 批量嵌入失败，本次预处理无原文召回: %s", e)
             self._result = PreprocessResult(
                 session_id=self.session_id, chunks=list(chunks),
                 high_freq_entities=high_freq, low_freq_entities=low_freq,
                 entity_aliases=all_entities,
                 total_chunks=len(chunks), total_entities=len(all_entities),
                 entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
-                chapters=chapters_json)
+                chapters=chapters_json,
+                index_degraded=f"批量嵌入失败: {str(e)[:200]}")
             return self._result
 
         # P1: 行携带叙事时序坐标（旧表无坐标列时回退旧 schema 写入）
@@ -729,7 +829,11 @@ class DeductionPreprocessor:
             for i, r in enumerate(rows):
                 r["chunk_index"] = i
                 r["source_pos"] = int(getattr(chunks[i], "source_pos", 0) or 0)
-                r["chapter_index"] = int(getattr(chunks[i], "chapter_index", -1) or -1)
+                # P3-1 修复：0 是 falsy——旧版 `or -1` 把序言/第零回块（前导
+                # 合成章 chapter_index=0）写成 -1，章节归属丢失（与同文件
+                # rebuild_result_from_table 的 is not None 判断口径对齐）。
+                _ci = getattr(chunks[i], "chapter_index", -1)
+                r["chapter_index"] = int(_ci) if _ci is not None else -1
                 r["chapter_title"] = str(getattr(chunks[i], "source_title", "") or "")
         self._table.add(rows)
         self._maybe_create_vector_index(self._table, len(rows))

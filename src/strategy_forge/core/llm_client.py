@@ -50,6 +50,13 @@ def _ensure_global_sem() -> asyncio.Semaphore:
 # 池数量以配置种数为上界，有界）。
 _shared_http_pool: dict[tuple, httpx.AsyncClient] = {}
 
+# 引擎"不识别思考控制参数"的学习记录——模块级、按 (api_base, model) 键控。
+# P3 修复：旧版为实例属性，但生产路径每轮/每调用点新建临时 client
+# （simulator 每轮、entity_registry×5、book_ingest×2、orchestrator），
+# 标志跨实例失效——不识别 chat_template_kwargs/reasoning_effort 的引擎
+# 每轮都要再白吃一个 400 往返。键控到端点+模型：不同引擎互不污染。
+_rejected_thinking_params: dict[tuple[str, str], bool] = {}
+
 
 @dataclass
 class Message:
@@ -488,15 +495,20 @@ class DeductionLLMClient:
         self.api_key = api_key or resolved.get("api_key", "")
         self.model = model or resolved.get("model", "")
         self._http: httpx.AsyncClient | None = None
-        # 引擎是否曾拒绝思考控制参数（400 Unrecognized argument）——学习一次后
-        # chat_json 不再注入，避免每次调用都白吃一个 400
-        self._thinking_params_rejected = False
+        # 引擎是否曾拒绝思考控制参数（400 Unrecognized argument）——学习记录
+        # 存模块级 _rejected_thinking_params（按 (api_base, model) 键控），
+        # 跨临时实例持久，见该字典注释
         # 超时种子值在构造时确定（不依赖 _ensure_client），便于测试与环境注入
         # 优先级: FORGE_LLM_*_TIMEOUT env > UI保存值 > config默认值
         _env_conn = os.getenv("FORGE_LLM_CONNECT_TIMEOUT")
         self._conn_timeout = float(_env_conn) if _env_conn else max(10.0, _reg.connect_timeout)
         _env_gen = os.getenv("FORGE_LLM_GENERATION_TIMEOUT")
         self._gen_timeout = float(_env_gen) if _env_gen else _reg.generation_timeout
+
+    @property
+    def _thinking_rejected(self) -> bool:
+        """本客户端配置的引擎是否曾以 400 拒绝思考控制参数（跨实例记忆）。"""
+        return _rejected_thinking_params.get((self.api_base, self.model), False)
 
     async def _ensure_client(self):
         if self._http is not None:
@@ -566,7 +578,7 @@ class DeductionLLMClient:
         # 换算力）；非推理模型为无害 no-op。结构化（json_schema）调用不受此开关
         # 影响——chat_json 已对其恒注入关思考（防推理模型占满输出预算触发
         # structured_output_failed）；引擎曾拒绝该参数（400 已学习）时亦不注入。
-        if (not _reg.deep_thinking and not self._thinking_params_rejected
+        if (not _reg.deep_thinking and not self._thinking_rejected
                 and "chat_template_kwargs" not in kwargs):
             kwargs["chat_template_kwargs"] = {"enable_thinking": False}
         payload.update({k: v for k, v in kwargs.items() if v is not None})
@@ -668,10 +680,10 @@ class DeductionLLMClient:
 
             # 引擎不识别思考控制参数（如 OpenAI 400 Unrecognized request argument）：
             # 剥离后重试一次；学习一次后 chat_json 不再注入
-            if (resp.status_code == 400 and not self._thinking_params_rejected
+            if (resp.status_code == 400 and not self._thinking_rejected
                     and any(k in payload for k in self._THINKING_PARAM_KEYS)
                     and _mentions_thinking_param(resp)):
-                self._thinking_params_rejected = True
+                _rejected_thinking_params[(self.api_base, self.model)] = True
                 payload = {k: v for k, v in payload.items()
                            if k not in self._THINKING_PARAM_KEYS}
                 logger.warning("[LLM] 引擎不识别思考控制参数（400），已剥离后重试：%s",
@@ -777,7 +789,7 @@ class DeductionLLMClient:
             # 盲目重试每次浪费一整轮思考算力）。抽取/分类任务无需深思，默认注入
             # 关思考开关（config.deduction_llm_structured_thinking 可恢复思考）；
             # 引擎不识别该参数而 400 时由 _request_with_retry 剥离重试并记住。
-            if (not self._thinking_params_rejected
+            if (not self._thinking_rejected
                     and not config.deduction_llm_structured_thinking):
                 kwargs.setdefault("chat_template_kwargs", {"enable_thinking": False})
         return await self.chat(messages, system=system,

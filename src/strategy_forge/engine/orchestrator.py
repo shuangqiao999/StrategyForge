@@ -764,6 +764,12 @@ class DeductionOrchestrator:
         # build_graph，实体消解时把别名合并回标准名（旧版预处理发现了别名
         # 但图谱侧无从得知 → 同一实体因别名分裂为两个节点）。
         presult = await preprocessor.preprocess(self.session.source_material)
+        # P3-4②: 向量索引降级（维度探测失败/批量嵌入失败）→ 会话日志显式
+        # 标记"无原文召回"（旧版静默带残缺跑完全程，用户无感知）。
+        if getattr(presult, "index_degraded", ""):
+            self._log("preprocess",
+                      f"⚠️ 向量索引不可用: {presult.index_degraded}"
+                      f"——本次推演无原文召回")
         self._preprocessor = preprocessor
 
         from .graph_builder import build_graph
@@ -1228,11 +1234,17 @@ class DeductionOrchestrator:
                 snapshot = result.state_delta.get("snapshot") if hasattr(result, "state_delta") else None
                 self._round_callback(rnd, total_rounds, snapshot)
             # Persist token stats incrementally (survives pause/interrupt)
-            from strategy_forge.core.token_counter import accumulator
+            from strategy_forge.core.token_counter import accumulator, merge_persisted_stats
             stats = accumulator.get_session_stats(self.session.id)
             if stats:
+                # P3-2 修复：与 DB 存量逐 key max 合并——后端重启后累加器
+                # 为空，resume 后首轮写入否则会以"仅 resume 后"的统计覆写
+                # 暂停前累计值（token 计量系统性少计）
+                _old = (self.store.get(self.session.id) or {}).get("token_json")
                 self.store.update(self.session.id,
-                                  token_json=_json.dumps(stats, ensure_ascii=False))
+                                  token_json=_json.dumps(
+                                      merge_persisted_stats(_old, stats),
+                                      ensure_ascii=False))
             # ── 目标收敛检查：每 conv_interval 轮判定核心问题是否已可明确回答 ──
             if (pre_goals and rnd < total_rounds and rnd >= conv_interval
                     and rnd % conv_interval == 0):

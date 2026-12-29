@@ -108,6 +108,7 @@ class _FakeEngine:
         self._rows: dict[str, dict] = {}
         self._created = 0
         self.data_dir = None
+        self.last_cancel = None  # 最近一次 start 收到的 cancel_event（透传断言用）
 
     def create_session(self, title, source, config):
         self._created += 1
@@ -116,7 +117,10 @@ class _FakeEngine:
                            "error": "", "title": title}
         return SimpleNamespace(id=sid)
 
-    async def start(self, sid):
+    async def start(self, sid, cancel_event=None):
+        # 真实引擎签名（本轮修复：ensemble 透传 cancel_event 给 engine.start，
+        # 取消信号才能中断编排器——旧版丢失该参数，取消只在 run 间隙生效）
+        self.last_cancel = cancel_event
         if self._created in self.fail_runs:
             raise RuntimeError(f"LLM 故障（运行 {self._created}）")
         if self.cancel_after and self._created >= self.cancel_after:
@@ -182,6 +186,7 @@ def test_run_ensemble_cancel_between_runs():
     out = asyncio.run(run_ensemble(eng, "材料", n_runs=3,
                                    cancel_event=eng._cancel))
     assert out["cancelled"] is True
+    assert eng.last_cancel is eng._cancel, "cancel_event 未透传给 engine.start"
     assert out["consensus"]["n_runs"] == 1  # 第 2 次被取消 → 仅第 1 次计入
     assert len(out["session_ids"]) == 2     # 第 2 次会话已创建但未产出
 
@@ -220,8 +225,8 @@ def test_run_ensemble_string_report_json_fallback():
     eng = _fake_engine([rep, rep])
     _orig = eng.start
 
-    async def _str_start(sid):
-        await _orig(sid)
+    async def _str_start(sid, cancel_event=None):
+        await _orig(sid, cancel_event=cancel_event)
         row = eng._rows[sid]
         if isinstance(row.get("report_json"), dict):
             row["report_json"] = json.dumps(row["report_json"], ensure_ascii=False)
@@ -237,8 +242,8 @@ def test_run_ensemble_malformed_report_json_treated_as_no_report():
     eng = _fake_engine([rep, rep])
     _orig = eng.start
 
-    async def _mixed_start(sid):
-        await _orig(sid)
+    async def _mixed_start(sid, cancel_event=None):
+        await _orig(sid, cancel_event=cancel_event)
         if eng._created == 2:  # 第 2 次运行报告损坏
             eng._rows[sid]["report_json"] = "{broken json"
 

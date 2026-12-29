@@ -419,3 +419,65 @@ def test_turning_points_real_name_and_cn_metric(monkeypatch):
     assert "阿尔法 → 疲劳度: 恶化（累积）12" in prompt
     assert "军力: 骤降5" in prompt
     assert "agent-alpha-0001 →" not in prompt
+
+
+# ─────────── 第二轮：报告调用级失败重试策略（E2E 报告三连败修复） ───────────
+
+def test_format_failure_retry_keeps_budget_adds_hint_and_logs_detail(monkeypatch):
+    """调用级非法 JSON → 保持预算 + 追加格式纠正指令 + 会话日志带错误详情。
+
+    E2E 实测（qwen4-35b 报告三次连败 char 367/492/788，均远低于预算）：
+    旧版归入"发散"分支减半预算同参重试——错误位置与预算无关，减半无意义
+    还制造真截断风险；且会话日志只记类型名，UI 无法定位失败原因。
+    """
+    import strategy_forge.core.llm_client as llm_mod
+    calls: list[dict] = []
+
+    class _FailThenOk:
+        def __init__(self, *a, **k):
+            pass
+
+        async def chat_json(self, messages, system=None, schema_name=None,
+                            temperature=None, max_tokens=None):
+            calls.append({"messages": messages, "max_tokens": max_tokens})
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "LLM 引擎结构化输出失败：model did not return valid JSON: "
+                    "Expecting ',' delimiter: line 1 column 368 (char 367)")
+            return _FakeResp(_GOOD)
+
+    monkeypatch.setattr(llm_mod, "DeductionLLMClient", _FailThenOk)
+    logs, log_fn = _logs()
+    rep = asyncio.run(generate_report(
+        session=_session(), graph=None, rounds=_rounds_with_deltas(), log_fn=log_fn))
+    assert len(calls) == 2
+    assert calls[1]["max_tokens"] == calls[0]["max_tokens"], "格式失败重试不得减半预算"
+    assert "严格合法的 JSON" in calls[1]["messages"][0].content, "未追加格式纠正指令"
+    assert rep.summary == "完整正文"
+    fail_logs = [m for p, m in logs if p == "report" and "调用失败" in m]
+    assert fail_logs and "valid JSON" in fail_logs[0], f"会话日志缺错误详情: {fail_logs}"
+
+
+def test_connection_error_retry_halves_budget(monkeypatch):
+    """连接类错误（非 JSON 格式问题）→ 保持旧减半策略（预算与故障无关但勿压垮请求端）。"""
+    import strategy_forge.core.llm_client as llm_mod
+    calls: list[dict] = []
+
+    class _ConnFailThenOk:
+        def __init__(self, *a, **k):
+            pass
+
+        async def chat_json(self, messages, system=None, schema_name=None,
+                            temperature=None, max_tokens=None):
+            calls.append({"messages": messages, "max_tokens": max_tokens})
+            if len(calls) == 1:
+                raise ConnectionError("无法连接到 LLM 服务")
+            return _FakeResp(_GOOD)
+
+    monkeypatch.setattr(llm_mod, "DeductionLLMClient", _ConnFailThenOk)
+    logs, log_fn = _logs()
+    rep = asyncio.run(generate_report(
+        session=_session(), graph=None, rounds=_rounds_with_deltas(), log_fn=log_fn))
+    assert len(calls) == 2
+    assert calls[1]["max_tokens"] < calls[0]["max_tokens"], "非格式失败才减半"
+    assert rep.summary == "完整正文"
