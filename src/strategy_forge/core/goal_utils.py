@@ -62,3 +62,30 @@ def normalize_pre_goals(goals: list[str] | None) -> list[str]:
         if n and n not in out:
             out.append(n)
     return out
+
+
+# ── 描述性/预测型目标判定 ──
+# 此类目标问的是"局势会怎样"而非"谁胜出"：收敛判据、导演反馈与胜负
+# 框架都不应强加"决定性摊牌/淘汰裁决"。实测「6个月后的世界局势」在
+# 竞争性判据下 9 次收敛检查全未收敛，导演反馈反复催促摊牌，与描述性
+# 问题错位。评估层（deduction_eval）与编排器（orchestrator）共用本判定，
+# 置于 goal_utils 而非 orchestrator，避免 evaluator→orchestrator 循环导入。
+_DESCRIPTIVE_MARKERS = ("局势", "形势", "趋势", "走向", "展望", "前景",
+                        "影响", "演变", "格局", "态势", "发展脉络")
+_COMPETITIVE_MARKERS = ("谁", "哪方", "哪个国家", "胜出", "胜负", "赢家",
+                        "战胜", "击败", "淘汰", "达成目标", "胜利")
+
+
+def is_descriptive_goal(goals: list[str] | None) -> bool:
+    """目标是否描述性/预测型（问局势走向而非胜负归属）。
+
+    保守判定：含竞争性标记（谁/胜出/淘汰…）一律视为竞争型；仅当命中
+    描述性标记（局势/趋势/走向…）且无竞争标记时才视为描述型。
+    空目标返回 False（无目标时不做模式分流）。
+    """
+    text = "；".join(goals or [])
+    if not text:
+        return False
+    if any(m in text for m in _COMPETITIVE_MARKERS):
+        return False
+    return any(m in text for m in _DESCRIPTIVE_MARKERS)

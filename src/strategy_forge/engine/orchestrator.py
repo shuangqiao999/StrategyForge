@@ -9,6 +9,7 @@ import zlib
 from collections.abc import Callable
 from typing import Any
 
+from strategy_forge.core.goal_utils import is_descriptive_goal as _is_descriptive_goal
 from strategy_forge.core.token_counter import (
     _current_phase,
     _current_round,
@@ -56,28 +57,9 @@ def _norm_seed_name(name: str) -> str:
 
 
 # ── 描述性/预测型目标判定 ──
-# 此类目标问的是"局势会怎样"而非"谁胜出"：收敛判据与导演反馈不应强求
-# "决定性摊牌/胜负裁决"。实测「6个月后的世界局势」在竞争性判据下 9 次
-# 收敛检查全未收敛，导演反馈反复催促摊牌事件，与描述性问题错位。
-_DESCRIPTIVE_MARKERS = ("局势", "形势", "趋势", "走向", "展望", "前景",
-                        "影响", "演变", "格局", "态势", "发展脉络")
-_COMPETITIVE_MARKERS = ("谁", "哪方", "哪个国家", "胜出", "胜负", "赢家",
-                        "战胜", "击败", "淘汰", "达成目标", "胜利")
-
-
-def _is_descriptive_goal(goals: list[str] | None) -> bool:
-    """目标是否描述性/预测型（问局势走向而非胜负归属）。
-
-    保守判定：含竞争性标记（谁/胜出/淘汰…）一律视为竞争型；仅当命中
-    描述性标记（局势/趋势/走向…）且无竞争标记时才放宽收敛判据。
-    空目标返回 False（无目标时本就不做收敛检查）。
-    """
-    text = "；".join(goals or [])
-    if not text:
-        return False
-    if any(m in text for m in _COMPETITIVE_MARKERS):
-        return False
-    return any(m in text for m in _DESCRIPTIVE_MARKERS)
+# 判定逻辑归位 core.goal_utils.is_descriptive_goal（与评估层 deduction_eval
+# 共用，避免 evaluator→orchestrator 循环导入）；顶部以 _is_descriptive_goal
+# 别名导入，编排器内调用点与既有测试导入路径不变。
 
 
 def _rounds_to_json(rounds: list[SimulationRound]) -> list[dict[str, Any]]:
@@ -1481,6 +1463,29 @@ class DeductionOrchestrator:
             if verdict:
                 report_payload["verdict"] = verdict
                 self._log("report", f"客观裁决已注入: {verdict.get('summary', '')}")
+        # ── 架构改造·阶段 1：质量评估评分卡 ──
+        # 回答"这次推演比上次好还是差"——五维度确定性打分，随 payload 落盘
+        # （前端/API 可展示）；action_stats 一并落盘使历史会话可重评。
+        # 评估失败绝不影响主报告（try 包裹 + debug 日志）。
+        try:
+            from strategy_forge.core.deduction_eval import compute_action_stats, evaluate_deduction
+            _rounds = getattr(self, "_simulation_rounds", []) or []
+            report_payload["action_stats"] = compute_action_stats(_rounds, self._states or {})
+            _quality = evaluate_deduction(
+                rounds=_rounds,
+                states=self._states or {},
+                verdict=verdict,
+                report_summary=report.summary,
+                report_conclusion=report.conclusion,
+                pre_goals=getattr(self, "_pre_goals", []),
+                goal_resolution=_grp,
+            )
+            report_payload["quality"] = _quality
+            _top = f"；{_quality['flags'][0]}" if _quality.get("flags") else ""
+            self._log("report",
+                      f"质量评估: {_quality['overall']} ({_quality['grade']}){_top}")
+        except Exception as e:
+            logger.debug("[Orchestrator] 质量评估失败(忽略): %s", e)
         self.store.update(self.session.id,
                           report_json=_json.dumps(report_payload, ensure_ascii=False))
         self._log("report", f"报告生成完成: {report.summary}")

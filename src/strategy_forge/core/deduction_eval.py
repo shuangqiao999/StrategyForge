@@ -1,0 +1,342 @@
+"""推演质量评估层 —— 对推演结果做确定性打分（架构改造·阶段 1）。
+
+背景：StrategyForge 长期无法回答"什么是好的推演"——一次 30 轮推演跑完，
+没有任何手段判断这次比上次好还是差，所有机制（人格演化 / ToM / 准则 /
+ODE / 导演反馈）都是凭信仰添加的。本模块给出确定性质量评分卡：零 LLM
+调用、可复现、可用于跨会话比较（"这次比上次好在哪"）。
+
+五维度（加权，缺失自动重归一）：
+  1. 叙事-裁决一致性 (0.30) —— 报告叙事与客观裁决是否吻合（"两张皮"核心病灶）
+  2. 行动-指标耦合   (0.25) —— 叙事的强结果断言是否有真实指标变化背书
+  3. 结果合理性      (0.20) —— 胜利条件可达性 + 淘汰率健康度
+  4. 目标-模式匹配   (0.15) —— 描述性问题是否被强套胜负框架
+  5. 机制效率        (0.10) —— 行动量是否产出决定性变化（空转检测）
+
+设计原则：
+  - 纯函数：输入推演产物（rounds/states/verdict/报告文本），输出评分卡；
+    不调用 LLM，不产生新的不确定性（评估器自身绝不能成为新的噪声源）。
+  - 保守告警：只报明确问题，模糊情形给中性分，避免制造误报。
+  - 优雅降级：某维度无法计算（叙事模式无裁决 / 旧 payload 缺 action_stats）
+    时返回 None 并从加权中剔除，剩余维度重归一。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+# 强结果断言关键词：叙事出现这些词即声称某事已成，须有真实指标变化背书。
+# 保守选取——只含高置信度结果动词，避免"讨论/研究/关注"等弱词误判。
+_STRONG_OUTCOME_KW = (
+    "完成", "达成", "获胜", "胜利", "击溃", "封锁", "吞并", "掌控",
+    "占领", "屈服", "投降", "破产", "垮台", "夺权", "垄断", "合并", "独立",
+)
+# 决定性指标变化阈值：|delta| ≥ 此值才计一次"决定性变化"（过滤 observe 等微调）
+_DECISIVE_DELTA = 8.0
+
+# 维度权重（缺失维度自动重归一，故权重只需保证相对比例）
+_DIM_WEIGHTS = {
+    "narrative_verdict": 0.30,
+    "action_metric": 0.25,
+    "outcome": 0.20,
+    "goal_mode": 0.15,
+    "mechanism": 0.10,
+}
+
+
+# ── 兼容工具：rounds/actions/states 既可是引擎对象，也可是 payload dict ──
+
+def _act_field(a: Any, key: str, default: Any = "") -> Any:
+    """从 SimulationAction 对象或 dict（payload 重建路径）读字段。"""
+    if isinstance(a, dict):
+        return a.get(key, default)
+    return getattr(a, key, default)
+
+
+def _round_actions(r: Any) -> list:
+    if isinstance(r, dict):
+        return r.get("actions", []) or []
+    return getattr(r, "actions", []) or []
+
+
+def _get_metric(st: Any, m: str) -> float:
+    """从 EntityState 对象或 payload 状态 dict 读指标。"""
+    if st is None:
+        return 0.0
+    if isinstance(st, dict):
+        return float((st.get("metrics") or {}).get(m, 0.0))
+    try:
+        return float(st.get_metric(m))
+    except Exception:
+        return 0.0
+
+
+def _history(st: Any) -> list:
+    if st is None:
+        return []
+    if isinstance(st, dict):
+        return st.get("history") or []
+    return getattr(st, "history", None) or []
+
+
+# ── 行动统计（实时评估与 payload 落盘共用，支撑历史回测）──
+
+def compute_action_stats(rounds: list, states: dict) -> dict:
+    """行动-叙事统计：总动作数 / 强结果断言数 / 决定性指标变化数。
+
+    随报告 payload 落盘（action_stats 键），使历史会话也能重评 D2/D5。
+    """
+    total = 0
+    claims = 0
+    for r in rounds or []:
+        for a in _round_actions(r):
+            total += 1
+            content = str(_act_field(a, "content", "") or "")
+            if any(kw in content for kw in _STRONG_OUTCOME_KW):
+                claims += 1
+    decisive = 0
+    for st in (states or {}).values():
+        for h in _history(st):
+            try:
+                if abs(float(h.get("delta", 0))) >= _DECISIVE_DELTA:
+                    decisive += 1
+            except (TypeError, ValueError, AttributeError):
+                continue
+    return {"total": total, "strong_claims": claims, "decisive_changes": decisive}
+
+
+# ── 维度 1：叙事-裁决一致性 ──
+
+def _dim_narrative_verdict(report_text: str, verdict: dict | None) -> dict | None:
+    """报告叙事是否与客观裁决吻合。叙事模式（无 verdict）返回 None。
+
+    复用 reporter._claims_victory（单一事实源，含判据引用排除与否定前缀
+    保护），避免逻辑分叉。核心检测"叙事称某方胜出、裁决却无达标方"。
+    """
+    if verdict is None:
+        return None
+    from strategy_forge.engine.reporter import _claims_victory
+    claims = _claims_victory(report_text or "")
+    winners = verdict.get("winners") or []
+    flags: list[str] = []
+    if claims and not winners:
+        score = 30.0
+        flags.append("叙事含胜出断言，客观裁决却无达标方——叙事与裁决矛盾")
+    elif claims and winners:
+        score = 85.0
+    elif not claims and winners:
+        score = 70.0
+        flags.append("客观裁决有达标方，叙事未提胜利——低报")
+    else:
+        score = 95.0
+    return {"score": score, "flags": flags}
+
+
+# ── 维度 2：行动-指标耦合 ──
+
+def _dim_action_metric(stats: dict) -> dict | None:
+    """叙事的强结果断言是否有真实指标变化背书。断言多而变化少 = 叙事跑在机制前。
+
+    无任何行动（total==0）时返回 None——没有行动就无从评估耦合度。
+    """
+    if int(stats.get("total", 0)) == 0:
+        return None
+    c = int(stats.get("strong_claims", 0))
+    m = int(stats.get("decisive_changes", 0))
+    if c == 0:
+        return {"score": 75.0, "flags": ["叙事克制（无强结果断言），耦合度不可评"]}
+    if m == 0:
+        return {"score": 35.0,
+                "flags": [f"叙事含 {c} 处强结果断言，却无任何决定性指标变化——叙事跑在机制前"]}
+    ratio = min(c, m) / max(c, m)
+    score = 50.0 + 45.0 * ratio
+    flags: list[str] = []
+    if ratio < 0.3:
+        flags.append(f"强断言({c})与决定性变化({m})差距大，耦合弱")
+    return {"score": round(score, 1), "flags": flags}
+
+
+# ── 维度 3：结果合理性 ──
+
+def _dim_outcome(verdict: dict | None, states: dict) -> dict | None:
+    """胜利条件可达性 + 淘汰率健康度。叙事模式（无 verdict）返回 None。
+
+    无达标方时检测"接近达标却无一达标"——阈值偏苛的信号（geo_strategy
+    旧 60/60/60 即此类：榜首差 ~1 点却无人达标）。
+    """
+    if verdict is None:
+        return None
+    winners = verdict.get("winners") or []
+    eliminated = verdict.get("eliminated") or []
+    entities = verdict.get("entities") or []
+    total = len(entities)
+    flags: list[str] = []
+    if winners:
+        score = 85.0
+        flags.append(f"存在 {len(winners)} 个达标方，结果可判定")
+    else:
+        score = 65.0
+        targets = verdict.get("targets") or {}
+        if targets:
+            best = 1.0  # 最接近达标者的平均相对缺口
+            for e in entities:
+                st = (states or {}).get(e.get("entity_id"))
+                if st is None:
+                    continue
+                sfs: list[float] = []
+                for m, thr in targets.items():
+                    thr = float(thr)
+                    if thr <= 0:
+                        continue
+                    val = _get_metric(st, m)
+                    sfs.append(max(0.0, (thr - val) / thr))
+                if sfs:
+                    best = min(best, sum(sfs) / len(sfs))
+            if best < 0.10:
+                score = 55.0
+                flags.append(f"最接近者仅差 {best * 100:.0f}% 达标却无一达标——胜利阈值可能偏苛")
+            elif best > 0.40:
+                score = 70.0
+                flags.append("距胜利条件差距大，结果反映真实分化")
+    if total > 0:
+        rate = len(eliminated) / total
+        if rate > 0.6:
+            score = min(score, 55.0)
+            flags.append(f"淘汰率 {rate * 100:.0f}% 过高，对抗可能过激")
+        elif rate > 0.4:
+            flags.append(f"淘汰率 {rate * 100:.0f}% 偏高")
+    return {"score": round(score, 1), "flags": flags}
+
+
+# ── 维度 4：目标-模式匹配 ──
+
+def _dim_goal_mode(pre_goals: list | None, verdict: dict | None,
+                   goal_resolution: dict | None) -> dict | None:
+    """描述性/预测型问题是否被强套胜负框架。无目标返回 None。"""
+    from strategy_forge.core.goal_utils import is_descriptive_goal
+    if not pre_goals:
+        return None
+    desc = is_descriptive_goal(pre_goals)
+    frame = verdict is not None
+    flags: list[str] = []
+    if desc and frame:
+        score = 60.0
+        flags.append("描述性/预测型问题被套入胜负框架——模式错配（收敛与导演反馈应放宽压力）")
+    elif desc and not frame:
+        score = 90.0
+        flags.append("描述性问题且未强套胜负框架——模式匹配")
+    elif not desc and frame:
+        score = 85.0
+    else:
+        score = 80.0
+    if isinstance(goal_resolution, dict):
+        checks = int(goal_resolution.get("checks", 0) or 0)
+        if goal_resolution.get("converged") is False and checks >= 3:
+            flags.append(f"核心问题经 {checks} 次检查仍未收敛——建议调整模式或阈值")
+    return {"score": score, "flags": flags}
+
+
+# ── 维度 5：机制效率 ──
+
+def _dim_mechanism(stats: dict) -> dict | None:
+    """行动量是否产出决定性变化（空转检测）。无动作返回 None。"""
+    a = int(stats.get("total", 0))
+    m = int(stats.get("decisive_changes", 0))
+    if a == 0:
+        return None
+    flags: list[str] = []
+    if m == 0:
+        score = 50.0
+        flags.append(f"{a} 个行动零决定性指标变化——行动空转")
+        return {"score": score, "flags": flags}
+    per = a / m
+    if per > 6:
+        score = 60.0
+        flags.append(f"平均 {per:.1f} 个行动才一次决定性变化——行动效率偏低")
+    else:
+        score = 85.0
+    return {"score": score, "flags": flags}
+
+
+# ── 汇总 ──
+
+def _grade(overall: float) -> str:
+    if overall >= 85:
+        return "优秀"
+    if overall >= 70:
+        return "良好"
+    if overall >= 55:
+        return "合格"
+    return "较差"
+
+
+def _assemble(dims: list[tuple[str, str, dict | None]], stats: dict) -> dict:
+    active = [(name, key, res) for name, key, res in dims if res is not None]
+    if not active:
+        return {"overall": 0.0, "grade": "无数据", "dimensions": [],
+                "flags": ["无可评估维度（推演产物不足）"], "stats": stats}
+    tw = sum(_DIM_WEIGHTS[k] for _, k, _ in active)
+    overall = (sum(res["score"] * _DIM_WEIGHTS[k] for _, k, res in active) / tw) if tw else 0.0
+    dimensions = [
+        {"name": name, "weight": _DIM_WEIGHTS[k], "score": round(res["score"], 1),
+         "flags": res["flags"]}
+        for name, k, res in active
+    ]
+    flags = [f for _, _, res in active for f in res["flags"]]
+    return {"overall": round(overall, 1), "grade": _grade(overall),
+            "dimensions": dimensions, "flags": flags, "stats": stats}
+
+
+def evaluate_deduction(
+    rounds: list,
+    states: dict,
+    verdict: dict | None,
+    report_summary: str = "",
+    report_conclusion: str = "",
+    pre_goals: list | None = None,
+    goal_resolution: dict | None = None,
+) -> dict:
+    """对一次推演做确定性质量评分（实时路径，全数据）。
+
+    参数：
+      rounds          SimulationRound 列表（含 actions 叙事 + state_delta）
+      states          {entity_id: EntityState}（终局，含 history 客观变化）
+      verdict         compute_objective_verdict 产出（叙事模式可为 None）
+      report_summary  报告叙事正文
+      report_conclusion 报告结论
+      pre_goals       推演前目标列表
+      goal_resolution 收敛情况 payload（_goal_resolution_payload 产出）
+
+    返回评分卡：{overall, grade, dimensions[], flags[], stats}
+    """
+    stats = compute_action_stats(rounds, states)
+    report_text = f"{report_summary or ''}\n{report_conclusion or ''}"
+    dims = [
+        ("叙事-裁决一致性", "narrative_verdict", _dim_narrative_verdict(report_text, verdict)),
+        ("行动-指标耦合", "action_metric", _dim_action_metric(stats)),
+        ("结果合理性", "outcome", _dim_outcome(verdict, states)),
+        ("目标-模式匹配", "goal_mode", _dim_goal_mode(pre_goals, verdict, goal_resolution)),
+        ("机制效率", "mechanism", _dim_mechanism(stats)),
+    ]
+    return _assemble(dims, stats)
+
+
+def score_from_payload(payload: dict) -> dict:
+    """从已落盘的 report_json 重评历史会话（跨会话比较用）。
+
+    payload 无原始 rounds：action_stats（新报告随附）提供 D2/D5；旧 payload
+    缺 action_stats 时 D2/D5 降级缺失，仅评 D1/D3/D4（仍可比）。
+    """
+    verdict = payload.get("verdict")
+    final_states = payload.get("final_states") or {}
+    has_stats = isinstance(payload.get("action_stats"), dict)
+    stats = payload.get("action_stats") if has_stats else compute_action_stats([], final_states)
+    gr = payload.get("goal_resolution") or {}
+    pre_goals = gr.get("goals") if isinstance(gr, dict) else None
+    report_text = f"{payload.get('summary', '') or ''}\n{payload.get('conclusion', '') or ''}"
+    dims = [
+        ("叙事-裁决一致性", "narrative_verdict", _dim_narrative_verdict(report_text, verdict)),
+        ("行动-指标耦合", "action_metric", _dim_action_metric(stats) if has_stats else None),
+        ("结果合理性", "outcome", _dim_outcome(verdict, final_states)),
+        ("目标-模式匹配", "goal_mode", _dim_goal_mode(pre_goals, verdict, gr)),
+        ("机制效率", "mechanism", _dim_mechanism(stats) if has_stats else None),
+    ]
+    return _assemble(dims, stats)
