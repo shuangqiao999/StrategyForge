@@ -158,11 +158,19 @@ def _extract_reactions(
     actor_name: str, target_name: str, event_history: list[dict],
     round_number: int, name_to_id: dict[str, str],
 ) -> str:
-    """从当前轮事件历史中提取他人对 acter/target 的回应。"""
+    """从当前轮事件历史中提取他人对 actor/target 的回应。
+
+    P1 修复：可见性过滤——旧版不看 visibility/participants：非参与者的
+    私密事件被原样渲染进行为者的因果反馈（反馈进决策 prompt，等于私密
+    事件经 LLM 上下文泄漏给无关方）。观察者即 actor（反馈接收者），
+    非公开事件经 _event_visible_to 过滤。
+    """
+    observer_id = (name_to_id or {}).get(actor_name, "")
     reacting: list[str] = []
     target_events = [e for e in event_history
                      if e.get("round") == round_number
-                     and e.get("agent_name", "") not in (actor_name, "")]
+                     and e.get("agent_name", "") not in (actor_name, "")
+                     and _event_visible_to(e, observer_id, actor_name)]
     for e in target_events[-6:]:
         name = e.get("agent_name", "?")
         content = (e.get("content", "") or "")[:50]
@@ -368,6 +376,9 @@ class SimulationEngine:
         # A 的冷却挡掉（新危机等旧危机冷却=耽误事）。现各指标冷却互不干扰，
         # 首次告急仍立即触发（缺省 -10）。
         self._last_metric_alert_round: dict[str, dict[str, int]] = {}
+        # P1 修复：模式预警（反思闸门条件6）按类别冷却记录 {agent_id: {类别: 轮号}}
+        # ——同类别每 5 轮至多触发一次战略反思，防同一模式每轮烧 token
+        self._last_pattern_alert_round: dict[str, dict[str, int]] = {}
         # 反思轮间隔初始化：改用已播种的 self._rng（旧版用未播种全局 random，
         # 跨重启不可复现）
         self._last_reflection_round_n: dict[str, int] = {
@@ -605,6 +616,9 @@ class SimulationEngine:
             "_last_metric_alert_round": {k: dict(v) for k, v in
                                          (getattr(self, "_last_metric_alert_round", {}) or {}).items()
                                          if isinstance(v, dict)},
+            "_last_pattern_alert_round": {k: dict(v) for k, v in
+                                          (getattr(self, "_last_pattern_alert_round", {}) or {}).items()
+                                          if isinstance(v, dict)},
             "_last_round_outcomes": dict(getattr(self, "_last_round_outcomes", {})),
             "_prev_rel_map": {k: {"allies": list(v.get("allies", [])),
                                   "opponents": list(v.get("opponents", []))}
@@ -670,6 +684,12 @@ class SimulationEngine:
         self._last_metric_alert_round = {
             k: (dict(v) if isinstance(v, dict) else {})
             for k, v in (saved.get("_last_metric_alert_round") or {}).items()
+        }
+        # P1 修复：模式预警按类别冷却的恢复（旧快照缺失视为空 dict——
+        # 代价仅是恢复后模式预警可能多触发一次，无害）
+        self._last_pattern_alert_round = {
+            k: (dict(v) if isinstance(v, dict) else {})
+            for k, v in (saved.get("_last_pattern_alert_round") or {}).items()
         }
         self._last_round_outcomes = saved.get("_last_round_outcomes", {})
         self._prev_rel_map = saved.get("_prev_rel_map", {})
@@ -782,8 +802,8 @@ class SimulationEngine:
             return None
         ov = store[key]
         # 修复（第二轮审计）：记录原 store 键——取消轮回退时需要原样归还
-        # （store 键可能是 agent 名称而非 entity_id，无法事后反推）
-        ov["_ov_store_key"] = key
+        # （store 键可能是 agent 名称而非 entity_id，无法事后反推）。
+        # P2 修复：键随返回 dict 携带（见下），不再污染 store 条目本身。
         try:
             remaining = int(ov.get("remaining", 1))
         except (TypeError, ValueError):
@@ -799,6 +819,11 @@ class SimulationEngine:
             "target": str(ov.get("target", "") or ""),
             "rationale": f"[用户强制] {ov.get('action_type', 'observe')}"
                          + (f" → {ov.get('target')}" if ov.get("target") else ""),
+            # P2 修复：携带原 store 键与弹出后剩余次数——取消轮回退路径据此
+            # 原样归还 override（旧版返回 dict 不带键，只能拿 actor_id 猜：
+            # store 键是 agent 名称时误放 entity_id 下，且 remaining 恒重建为 1）
+            "_ov_store_key": key,
+            "_ov_remaining": remaining,
         }
 
     def _describe_fsm_action(self, agent: Any, state: str, action_type: str) -> str:
@@ -1206,10 +1231,17 @@ class SimulationEngine:
         if round_number > 0 and round_number % 5 == 0 and len(_own_active_events()) >= 2:
             return "内源主动自省"
         # 条件6: D5 模式累积升级——同类事件 ≥5 次触发战略反思
+        # P1 修复：按类别独立冷却（≥5 轮）——旧版无冷却：类别计数一旦
+        # ≥5 每轮都命中（同一模式每轮烧一次反思 token 调用，直到计数
+        # 被 20 条截断挤掉才停）。首次触发仍立即生效（缺省 -10）。
         cat_log = self._event_category_log.get(agent_id, {})
+        pat_map = self._last_pattern_alert_round.setdefault(agent_id, {})
         for cat, entries in cat_log.items():
             if len(entries) >= 5:
-                return f"模式预警({cat}×{len(entries)})"
+                last_p = pat_map.get(cat, -10)
+                if round_number - last_p >= 5:
+                    pat_map[cat] = round_number
+                    return f"模式预警({cat}×{len(entries)})"
         return None
 
     def _append_event(self, event: dict) -> None:
@@ -1252,6 +1284,23 @@ class SimulationEngine:
                     self._log("simulation", f"{agent.name} LLM 连接失败({fails}/{max_passes+1})，{delay:.0f}s 后重试… | {e.endpoint}: {e.cause}")
                     await asyncio.sleep(delay)
 
+        # P1 修复：决策 gather 前快照 reasoner 可变态——reason() 写
+        # _recent_actions（去重历史）、record_interaction() 写 _trust_matrix
+        # （信任矩阵）。下方连接故障/取消 raise 时本轮决策整体丢弃，若不回滚，
+        # 被丢弃轮的"幽灵动作"会污染后续轮次的去重打分与信任演化。
+        from collections import defaultdict as _dd_snap
+        _snap_recent = {k: list(v) for k, v in self.reasoner._recent_actions.items()}
+        _snap_trust = {k: dict(v) for k, v in self.reasoner._trust_matrix.items()}
+
+        def _rollback_reasoner_state() -> None:
+            _r = self.reasoner
+            _r._recent_actions = _dd_snap(list, {k: list(v) for k, v in _snap_recent.items()})
+            _tm = _dd_snap(lambda: _dd_snap(float))
+            for _src, _tgts in _snap_trust.items():
+                for _tgt, _val in _tgts.items():
+                    _tm[_src][_tgt] = _val
+            _r._trust_matrix = _tm
+
         # 并发决策（上限 = FORGE_MAX_CONCURRENT），随后按 ordered 原序回填以保持确定性
         results = await asyncio.gather(
             *(process_agent(agent) for agent in ordered), return_exceptions=True)
@@ -1261,12 +1310,14 @@ class SimulationEngine:
             ratio = conn_fails / max(1, len(ordered))
             if ratio >= _reg.sim_fail_threshold:
                 first = next((r for r in results if isinstance(r, LLMConnectionError)), None)
+                _rollback_reasoner_state()
                 raise ConnectionFailureError(str(first) if first else f"连接故障：{conn_fails}/{len(ordered)} agent 无法连接 LLM")
         # 修复（第二轮审计）：取消轮不提交——取消发生在决策 gather 之后时，
         # 旧版仍把已完成 agent 的动作写入事件历史/图谱/向量库（不可逆落盘）
         # 并正常返回该轮 → "半提交轮"污染后续轮次与报告。现立即 raise，
         # 本轮决策整体丢弃，状态不动，暂停快照保持轮前状态。
         if self._cancel is not None and self._cancel.is_set():
+            _rollback_reasoner_state()
             raise _PhaseCancelledError()
         for agent, action in zip(ordered, results, strict=False):
             if isinstance(action, BaseException):
@@ -1366,6 +1417,11 @@ class SimulationEngine:
                         agent, round_number, _erc, mode="emotional",
                         trigger_category=category, trigger_keyword=keyword,
                         action_content=content, severity=severity)
+                    # P1 修复：反思冷却时间戳无论是否产出新准则都更新——旧版
+                    # 只在 rule_added 时更新：LLM 解析失败/"无需调整" → 冷却
+                    # 不置位 → 同一触发次轮再次命中（反思风暴，每轮为同一
+                    # 触发白烧一次 token 调用）。
+                    self._last_reflection_round_n[eid] = round_number
                     if rule_added:
                         # D4: 存入快照供下轮冷静纠错
                         self._pending_corrections.setdefault(eid, []).append({
@@ -1375,7 +1431,6 @@ class SimulationEngine:
                             "trigger": f"{category}({keyword})",
                         })
                         self._reflection_baselines[eid] = dict(self._narrative_env)
-                        self._last_reflection_round_n[eid] = round_number
                     # D5: 记录到历史分类日志
                     self._log_category_event(eid, category, round_number,
                                               action.content)
@@ -1463,9 +1518,10 @@ class SimulationEngine:
                 else:
                     rule_added = await self._reflect_narrative(agent, round_number, _rc)
                     tag = "[反思]"
+                # P1 修复：同 D1 处——无论是否产出新准则都更新反思冷却
+                self._last_reflection_round_n[eid] = round_number
                 if rule_added:
                     self._reflection_baselines[eid] = dict(self._narrative_env)
-                    self._last_reflection_round_n[eid] = round_number
                 self._log("simulation",
                     f"{tag} {agent.name}: {reason} → "
                     f"{'新增准则' if rule_added else '无需调整'} (R{round_number})")
@@ -1656,6 +1712,10 @@ class SimulationEngine:
                 "round": round_number, "agent": agent.name,
                 "old_extra": old_extra, "new_extra": agent.system_prompt_extra,
             })
+            # P2 修复：演化日志截断——旧版无上限，长推演（多轮×多 agent）
+            # 无界增长且随暂停快照原样持久化
+            if len(self._personality_log) > 200:
+                self._personality_log = self._personality_log[-200:]
             self._log("simulation",
                        f"[叙事人格演化] {agent.name} 新增准则[{_source}]: {text} (R{round_number})")
             return True
@@ -1856,9 +1916,10 @@ class SimulationEngine:
         """叙事模式环境评估：随机抽 3 个 Agent 用 LLM 评估其动作对环境的影响。"""
         if not sim_round.actions:
             return
-        import random as _random
+        # P2 修复：用已播种的 self._rng 抽样——旧版全局 random 不受种子控制，
+        # 同一种子的重跑/优化器对照抽样结果不可复现
         sample = sim_round.actions[:]
-        _random.shuffle(sample)
+        self._rng.shuffle(sample)
         _max = max(3, min(len(sample), len(self.agents) // 2))
         sample = sample[:_max]
 
@@ -1960,8 +2021,13 @@ class SimulationEngine:
         env_lines = [f"- {k}: {v:.0f}" for k, v in self._narrative_env.items()]
         env_text = "当前社会环境：\n" + "\n".join(env_lines) if not self._quantified else ""
         action_list = get_narrative_actions(agent.entity_type) if not self._quantified else []
-        action_catalog_text = ("\n## 你可用的动作（按你的身份）\n" + "\n".join(f"- {a}" for a in action_list)
-                               if action_list and not self._quantified else "")
+        # P1 修复：动作目录拆为独立槽位传给 reasoner（_CANDIDATE_PROMPT
+        # $action_catalog）——旧版把目录追加在事件流尾部，reasoner 500 字硬
+        # 截断把第 2 轮起的目录整段截掉（候选动作脱离身份定制）。
+        # _catalog_body 进槽位；_catalog_block（带标题）保留给内联兜底 prompt。
+        _catalog_body = "\n".join(f"- {a}" for a in action_list) if action_list else ""
+        _catalog_block = ("\n## 你可用的动作（按你的身份）\n" + _catalog_body
+                          if _catalog_body else "")
 
         # ── 共享双路 LanceDB 召回 ──
         static_text, dynamic_text = await self._shared_dual_recall(agent)
@@ -1979,10 +2045,10 @@ class SimulationEngine:
             context_text = stage_text + context_text
         if env_text:
             context_text = env_text + "\n\n" + context_text
-        if action_catalog_text:
-            context_text = context_text + action_catalog_text
+        # P1 修复：动作目录不再追加进 context_text（改走独立槽位，见上）
         world = {"recent_events": context_text, "static_knowledge": static_text,
                   "dynamic_memory": dynamic_text,
+                  "action_catalog": _catalog_body,
                   "relationship_context": self._rel_context.get(agent.entity_id, {}).get("summary", "")}
 
         # ── D6.3: 对手镜像博弈视角 ──
@@ -2010,7 +2076,10 @@ class SimulationEngine:
                         f"近期公开行动: {tgt_recent}\n"
                         f"→ 基于以上公开信息推测：如果 {tgt.name} 推测到你的意图，TA 会如何反制？"
                     )
-                world["recent_events"] = context_text + "\n\n" + "\n".join(mirror_parts)
+                # P1 修复：镜像段改走独立槽位（$mirror_context）——旧版追加在
+                # recent_events 尾部，被 500 字硬截断整段截掉且挤占事件流预算。
+                # mirror_parts[0] 是标题（prompt 槽位自带标题，避免重复）。
+                world["mirror_context"] = "\n".join(mirror_parts[1:])
         try:
             decision = await self.reasoner.reason(agent, world, round_number, client=client)
             sel = decision.get("selected", {})
@@ -2042,7 +2111,8 @@ class SimulationEngine:
                          if agent.system_prompt_extra else agent.persona),
                 background=agent.background,
                 goals=", ".join(agent.goals) if agent.goals else "参与互动",
-                round_number=round_number, recent_events=context_text,
+                # 内联兜底 prompt 无独立目录槽位：目录块在此保留追加（与旧版一致）
+                round_number=round_number, recent_events=context_text + _catalog_block,
                 static_knowledge=static_text, dynamic_memory=dynamic_text,
             ))]
             try:
@@ -2112,10 +2182,17 @@ class SimulationEngine:
                         continue
                     if a.entity_id == agent.entity_id:
                         # 候选方：第一轮执行候选动作，后续观察
-                        decisions.append(cand if r == 0 else {
-                            "actor_id": eid, "action_type": "observe",
-                            "intensity": 0.3, "target": "",
-                        })
+                        # P2 修复：cand 补 actor_id——resolve_round 按
+                        # dec.get("actor_id") 消费决策，缺失时候选动作被整体
+                        # 跳过（rollout 中候选方自身动作效果丢失，future_score
+                        # 退化为纯旁观视角）
+                        if r == 0:
+                            decisions.append({**cand, "actor_id": eid})
+                        else:
+                            decisions.append({
+                                "actor_id": eid, "action_type": "observe",
+                                "intensity": 0.3, "target": "",
+                            })
                     else:
                         act = current_actions.get(eid) or {
                             "actor_id": eid, "action_type": "observe",
@@ -2128,7 +2205,11 @@ class SimulationEngine:
                     deltas, _interactions = rule_engine.resolve_round(
                         cloned_states, decisions, self._name_to_id, self._env,
                         collect_interactions=False)
-                except Exception:
+                except Exception as _re:
+                    # P2 修复：rollout 解算失败不再静默吞掉——留痕（该候选
+                    # 失去前瞻基线，决策质量退化且用户不可见）
+                    logger.debug("[Simulator] Rollout 解算失败 (agent=%s, R%d): %s",
+                                 agent.name, round_number, _re)
                     break
 
                 for eid, d in deltas.items():
@@ -2277,7 +2358,10 @@ class SimulationEngine:
                 elapsed = round_number - int(rule.get("round_added", round_number) or round_number)
                 if elapsed <= 0:
                     continue
-                rule["charge"] = float(rule["charge"]) * (0.7 ** elapsed)
+                # P2 修复：每轮 ×0.7 一次——旧版每轮重算 0.7**elapsed 并复合
+                # （n 轮后累计因子 0.7^(1+2+…+n)，电荷超指数归零，情绪准则
+                # 约 4 轮即固化，与"多轮指数衰减"设计不符）
+                rule["charge"] = float(rule["charge"]) * 0.7
                 if rule["charge"] < 0.1:
                     rule["charge"] = 0.0
                     rule["source"] = "strategic"
@@ -2327,7 +2411,7 @@ class SimulationEngine:
         from strategy_forge.core.llm_client import Message
 
         from ._utils import extract_text
-        recent = self._get_recent_interactions(agent.entity_id, target_name)
+        recent = self._get_recent_interactions(agent.entity_id, target_name, agent.name)
         prompt = (
             f"你是 {agent.name}。你与 {target_name} 的关系刚刚发生变化。\n\n"
             f"## 你的核心人格\n{agent.persona or '（无）'}\n\n"
@@ -2348,11 +2432,19 @@ class SimulationEngine:
         except Exception as e:
             logger.warning("[Simulator] ToM 更新失败 %s→%s: %s", agent.name, target_name, e)
 
-    def _get_recent_interactions(self, agent_id: str, target_name: str) -> str:
-        """取 agent 与 target 最近的交互记录（供 ToM）。"""
+    def _get_recent_interactions(self, agent_id: str, target_name: str,
+                                 agent_name: str = "") -> str:
+        """取 agent 与 target 最近的交互记录（供 ToM）。
+
+        P1 修复：可见性过滤——ToM 认知判断由本函数输出构建，旧版不过滤
+        私密事件：agent 的"对目标的认知"可能建立在它无权知道的私密交互上
+        （私密行动者之外的旁观视角被 ToM 洗白成公开认知）。
+        """
         items = []
         for e in self._event_history[-20:]:
             content = e.get("content", "")
+            if not _event_visible_to(e, agent_id, agent_name):
+                continue
             if e.get("agent") == agent_id and target_name in content:
                 items.append(f"- [R{e.get('round','?')}] {content[:60]}")
             elif e.get("agent_name") == target_name and str(e.get("agent", "")) != agent_id:
@@ -2469,6 +2561,10 @@ class SimulationEngine:
                 "round": round_number, "agent": agent.name,
                 "old_extra": old_extra, "new_extra": agent.system_prompt_extra,
             })
+            # P2 修复：演化日志截断——旧版无上限，长推演（多轮×多 agent）
+            # 无界增长且随暂停快照原样持久化
+            if len(self._personality_log) > 200:
+                self._personality_log = self._personality_log[-200:]
             self._log("simulation",
                        f"[人格演化] {agent.name} 新增准则[{_source}]: {text} (R{round_number})")
             return agent.system_prompt_extra
@@ -2754,7 +2850,12 @@ class SimulationEngine:
                     [e for e in self._event_history[-10:]
                      if e.get("agent") == a.entity_id],
                     _dist(a),
-                    (self._target_models.get(a.entity_id, {}) or {}).get(st.name, ""),
+                    # P1 修复：视角错误——_target_models 按 [观察者id][目标名]
+                    # 索引（_update_target_mental_model 写入），旧版取 a 的
+                    # （对 st，即 a 自己的）心智模型 → 恒空（agent 从不建模
+                    # 自己），ToM 认知从未渲染进 others_ctx。应取 self_id
+                    # 对 a 的认知。
+                    (self._target_models.get(self_id, {}) or {}).get(st.name, ""),
                 )
 
             lines = [_detail(a) for a in shown]
@@ -2939,6 +3040,17 @@ class SimulationEngine:
 
         # 第二遍：command 态 agent 并发 LLM 决策（上限 = FORGE_MAX_CONCURRENT），按索引回填保序
         llm_idx = [i for i, p in enumerate(plan) if p is None]
+        # P1 修复：gather 前快照 reasoner 可变态——reason_quantified 经
+        # _record_action_type 写 _recent_action_types（跨轮去重依据）。
+        # 下方连接故障/取消 raise 时本轮决策整体丢弃，不回滚则被丢弃轮
+        # 的"幽灵动作"污染后续轮次的去重打分。
+        from collections import defaultdict as _dd_q
+        _snap_rat = {k: list(v) for k, v in self.reasoner._recent_action_types.items()}
+
+        def _rollback_q_state() -> None:
+            self.reasoner._recent_action_types = _dd_q(
+                list, {k: list(v) for k, v in _snap_rat.items()})
+
         if llm_idx and not (self._cancel is not None and self._cancel.is_set()):
             from strategy_forge.core.llm_client import LLMConnectionError
             llm_results = await asyncio.gather(
@@ -2948,12 +3060,20 @@ class SimulationEngine:
                 ratio = conn_fails / max(1, len(llm_idx))
                 if ratio >= (_cfg.deduction_sim_fail_ratio if '_cfg' in dir() else 0.75):
                     first = next((r for r in llm_results if isinstance(r, LLMConnectionError)), None)
+                    _rollback_q_state()
                     raise ConnectionFailureError(str(first) if first else f"连接故障：{conn_fails}/{len(llm_idx)} agent 无法连接 LLM")
             for i, raw in zip(llm_idx, llm_results, strict=False):
                 if isinstance(raw, BaseException):
                     self._log("simulation", f"agent {ordered[i].name} 决策失败: {raw}")
                 else:
                     plan[i] = raw
+                    # P0 修复：量化路径解析失败留痕（与叙事路径机制对齐）——
+                    # reason_quantified 回退 observe 时携带 llm_fail 标记，
+                    # 旧版直接进 plan 零痕迹，全场静默 observe 无法察觉
+                    _qf = raw.get("llm_fail") if isinstance(raw, dict) else None
+                    if _qf:
+                        self._log("simulation",
+                                  f"{ordered[i].name} 决策调用异常（已回退 observe）: {_qf}")
 
         # 按 ordered 原序装配 decisions（跳过 override/FSM 之外未成功的项）
         decisions: list[dict[str, Any]] = [p for p in plan if p is not None]
@@ -2961,18 +3081,35 @@ class SimulationEngine:
         # 之前时，旧版会以"部分/空决策"完成结算并提交该轮（半结算状态
         # 扭曲后续轮次与终局裁决）。现立即 raise，状态不动。
         if self._cancel is not None and self._cancel.is_set():
+            # P1 修复：回滚 reasoner 可变态（gather 可能已执行；未执行时为
+            # 无操作——快照与当前态一致）
+            _rollback_q_state()
             # 归还 plan 装配期间已弹出的用户强制 override（_pop_override
-            # 已消费 remaining），否则本轮用户干预被静默吞掉
+            # 已消费 remaining），否则本轮用户干预被静默吞掉。
+            # P2 修复：按 _pop_override 携带的原 store 键归还——store 条目
+            # 仍存在（remaining 未耗尽，弹出时已原地减过）则 +1 恢复；
+            # 已弹出（remaining 耗尽）则按决策 dict 携带的原字段重建，
+            # remaining 恢复为弹出前值（_ov_remaining + 1）。
             store = self._fsm_override_store
             for p in plan:
                 if isinstance(p, dict) and p.get("driver") == "forced" and store is not None:
-                    try:
-                        p["remaining"] = int(p.get("remaining", 0)) + 1
-                    except (TypeError, ValueError):
-                        p["remaining"] = 1
-                    key = p.get("_ov_store_key") or p.get("actor_id")
-                    if key:
-                        store[key] = p
+                    _key = p.pop("_ov_store_key", None) or p.get("actor_id")
+                    if not _key:
+                        continue
+                    if _key in store:
+                        try:
+                            store[_key]["remaining"] = int(store[_key].get("remaining", 0)) + 1
+                        except (TypeError, ValueError):
+                            store[_key]["remaining"] = 1
+                    else:
+                        try:
+                            _rem = max(1, int(p.get("_ov_remaining", 0)) + 1)
+                        except (TypeError, ValueError):
+                            _rem = 1
+                        _restored = {k: v for k, v in p.items()
+                                     if not k.startswith("_ov_") and k != "driver"}
+                        _restored["remaining"] = _rem
+                        store[_key] = _restored
             raise _PhaseCancelledError()
 
         # ── 前瞻规划：保存本轮真实 LLM 决策为下轮的 Rollout 基线 ──
@@ -3278,9 +3415,10 @@ class SimulationEngine:
                     mode = "strategic"
                     tag = "[D2数值复盘]"
                 result = await self._reflect_and_adapt(agent, round_number, _rc, mode=mode)
+                # P1 修复：同 D1 处——无论是否产出新准则都更新反思冷却
+                self._last_reflection_round_n[eid] = round_number
                 if result:
                     self._reflection_baselines[eid] = dict(self._narrative_env)
-                    self._last_reflection_round_n[eid] = round_number
                 self._log("simulation",
                     f"{tag} {agent.name}: {reason} → "
                     f"{'新增准则' if result else '无需调整'} (R{round_number})")
@@ -3300,7 +3438,11 @@ class SimulationEngine:
         self._decay_rules(round_number)
 
         # 保存本轮关系网络快照供下轮对比
-        self._prev_rel_map = dict(getattr(self, "_rel_context", {}))
+        # P2 修复：深拷贝——旧版浅拷贝与 _rel_context 共享内层 dict/list：
+        # 下轮 _rel_context 被原位更新时 _prev_rel_map 跟着"变"，条件2
+        # （关系网络变化）的对比恒为空 → ToM 更新永不触发
+        import copy as _copy_rel
+        self._prev_rel_map = _copy_rel.deepcopy(getattr(self, "_rel_context", {}))
 
         # 轮末快照(供报告/趋势) + 可选叙事解读
         sim_round.state_delta["states"] = {
@@ -3394,6 +3536,21 @@ def _bulk_apply_deltas(
                 alive_mask[i] = bool(is_alive_fn(states[eid]))
             except Exception:
                 alive_mask[i] = True
+
+    # P2 修复：delta 键不在指标清单时一次性 warning——旧版静默丢弃这类键
+    # （规则包产出错误/指标名拼写错 → 增量无声消失，排查全靠猜）。
+    # 下划线前缀键是内部交互标记（如 _intel_exposed），本就不进指标，不报。
+    if deltas and metric_names:
+        _known_m = set(metric_names)
+        _extra_keys: set[str] = set()
+        for _eid in entity_ids:
+            for _k in (deltas.get(_eid, {}) or {}):
+                if _k not in _known_m and not _k.startswith("_"):
+                    _extra_keys.add(_k)
+        if _extra_keys:
+            logger.warning("[bulk] 以下增量键不在规则包指标清单中，已忽略"
+                           "（请检查规则包配置）: %s",
+                           ", ".join(sorted(_extra_keys)[:8]))
 
     for i, eid in enumerate(entity_ids):
         st = states[eid]

@@ -6,6 +6,7 @@ Only implements what the deduction engine actually uses: chat().
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -26,14 +27,28 @@ logger = logging.getLogger(__name__)
 # 全局 LLM 并发信号量——所有 client.chat() 统一经过此锁，
 # 确保全推演（图构建/分类器/智能体/模拟/优化器）的总并发 ≤ 界面配置值
 _global_sem: asyncio.Semaphore | None = None
+_global_sem_mc: int = 0  # 创建信号量时的 max_concurrent 值（变更检测用）
 
 
 def _ensure_global_sem() -> asyncio.Semaphore:
-    global _global_sem
-    if _global_sem is None:
-        mc = max(1, _reg.max_concurrent)
+    global _global_sem, _global_sem_mc
+    mc = max(1, _reg.max_concurrent)
+    # P1 修复：max_concurrent 变化时重建信号量——旧版创建后永不重建，
+    # 用户在 UI 改并发配置后旧上限继续生效（改大无效/改小不生效）。
+    # 在途请求短暂超出新上限可接受（旧槽位释放后自然收敛）。
+    if _global_sem is None or _global_sem_mc != mc:
         _global_sem = asyncio.Semaphore(mc)
+        _global_sem_mc = mc
     return _global_sem
+
+
+# 模块级共享 httpx 连接池——按客户端配置（api_base/key/model/超时）键控。
+# P2 修复：连接池泄漏——引擎在各阶段/每轮创建临时 DeductionLLMClient
+# （entity_registry×5、book_ingest×2、orchestrator 领域检测、simulator
+# 每轮多个）且从不 close：每个实例懒建自己的 AsyncClient，连接池随调用
+# 无界累积。共享后同配置实例复用同一池，进程级存活（后端为常驻进程，
+# 池数量以配置种数为上界，有界）。
+_shared_http_pool: dict[tuple, httpx.AsyncClient] = {}
 
 
 @dataclass
@@ -484,7 +499,15 @@ class DeductionLLMClient:
         self._gen_timeout = float(_env_gen) if _env_gen else _reg.generation_timeout
 
     async def _ensure_client(self):
-        if self._http is None:
+        if self._http is not None:
+            return
+        # P2 修复：优先复用模块级共享池（见 _shared_http_pool 注释）——
+        # 同配置的临时客户端不再各自新建连接池。显式注入 _http 的调用方
+        # （测试 MockTransport 等）不受影响。
+        key = (self.api_base, self.api_key, self.model,
+               self._conn_timeout, self._gen_timeout)
+        pool = _shared_http_pool.get(key)
+        if pool is None:
             headers = {"Content-Type": "application/json"}
             if self.api_key:
                 headers["Authorization"] = f"Bearer {self.api_key}"
@@ -494,7 +517,7 @@ class DeductionLLMClient:
             max_keep = config.deduction_http_max_keepalive or max(20, mc)
             # [A] 双层超时：连接(短)/生成(长) 在 __init__ 已算好；gen=0 表示无上限
             read_t = None if self._gen_timeout <= 0 else self._gen_timeout
-            self._http = httpx.AsyncClient(
+            pool = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=self._conn_timeout,
                                       read=read_t,
                                       write=read_t,
@@ -503,6 +526,11 @@ class DeductionLLMClient:
                 limits=httpx.Limits(max_connections=max_conn,
                                     max_keepalive_connections=max_keep),
             )
+            # 标记共享：close() 不关闭它（其他实例仍在引用，进程级存活）
+            with contextlib.suppress(Exception):
+                pool._forge_shared = True
+            _shared_http_pool[key] = pool
+        self._http = pool
 
     async def chat(
         self,
@@ -670,10 +698,16 @@ class DeductionLLMClient:
                 if escalations < self._MAX_BUDGET_ESCALATIONS:
                     escalations += 1
                     mt = int(payload.get("max_tokens") or 0)
-                    # 纯倍增（可预期）：原预算装不下思考时给思考留完成空间；
-                    # 调用方未设 max_tokens 时按 8192 起算
-                    new_mt = min(self._BUDGET_ESCALATION_CAP,
-                                 (mt * 2) if mt else 8192)
+                    # P1 修复：预算升级只升不降——旧版 min(CAP, mt*2) 在
+                    # mt≥CAP 时恒等于 CAP（同预算原地重试必以同样方式再败，
+                    # 升级名额白白烧掉）；未设预算按 8192 起算。
+                    # 保留实测 12000→16384 行为（12000<CAP → min(CAP,24000)）。
+                    if not mt:
+                        new_mt = 8192
+                    elif mt < self._BUDGET_ESCALATION_CAP:
+                        new_mt = min(self._BUDGET_ESCALATION_CAP, mt * 2)
+                    else:
+                        new_mt = mt * 2
                     payload = {**payload, "max_tokens": new_mt}
                     logger.warning("[LLM] structured_output_failed（%s），输出预算 %s→%d 倍增重试（%d/%d）",
                                    err_msg[:100], mt or "引擎默认", new_mt,
@@ -750,9 +784,9 @@ class DeductionLLMClient:
                                max_tokens=max_tokens, temperature=temperature, **kwargs)
 
     async def close(self):
-        if self._http:
+        # P2 修复：共享池客户端不关闭（进程级存活，其他实例仍在引用）；
+        # 仅关闭本实例显式注入/独占创建的连接
+        if self._http is not None and not getattr(self._http, "_forge_shared", False):
             await self._http.aclose()
-            self._http = None
+        self._http = None
 
-
-_client_instance: DeductionLLMClient | None = None

@@ -508,6 +508,7 @@ async def _layer1_normalize(
     source: str,
     freq_map: dict[str, int],
     log_fn: Any = None,
+    domain: str = "",
 ) -> list[dict]:
     """Layer 1 快速路径：单次 LLM 全量归一化。>15 实体自动拆批并行。"""
     n_total = len(raw_fragments)
@@ -540,7 +541,10 @@ async def _layer1_normalize(
                 # 合并：描述拼接，别名归并，类型投票
                 existing = merged[nm]
                 if e.get("description") and e["description"] != existing.get("description"):
-                    existing["description"] = existing["description"] + "；" + e["description"]
+                    # P2 修复：拼接结果截断——旧版无上限，多批同名实体
+                    # 描述无限拼接（精修失败回退路径下直接进下游 prompt）
+                    existing["description"] = (
+                        existing["description"] + "；" + e["description"])[:300]
                 existing.setdefault("aliases", []).extend(a for a in e.get("aliases", []) if a not in existing.get("aliases", []))
             else:
                 merged[nm] = dict(e)
@@ -549,6 +553,28 @@ async def _layer1_normalize(
     if log_fn:
         log_fn("agents", f"Layer1 分批归一化: {n_total} 碎片(×{total}批) → {len(final)} 规范实体")
     logger.info("[Layer1] 分批: %d 碎片(×%d批) → %d 规范实体", n_total, total, len(final))
+
+    # P1 修复：跨批合并——拆批 prompt 明示"跨批合并由后续步骤处理"，但
+    # 旧版快速路径根本没有后续步骤（仅分片路径有 内存合并+全局精修）：
+    # 落在不同批次的同义实体（"史密斯"/"史先生"分属两批）只做精确同名
+    # 合并 → 实体碎片化；叙事/历史域跳过 Layer3，碎片无人兜底直接变重复
+    # agent。补上与分片路径同机制的 _memory_merge + LLM 全局精修。
+    if total > 1 and len(final) > 1:
+        try:
+            pre_merged, conflicts = _memory_merge(final, domain)
+            if log_fn:
+                log_fn("agents", f"Layer1 跨批预合并: {len(final)} → {len(pre_merged)}"
+                       f" (检测 {len(conflicts)} 对歧义)")
+            try:
+                final = await _layer1_global_refine(pre_merged, conflicts, source, log_fn)
+            except Exception as e:
+                logger.warning("[Layer1] 跨批精修失败: %s, 使用代码合并结果", e)
+                if log_fn:
+                    log_fn("agents", f"Layer1 跨批精修失败({type(e).__name__})，使用代码合并结果")
+                final = pre_merged
+        except Exception as e:
+            logger.warning("[Layer1] 跨批合并失败: %s, 使用批内合并结果", e)
+
     return final
 
 
@@ -783,26 +809,38 @@ def _memory_merge(all_shard_entities: list[dict], domain: str = "") -> tuple[lis
         all_types = []
         all_descs = []
         all_aliases: set[str] = set()
+        all_ids: list[str] = []
         for r in records:
             all_types.append(r.get("type", ""))
             all_descs.append(r.get("description", ""))
             all_aliases.update(r.get("aliases", []))
+            # P2 修复：收集 Kuzu ID——旧版合并时丢弃 id，下游精修（LLM 输出
+            # 无 id 字段）后只能靠名称回填，改名实体必丢 ID → 关系反哺跳过。
+            rid = (r.get("id") or "").strip()
+            if rid and rid not in all_ids:
+                all_ids.append(rid)
         name_infos[name] = {
             "types": all_types,
             "descs": all_descs,
             "aliases": all_aliases,
+            "ids": all_ids,
         }
 
     # 归并：别名指向主名 → 主名吸收全部信息
     for alias, target in alias_map.items():
         if alias != target and alias in name_infos:
             if target not in name_infos:
-                name_infos[target] = {"types": [], "descs": [], "aliases": set()}
+                name_infos[target] = {"types": [], "descs": [], "aliases": set(), "ids": []}
             # 迁移
             name_infos[target]["types"].extend(name_infos[alias]["types"])
             name_infos[target]["descs"].extend(name_infos[alias]["descs"])
             name_infos[target]["aliases"].update(name_infos[alias]["aliases"])
             name_infos[target]["aliases"].add(alias)
+            # P2 修复：别名条目的 Kuzu ID 一并迁移给主名（否则被吸收实体的
+            # ID 随 merge_sources 丢弃）
+            for _rid in name_infos[alias].get("ids", []):
+                if _rid not in name_infos[target]["ids"]:
+                    name_infos[target]["ids"].append(_rid)
             merge_sources.add(alias)
 
     # 3. 精确同名合并：投票类型 + 去重描述
@@ -821,6 +859,9 @@ def _memory_merge(all_shard_entities: list[dict], domain: str = "") -> tuple[lis
             "aliases": sorted(info["aliases"] - {name}),
             "type": majority_type,
             "description": merged_desc,
+            # P2 修复：保留 Kuzu ID（取首个非空）——旧版丢弃 id，经全局精修
+            # （LLM 输出无 id）后只能靠名称回填，改名实体必丢 ID → 关系反哺跳过
+            "id": info["ids"][0] if info.get("ids") else "",
         })
 
     # 4. Jaccard 高相似名检测 → 输出为冲突对供 LLM 裁定
@@ -886,11 +927,13 @@ async def _layer1_global_refine(
 
     sample = _smart_sample(source, 6000)
 
+    # P2 修复：prompt dump 剥离 id（内部回填键，不给 LLM 看，保持精修输入不变）
+    _prompt_entities = [{k: v for k, v in m.items() if k != "id"} for m in merged]
     prompt_parts = [
         "## 原文采样",
         sample,
         "\n## 代码预合并后的实体列表 (描述可能冗余，需精炼)",
-        _json.dumps(merged, ensure_ascii=False, indent=2),
+        _json.dumps(_prompt_entities, ensure_ascii=False, indent=2),
     ]
     if conflicts:
         prompt_parts.append("\n## 待裁定歧义实体对 (需判断是否合并)")
@@ -929,6 +972,40 @@ async def _layer1_global_refine(
                 "type": str(e.get("type", "Unknown")).strip(),
                 "description": str(e.get("description", "")).strip()[:200],
             })
+
+    # P2 修复：Kuzu ID 回贴——LLM 精修输出无 id 字段，按名称（精确，优先）/
+    # 别名从预合并输入找回（改名实体是同一图谱节点，旧名在输入 name/aliases
+    # 中）。旧版全丢 ID → 下游只能按新名回填，改名/精修合并的实体必丢 ID →
+    # 关系反哺跳过。新造实体（输入中不存在）仍无 ID，属正确行为（无图谱节点）。
+    name_to_id: dict[str, str] = {}
+    alias_to_id: dict[str, str] = {}
+    for m in merged:
+        mid = (m.get("id") or "").strip()
+        if not mid:
+            continue
+        mname = str(m.get("name", "")).strip()
+        if mname:
+            name_to_id.setdefault(mname, mid)
+        for a in m.get("aliases", []):
+            a = str(a).strip()
+            if a and a != mname:
+                alias_to_id.setdefault(a, mid)
+    for e in result:
+        rid = name_to_id.get(e["name"], "")
+        if not rid:
+            # 输出别名命中输入规范名（改名后旧名保留在 aliases——最常见回填路径）
+            for a in e.get("aliases", []):
+                rid = name_to_id.get(str(a).strip(), "")
+                if rid:
+                    break
+        if not rid:
+            # 输出别名命中输入别名（双方都引用同一实体）
+            for a in e.get("aliases", []):
+                rid = alias_to_id.get(str(a).strip(), "")
+                if rid:
+                    break
+        if rid:
+            e["id"] = rid
 
     if log_fn:
         log_fn("agents", f"Layer1 全局精修: {len(merged)} 预合并 → {len(result)} 规范实体"
@@ -1396,13 +1473,18 @@ def _load_layer3_config(domain: str) -> dict:
             with open(path, encoding="utf-8") as f:
                 data = yaml.safe_load(f)
                 if isinstance(data, dict):
-                    domain_cfg = data.get(domain, {})
-                    if isinstance(domain_cfg, dict):
+                    # P1 修复：旧版 data.get(domain, {}) 对缺失域返回 {}，
+                    # 而 {} 是 dict → isinstance 恒真直接返回空配置，下方
+                    # 回退分支成死代码——narrative/history（yaml 无此键，
+                    # 注释明确"回退 novel 配置"）实际拿到的是空 dict 而非
+                    # novel 配置。改为"缺失/空才回退"。
+                    domain_cfg = data.get(domain)
+                    if isinstance(domain_cfg, dict) and domain_cfg:
                         return domain_cfg
                     # 文学/历史/叙事域回退到 novel 配置
                     fallback_domain = "novel" if domain in ("novel", "history", "narrative") else "geo_strategy"
-                    defaults = data.get(fallback_domain, {})
-                    if isinstance(defaults, dict):
+                    defaults = data.get(fallback_domain)
+                    if isinstance(defaults, dict) and defaults:
                         return defaults
     # 内置默认
     return {
@@ -1967,6 +2049,13 @@ def _promote_if_no_tier1(registry: EntityRegistry, log_fn: Any = None) -> None:
 # 去重回退 (Layer 1 不可用时)
 # ────────────────────────────────────────────────────────────
 
+# 地理特征拒绝后缀：以此类词结尾的实体是非决策的地理概念，不参与
+# 子串式强制合并/白名单提级（"朝鲜"⊂"朝鲜半岛"、"中国"⊂"中国地区"
+# 等典型误配会把地理实体抬进决策层/吸走主权实体）
+_GEO_DENY_SUFFIX = ("半岛", "地区", "区域", "山区", "海域", "方向",
+                    "边境", "河流", "湖泊", "海洋")
+
+
 def _dedup_fallback(
     raw: list[dict],
     alias_map: dict[str, str],
@@ -1997,7 +2086,10 @@ def _dedup_fallback(
                 if i == j or not long or long in merged:
                     continue
                 if len(long) - len(short) >= 2 and short in long and (
-                        long.startswith(short) or long.endswith(short)):
+                        long.startswith(short) or long.endswith(short)) and (
+                        # P2 修复：地理特征拒绝——"朝鲜"⊂"朝鲜半岛"类误配
+                        # 会把主权实体吞进地理概念（回退路径无 LLM 兜底）
+                        not long.endswith(_GEO_DENY_SUFFIX)):
                     merged[short] = long
                     if short in name_to_d and long in name_to_d:
                         sd = name_to_d[short]
@@ -2061,7 +2153,10 @@ async def build_registry(
     # ── 2. 频次数据 ──
     freq_map: dict[str, int] = {}
     if preprocessor and getattr(preprocessor, "result", None):
-        freq_map = getattr(preprocessor.result, "entity_frequencies", {}) or {}
+        # P2 修复：拷贝——旧版直接引用 preprocessor.result.entity_frequencies，
+        # 下方别名频次回填会原位写穿共享的 PreprocessResult（污染下游
+        # 实体质量预检/叙事排序器看到的频次统计）
+        freq_map = dict(getattr(preprocessor.result, "entity_frequencies", {}) or {})
 
     # ── 3. 构建别名映射 ──
     alias_to_std: dict[str, str] = {}
@@ -2112,7 +2207,7 @@ async def build_registry(
                 )
             else:
                 normalized = await _layer1_normalize(
-                    raw_fragments, source_material, freq_map, log_fn
+                    raw_fragments, source_material, freq_map, log_fn, domain
                 )
             # 写 L1 缓存
             if l1_cache_enabled and source_material and normalized:
@@ -2162,6 +2257,15 @@ async def build_registry(
     for ne in normalized:
         nm = ne["name"]
         fm = freq_map.get(nm, 0)
+        # P2 修复：别名频次回填——Layer1 归一化改名后（如"史先生"→"史密斯"），
+        # freq_map 只有原名条目；上方别名回填只覆盖预处理器/intel 已知别名，
+        # LLM 新合并的别名不在其中 → 规范实体频次恒 0，下游频次加权/排序
+        # 对合并实体全部失真
+        if not fm:
+            for _a in ne.get("aliases", []):
+                _af = freq_map.get(str(_a), 0)
+                if _af > fm:
+                    fm = _af
         intel = intel_map.get(nm, {})
         aliases = list(ne.get("aliases", []))
         if not aliases and intel.get("aliases"):
@@ -2307,15 +2411,19 @@ async def build_registry(
                         matched = True
                         break
             # 匹配 3: 白名单条目是实体名的子串 (e.g. "中国" matches "中方")
+            # P2 修复：地理特征拒绝后缀守卫——"朝鲜"⊂"朝鲜半岛"类误配
+            # 会把非决策地理实体强制抬进 tier1 决策层
             if not matched:
                 for fname in force_base:
-                    if len(fname) >= 2 and fname in name:
+                    if (len(fname) >= 2 and fname in name
+                            and not name.endswith(_GEO_DENY_SUFFIX)):
                         matched = True
                         break
             # 匹配 4: 逆: 实体名是白名单条目的子串 (e.g. "美" matches "美国")
             if not matched:
                 for fname in force_base:
-                    if len(name) >= 2 and name in fname:
+                    if (len(name) >= 2 and name in fname
+                            and not name.endswith(_GEO_DENY_SUFFIX)):
                         matched = True
                         break
             if matched and decisions[name].get("tier", 3) != 1:

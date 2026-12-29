@@ -228,6 +228,46 @@ def test_legacy_alert_round_int_normalized_on_restore():
     assert r is not None and r.startswith("指标告急")
 
 
+def test_pattern_alert_reflection_cooldown():
+    """模式预警（条件6）按类别独立冷却（≥5 轮）——旧版无冷却：类别计数
+    一旦 ≥5 每轮都命中（同一模式每轮烧一次反思 token，直到计数被 20 条
+    截断挤掉才停）。首次触发仍立即生效（缺省 -10）。"""
+    eng = _mk_engine()
+    eng._last_reflection_round_n["a1"] = 100  # 避免条件3（长期无反思）干扰
+    # 构造一个 ≥5 条的类别（state/rule_engine 传 None 跳过指标告急块）
+    eng._event_category_log["a1"] = {
+        "背刺": [{"round": i, "content": "x"} for i in range(5)]
+    }
+
+    r1 = eng._should_reflect("a1", 101, None, None)
+    assert r1 is not None and r1.startswith("模式预警"), f"首次模式预警未触发: {r1}"
+    # 同轮/冷却窗口内（<5 轮）不再触发
+    assert eng._should_reflect("a1", 101, None, None) is None
+    assert eng._should_reflect("a1", 104, None, None) is None
+    # 冷却期满（106-101=5 ≥ 5）再次触发
+    r4 = eng._should_reflect("a1", 106, None, None)
+    assert r4 is not None and r4.startswith("模式预警")
+
+
+def test_pattern_alert_cooldown_per_category_not_shared():
+    """模式预警冷却按类别独立——旧版共享时间戳时，类别 A 触发后类别 B
+    的新模式会被挡 5 轮（新危机等旧危机冷却）。"""
+    eng = _mk_engine()
+    eng._last_reflection_round_n["a1"] = 100
+    eng._event_category_log["a1"] = {
+        "背刺": [{"round": i, "content": "x"} for i in range(5)],
+        "物资挪用": [{"round": i, "content": "y"} for i in range(5)],
+    }
+    # dict 迭代序：背刺先被检查并触发（写入冷却）
+    r1 = eng._should_reflect("a1", 101, None, None)
+    assert r1 is not None and "背刺" in r1
+    # 下一轮：背刺在冷却，但物资挪用是新模式 → 立即触发
+    r2 = eng._should_reflect("a1", 102, None, None)
+    assert r2 is not None and "物资挪用" in r2
+    # 两类别均已记录冷却：同一轮再问不再触发
+    assert eng._should_reflect("a1", 102, None, None) is None
+
+
 # ── 7. _own_active_events 全历史过滤 ─────────────────────────────────────
 
 def test_own_active_events_full_history():
@@ -374,3 +414,67 @@ def test_env_impact_prompt_examples_are_valid_json():
             json.loads(frag)
         except json.JSONDecodeError as e:
             pytest.fail(f"env_impact 提示词示例非法 JSON（{e}）: {frag}")
+
+
+# ── 10. 用户强制 override 弹出归还（2026-12 深度审查批次③ P2-9） ──────────
+
+def _mk_eng_with_store(store):
+    agents = [DeductionAgentProfile(entity_id="a1", name="甲方", persona="p1")]
+    return SimulationEngine(agents=agents, graph=None, total_rounds=5,
+                            log_fn=lambda p, m: None, seed=42,
+                            fsm_override_store=store)
+
+
+def test_pop_override_carries_store_key_without_polluting_entry():
+    """_pop_override 返回 dict 携带 _ov_store_key/_ov_remaining，且不污染
+    store 条目（P2 修复）。
+
+    取消轮回退需按原 store 键（可能是 agent 名称而非 entity_id）原样归还；
+    旧版返回 dict 不带键只能拿 actor_id 猜（store 键是名称时误放 entity_id
+    下），且 remaining 恒重建为 1。修复后键随返回 dict 携带，store 条目
+    不再被 _ov_ 键污染。
+    """
+    store = {"甲方": {"action_type": "compete", "intensity": 0.8,
+                      "target": "乙方", "remaining": 1}}
+    eng = _mk_eng_with_store(store)
+    agent = eng.agents[0]
+    popped = eng._pop_override(agent)
+    assert popped is not None
+    assert popped["action_type"] == "compete"
+    # P2：键随返回 dict 携带（取消回退重建依据）
+    assert popped["_ov_store_key"] == "甲方"
+    assert popped["_ov_remaining"] == 0
+    # remaining 耗尽 → store 条目删除
+    assert store == {}
+
+
+def test_pop_override_remaining_decrement_not_polluted():
+    """remaining>1 时原地递减并保留条目；返回 dict 携带原键与弹出后剩余。"""
+    store = {"a1": {"action_type": "compete", "intensity": 0.6,
+                    "target": "", "remaining": 3}}
+    eng = _mk_eng_with_store(store)
+    popped = eng._pop_override(eng.agents[0])
+    assert popped["_ov_store_key"] == "a1"
+    assert popped["_ov_remaining"] == 2
+    # store 条目原地递减，且不含任何 _ov_ 污染键
+    assert store["a1"]["remaining"] == 2
+    assert not any(k.startswith("_ov_") for k in store["a1"])
+
+
+def test_pop_override_matches_by_name_and_id():
+    """按名称或 entity_id 均可命中 store 键（routes 传入的是 agent 字符串）。"""
+    store_name = {"乙方": {"action_type": "observe", "intensity": 0.5,
+                           "target": "", "remaining": 1}}
+    store_id = {"a2": {"action_type": "compete", "intensity": 0.5,
+                       "target": "", "remaining": 1}}
+    agents = [DeductionAgentProfile(entity_id="a1", name="甲方", persona="p1"),
+              DeductionAgentProfile(entity_id="a2", name="乙方", persona="p2")]
+    eng1 = _mk_eng_with_store(store_name)
+    assert eng1._pop_override(agents[1]) is not None  # 名称命中
+    eng2 = _mk_eng_with_store(store_id)
+    assert eng2._pop_override(agents[1]) is not None  # entity_id 命中
+    # 无匹配 → None
+    eng3 = _mk_eng_with_store({"不存在": {"action_type": "observe",
+                                          "intensity": 0.5, "target": "",
+                                          "remaining": 1}})
+    assert eng3._pop_override(agents[0]) is None

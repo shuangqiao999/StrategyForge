@@ -306,7 +306,19 @@ class DeductionOrchestrator:
                     self._log("orchestrator",
                               f"快速模式: 轮次 {_tr} → {_capped}（封顶 {_QUICK_MAX_ROUNDS} 轮）")
             _has_snapshot = bool(isinstance(_rcfg, dict) and _rcfg.get("state_snapshot"))
-            if self._resume_start_round > 0 or _has_snapshot:
+            # P1 修复：早期取消（phase4 尚未跑完）时 state_snapshot 为空，但
+            # 图谱/智能体已持久化——旧版恢复判定只看快照内容 → resume 必然
+            # 全量重跑 phase1-3（白烧本体/抽取/归一化/人设 token，LLM 非确定
+            # 性产出不同图谱，且旧向量数据被重复追加）。现 paused/failed 会话
+            # 只要图中有智能体也走恢复路径（图中无智能体才全量重跑）。
+            _can_resume = self._resume_start_round > 0 or _has_snapshot
+            if not _can_resume and self.session.status in (
+                    SessionStatus.PAUSED, SessionStatus.FAILED):
+                try:
+                    _can_resume = bool(self.graph.get_agents())
+                except Exception as _ge:
+                    logger.warning("[Orchestrator] 恢复检测读取图谱智能体失败: %s", _ge)
+            if _can_resume:
                 await self._resume_from_pause()
             else:
                 for phase_name, phase_fn in [
@@ -334,8 +346,21 @@ class DeductionOrchestrator:
                 self._preprocessor.close()
         except _PhaseCancelledError:
             _total = _time.time() - _total_start
-            self._log("orchestrator", f"推演已暂停（运行 {_total:.1f}s），进度已保存")
-            self._save_pause_snapshot(session_id)
+            # P1 修复：快照保存必须异常保护——旧版裸调用：序列化/落库抛错
+            # （SQLite 锁、快照含不可序列化值）时异常从 except 块向外传播，
+            # 会话停留 SIMULATING/REPORTING 无法再启动（start 守卫拒绝、
+            # 只能强删手工救）。失败时兜底置 PAUSED 让用户至少能再点恢复。
+            try:
+                self._save_pause_snapshot(session_id)
+                self._log("orchestrator", f"推演已暂停（运行 {_total:.1f}s），进度已保存")
+            except Exception as _se:
+                logger.exception("[Orchestrator] 暂停快照保存失败: %s", _se)
+                try:
+                    self.store.update(session_id, status=SessionStatus.PAUSED.value)
+                except Exception:
+                    logger.exception("[Orchestrator] 兜底写入 PAUSED 状态也失败")
+                self._log("orchestrator",
+                          f"推演已暂停（运行 {_total:.1f}s），⚠ 进度快照保存失败: {_se}")
         except Exception as e:
             _total = _time.time() - _total_start
             logger.exception("[Deduction] Pipeline failed: %s", e)
@@ -467,6 +492,22 @@ class DeductionOrchestrator:
             workspace_root=forge_config.project_root,
             session_id=self.session.id,
         )
+        # P0 修复：非书籍会话恢复也必须挂载已有 LanceDB 表——旧版只构造
+        # DeductionPreprocessor 不挂载：_table/_event_table/_result 全为 None，
+        # 恢复后原文召回恒空、事件记忆写入被静默丢弃、干预指令不可读不可写
+        # （下方书籍分支有 attach_chunk_table，此处是漏配对修复）。
+        if not self._book_id:
+            try:
+                if self._preprocessor.attach_chunk_table(
+                        f"deduction_chunks_{self.session.id}", rebuild_result=True):
+                    self._log("orchestrator",
+                              "恢复：已挂载会话 chunk/事件表（原文召回与事件记忆恢复）")
+                else:
+                    self._log("orchestrator",
+                              "⚠ 未找到会话 chunk 表，恢复后原文召回与事件记忆不可用")
+            except Exception as _e:
+                logger.warning("[Orchestrator] 恢复挂载表失败: %s", _e)
+                self._log("orchestrator", f"⚠ 恢复挂载表失败（{_e}），原文召回降级")
         self._pre_goals = cfg.get("pre_goals", [])
 
         # 3.5 P2/P3: 书籍模式恢复——重挂书籍 chunk 表 + 重建预处理结果 +
@@ -801,10 +842,12 @@ class DeductionOrchestrator:
                 # 传入 sorter 供 LLM 判断角色 vs 背景（地点/机构/职衔应排除）
                 entity_types: dict[str, str] = {}
                 try:
-                    rows = self.graph._conn.execute(
+                    # P2 修复：改用公开 query() API（含连接守卫），不再穿透
+                    # graph._conn——直连绕过 _check_conn 且返回迭代器对象，
+                    # 与 query() 的行列表契约不一致
+                    rows = self.graph.query(
                         f"MATCH (e:{self.graph.NODE_TABLE}) RETURN e.name, e.type")
-                    while rows.has_next():
-                        r = rows.get_next()
+                    for r in rows:
                         if r[0] and r[1]:
                             entity_types[str(r[0])] = str(r[1])
                 except Exception:

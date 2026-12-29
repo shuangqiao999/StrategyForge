@@ -347,3 +347,46 @@ async def test_non_retryable_4xx_raises_with_body_detail():
         await client.chat([Message(role="user", content="x")], max_tokens=100)
     assert "400" in str(ei.value)
     assert "JSON objects at its root" in str(ei.value)
+
+
+# ── 预算升级只升不降 + 信号量按 mc 重建（2026-12 深度审查批次④） ──
+
+async def test_budget_escalation_above_cap_keeps_doubling(sleeps):
+    """mt>=CAP 时旧版 min(CAP, mt*2) 恒等于 CAP（同预算原地重试必败）。
+
+    修复后：mt>=CAP 继续倍增（16384→32768），升级名额不再空烧。
+    """
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _structured_502()
+
+    client = _make_client(handler)
+    with pytest.raises(LLMResponseError):
+        await client.chat_json([Message(role="user", content="x")],
+                               schema_name="l1_entities",
+                               max_tokens=client._BUDGET_ESCALATION_CAP)
+
+    assert [p["max_tokens"] for p in seen] == [16384, 32768, 65536], \
+        "达到上限后仍须继续倍增，不得原地重复同预算"
+    assert sleeps == []
+
+
+def test_global_sem_rebuilds_on_mc_change(monkeypatch):
+    """max_concurrent 变化时信号量重建——旧版创建后永不重建，
+    UI 改并发配置后旧上限继续生效（改大无效/改小不生效）。"""
+    monkeypatch.setattr(llm_mod, "_global_sem", None)
+    monkeypatch.setattr(llm_mod, "_global_sem_mc", 0)
+    monkeypatch.setitem(llm_mod._reg._data, "max_concurrent", 2)
+
+    sem1 = llm_mod._ensure_global_sem()
+    assert sem1._value == 2
+
+    monkeypatch.setitem(llm_mod._reg._data, "max_concurrent", 5)
+    sem2 = llm_mod._ensure_global_sem()
+    assert sem2 is not sem1, "mc 变化必须重建信号量"
+    assert sem2._value == 5
+
+    sem3 = llm_mod._ensure_global_sem()
+    assert sem3 is sem2, "mc 未变化时复用同一信号量"

@@ -28,6 +28,12 @@ class SessionStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA temp_store=MEMORY")
+            # P2 修复：启用外键强制——schema 早已声明 deduction_logs 的
+            # FK(session_id)，但 SQLite 默认不强制：会话行被删后运行中
+            # 任务的孤儿日志 INSERT 静默累积（占空间、干扰排查）。强制后
+            # 此类写入立即报错暴露问题（delete() 已先删子行，正常路径
+            # 不受影响）。
+            self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.row_factory = sqlite3.Row
         return self._conn
 
@@ -146,6 +152,25 @@ class SessionStore:
             conn.commit()
         return self.get(session_id)
 
+    @staticmethod
+    def _safe_json(raw: Any, field: str, session_id: str) -> Any:
+        """宽容解析 JSON 列：损坏数据降级为空结构而非让整行读取崩溃。
+
+        P1 修复：get() 旧版对 4 个 JSON 列裸 json.loads——任一列损坏
+        （写入中途崩溃/磁盘异常）即抛异常，该会话的所有读取端点
+        （状态查询/恢复/日志）全部 500，会话永久不可用且无法诊断。
+        """
+        if not raw:
+            return {}
+        if isinstance(raw, (dict, list)):
+            return raw
+        try:
+            return json.loads(raw)
+        except (ValueError, TypeError):
+            logger.warning("[SessionStore] 会话 %s 的 %s 列 JSON 损坏，按空结构处理",
+                           session_id, field)
+            return {}
+
     def get(self, session_id: str) -> dict[str, Any] | None:
         with self._get_conn() as conn:
             row = conn.execute(
@@ -154,10 +179,11 @@ class SessionStore:
         if row is None:
             return None
         d = dict(row)
-        d["config_json"] = json.loads(d.get("config_json", "{}") or "{}")
-        d["report_json"] = json.loads(d.get("report_json", "{}") or "{}")
-        d["optimization_report_json"] = json.loads(d.get("optimization_report_json", "{}") or "{}")
-        d["token_json"] = json.loads(d.get("token_json", "{}") or "{}")
+        d["config_json"] = self._safe_json(d.get("config_json"), "config_json", session_id)
+        d["report_json"] = self._safe_json(d.get("report_json"), "report_json", session_id)
+        d["optimization_report_json"] = self._safe_json(
+            d.get("optimization_report_json"), "optimization_report_json", session_id)
+        d["token_json"] = self._safe_json(d.get("token_json"), "token_json", session_id)
         return d
 
     def mutate_config(self, session_id: str, fn, **extra: Any) -> dict[str, Any] | None:
@@ -213,19 +239,25 @@ class SessionStore:
             )
             conn.commit()
 
-    def get_logs(self, session_id: str, limit: int = -1) -> list[dict[str, Any]]:
+    def get_logs(self, session_id: str, limit: int = -1,
+                 after_id: int = 0) -> list[dict[str, Any]]:
+        """取会话日志。after_id > 0 时只返回 id 更大的增量行。
+
+        P2 修复：SSE 每 5s 轮询旧版全量拉取（limit=0）再客户端过滤——
+        长会话数千行 × 多客户端时 DB 读取与序列化开销线性放大。
+        """
         with self._get_conn() as conn:
             if limit <= 0:
                 rows = conn.execute(
                     "SELECT id, phase, message, timestamp FROM deduction_logs "
-                    "WHERE session_id = ? ORDER BY id ASC",
-                    (session_id,),
+                    "WHERE session_id = ? AND id > ? ORDER BY id ASC",
+                    (session_id, after_id),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     "SELECT id, phase, message, timestamp FROM deduction_logs "
-                    "WHERE session_id = ? ORDER BY id ASC LIMIT ?",
-                    (session_id, limit),
+                    "WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (session_id, after_id, limit),
                 ).fetchall()
         return [dict(r) for r in rows]
 

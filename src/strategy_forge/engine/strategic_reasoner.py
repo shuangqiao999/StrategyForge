@@ -102,6 +102,18 @@ $trust_summary
 ## 关系网络（来自知识图谱：盟友 / 对手）
 $relationship_context
 
+## 语义记忆召回（与「你」相关的原著/材料片段——可参考其事实与立场，不要照抄原文）
+$static_knowledge
+
+## 历史记忆（本次推演经历、各方互动与你对他们的认知）
+$dynamic_memory
+
+## 你可用的动作（按你的身份定制——候选的 action 必须从中选取或等价变形）
+$action_catalog
+
+## 对手视角预判（基于你公开可得的观察推测，你并不真正知道对方的想法）
+$mirror_context
+
 ## 现实性约束（硬性规则）
 - 行动手段必须限于你当前身份在现实中可用的手段（职权、人脉、资金、信息），禁止超现实桥段：黑客奇迹、凭空巨额资金、一夜掌控他人系统等。
 - 行动只能表达"你做了什么"，不能宣称单方面完成需要多方配合的结果（如接管、罢免、收购需经程序，只能"推动/发起"）。
@@ -218,16 +230,22 @@ class StrategicReasoner:
         """Update trust matrix based on interaction sentiment."""
         delta = 0.0
         text_lower = content.lower()
-        if action_type == "reply" or action_type == "interact":
-            if any(w in text_lower for w in _POSITIVE_KW):
-                delta = 0.3
-            elif any(w in text_lower for w in _NEGATIVE_KW):
-                delta = -0.5
-        elif action_type == "post":
+        # P1 修复：旧版门控只认 reply/interact/post——而叙事决策枚举是
+        # initiate/respond/collaborate/compete/observe（simulator 唯一调用点
+        # 即叙事路径），无一命中 → 叙事模式信任矩阵永不演化（恒为
+        # seed_trust 初值），_trust_summary_for 却把这份"静态谎言"注入 prompt
+        # 与启发式打分。现改为情感驱动：post 弱、observe/空内容中性、
+        # 其余交互动作强。
+        if action_type == "post":
             if any(w in text_lower for w in _POSITIVE_KW):
                 delta = 0.1
             elif any(w in text_lower for w in _NEGATIVE_KW):
                 delta = -0.2
+        elif action_type != "observe" and content:
+            if any(w in text_lower for w in _POSITIVE_KW):
+                delta = 0.3
+            elif any(w in text_lower for w in _NEGATIVE_KW):
+                delta = -0.5
         if delta != 0.0:
             current = self._trust_matrix[source][target]
             self._trust_matrix[source][target] = max(-5.0, min(5.0, current + delta))
@@ -408,9 +426,17 @@ class StrategicReasoner:
             goals=", ".join(agent.goals) if agent.goals else "依据人格自主行动",
             recent_own_actions=recent_own_text,
             round_number=round_number,
-            recent_events=str(recent)[:500],
+            # P1 修复：500 字硬截断会把追加在事件流之后的动作目录/镜像段全部
+            # 截掉（第 2 轮起目录必丢）。事件流本身已有条数上限（sim_recent_events），
+            # 放宽到 2000 作安全阀；目录/镜像/召回已拆为独立槽位（simulator
+            # 结构化传入），不再共享事件预算。
+            recent_events=str(recent)[:2000],
             trust_summary=trust,
             relationship_context=world_state.get("relationship_context", "") or "（无已知关系）",
+            static_knowledge=(world_state.get("static_knowledge") or "").strip() or "（无）",
+            dynamic_memory=(world_state.get("dynamic_memory") or "").strip() or "（无）",
+            action_catalog=(world_state.get("action_catalog") or "").strip() or "（无特定限制）",
+            mirror_context=(world_state.get("mirror_context") or "").strip() or "（暂无可预判的关键对手/盟友）",
             strategic_context="根据你的角色和人格自主决策。",
         ))]
 
@@ -433,6 +459,14 @@ class StrategicReasoner:
         except Exception as e:
             logger.warning("[Reasoner] LLM candidate generation failed: %s", e)
             _llm_fail = f"{type(e).__name__}: {str(e)[:200]}"
+
+        # P0 修复：解析失败必须可见——LLM 返回非空内容但 _parse_candidates
+        # 提不出任何合法动作（截断 JSON/夹带散文/空 actions 数组）时，旧版
+        # _llm_fail 只在异常时置位 → 静默回退 observe 且 UI 零痕迹，与
+        # Strata 400 事故同构（全场 observe 与模型主动观察无法区分）。
+        if not candidates and not _llm_fail and str(content).strip():
+            _llm_fail = (f"候选解析失败：模型输出非空但未提取到合法动作——"
+                         f"{str(content)[:150]}")
 
         # 4. Fallback if no candidates
         if not candidates:
@@ -662,6 +696,7 @@ class StrategicReasoner:
         prompt = shared_prefix + "".join(agent_parts) + "\n" + output_spec
         system = "你是量化推演中的战略决策者，只输出 JSON。"
         llm = client if client is not None else LLMClient()
+        _qfail: str | None = None  # 解析失败标记（None=正常）——回退 observe 必须可见
         try:
             if self._chat_fn is not None:
                 content = await asyncio.to_thread(
@@ -673,7 +708,15 @@ class StrategicReasoner:
                 content = extract_text(resp)
             data = extract_json(content)
             if not isinstance(data, dict):
+                # P0 修复：解析失败必须可见——模型输出非空但不是合法 JSON 对象时，
+                # 旧版静默 data={} → _coerce_action("") → observe 且连日志都没有
+                # （量化路径是默认主路径）。现留痕并经 llm_fail 标记传给
+                # simulator 写会话日志（对齐叙事路径机制）。
                 data = {}
+                if str(content).strip():
+                    logger.warning("[Reasoner] 量化决策解析失败（输出非空但非合法 JSON 对象），回退 observe: %s",
+                                   str(content)[:150])
+                    _qfail = f"量化决策解析失败: {str(content)[:150]}"
         except LLMConnectionError:
             # 连接类异常必须重抛：调用方 decide() 的指数退避重试与失败汇总
             # 依赖它。旧版吞掉 → 重试机制沦为死代码，LLM 瞬断即全场静默 observe。
@@ -681,6 +724,7 @@ class StrategicReasoner:
         except Exception as e:
             logger.warning("[Reasoner] 量化决策失败，回退 observe: %s", e)
             data = {}
+            _qfail = f"{type(e).__name__}: {str(e)[:200]}"
 
         rationale = str(data.get("rationale", ""))[:120]
 
@@ -711,7 +755,8 @@ class StrategicReasoner:
                 return {"action_type": "observe", "target": "", "intensity": budget,
                         "budget": budget,
                         "actions": [{"action_type": "observe", "weight": 1.0, "target": ""}],
-                        "rationale": rationale}
+                        "rationale": rationale,
+                        **({"llm_fail": _qfail} if _qfail else {})}
             subs.sort(key=lambda s: s["weight"], reverse=True)
             subs = subs[: self._max_actions]
             total = sum(s["weight"] for s in subs) or 1.0
@@ -730,6 +775,8 @@ class StrategicReasoner:
             # 主导动作的显式 visibility 声明传播给事件记录层
             if primary.get("visibility"):
                 result["visibility"] = primary["visibility"]
+            if _qfail:
+                result["llm_fail"] = _qfail
             return result
 
         action = self._coerce_action(data.get("action_type", ""), actions, lookup)
@@ -779,6 +826,8 @@ class StrategicReasoner:
                     "rationale": first.get("rationale", str(rationale)[:120]),
                     "_candidates": cands,
                 }
+        if _qfail:
+            result["llm_fail"] = _qfail
         self._record_action_type(agent.entity_id, result.get("action_type", "observe"))
         return result
 

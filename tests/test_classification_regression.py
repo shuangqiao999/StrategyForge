@@ -275,3 +275,106 @@ def test_precheck_uses_public_query_api():
     # _FakeGraph 无 _conn：若穿透私有属性 → AttributeError 被 except 吞掉 → queries 为空
     _precheck_entity_quality(graph, None, lambda p, m: logs.append(m))
     assert graph.queries, "_precheck_entity_quality 未走公开 query() API"
+
+
+# ── 5. layer3 配置回退 + 去重地理守卫（2026-12 深度审查批次⑦） ─────────────
+
+def test_layer3_config_narrative_falls_back_to_novel():
+    """narrative/history（yaml 无此键）须回退 novel 配置，而非旧版的空 dict。
+
+    旧版 data.get(domain, {}) 对缺失域返回 {}，{} 是 dict → isinstance 恒真
+    直接返回空配置，回退分支成死代码。修复后 narrative → novel（含 system_prompt）。
+    """
+    from strategy_forge.engine.entity_registry import _load_layer3_config
+    cfg = _load_layer3_config("narrative")
+    assert cfg, "narrative 域回退到空配置（死代码未修复）"
+    assert (cfg.get("system_prompt") or "").strip(), "narrative 回退缺 novel system_prompt"
+    # 未知域回退 geo_strategy（非空、含地缘提示词）
+    unknown = _load_layer3_config("nonexistent_domain_xyz")
+    assert unknown and (unknown.get("system_prompt") or "").strip()
+
+
+def test_dedup_fallback_geo_deny_suffix_not_merged():
+    """地理特征拒绝后缀：'朝鲜' 不得被吞进 '朝鲜半岛'（子串误配）。
+
+    非地理后缀（'蓝国政府'）仍正常合并，防止修复过度。
+    """
+    from strategy_forge.engine.entity_registry import _dedup_fallback
+    # 地理特征：半岛结尾 → 不合并，两者都保留
+    out = _dedup_fallback(
+        [{"name": "朝鲜", "type": "国家", "description": "", "id": "1"},
+         {"name": "朝鲜半岛", "type": "地点", "description": "", "id": "2"}],
+        {})
+    names = {d["name"] for d in out}
+    assert "朝鲜" in names and "朝鲜半岛" in names, f"地理误配未拦截: {names}"
+    # 对照：非地理后缀仍合并（短名被长名吸收）
+    out2 = _dedup_fallback(
+        [{"name": "蓝国", "type": "国家", "description": "", "id": "1"},
+         {"name": "蓝国政府", "type": "组织", "description": "", "id": "2"}],
+        {})
+    names2 = {d["name"] for d in out2}
+    assert "蓝国政府" in names2 and "蓝国" not in names2, f"正常合并被破坏: {names2}"
+
+
+# ── 6. Kuzu ID 保留/回贴（2026-12 深度审查：批次⑦跨批合并引入的 ID 丢失回归） ──
+
+def test_memory_merge_preserves_kuzu_id():
+    """_memory_merge 必须保留 Kuzu ID（P2 回归）。
+
+    旧版合并输出丢弃 id → 经全局精修（LLM 输出无 id）后只能靠名称回填，
+    改名实体必丢 ID → 关系反哺跳过（真实 E2E 中 4 个 tier1 智能体受影响）。
+    """
+    from strategy_forge.engine.entity_registry import _memory_merge
+    pool = [
+        {"name": "史密斯", "aliases": ["史先生"], "type": "人物", "description": "d1", "id": "k1"},
+        {"name": "史密斯", "aliases": [], "type": "人物", "description": "d2", "id": "k1"},
+        {"name": "蓝国", "aliases": [], "type": "国家", "description": "d3", "id": "k2"},
+        {"name": "无ID实体", "aliases": [], "type": "组织", "description": "d4", "id": ""},
+    ]
+    merged, _ = _memory_merge(pool, "geo_strategy")
+    by_name = {m["name"]: m for m in merged}
+    assert by_name["史密斯"]["id"] == "k1", "同名合并丢失 Kuzu ID"
+    assert by_name["蓝国"]["id"] == "k2", "独立实体 ID 丢失"
+    assert by_name["无ID实体"]["id"] == "", "无 ID 实体应保持空（不得捏造）"
+
+
+def test_memory_merge_alias_absorption_carries_id():
+    """别名实体被主名吸收时，其 Kuzu ID 一并迁移（不随 merge_sources 丢弃）。"""
+    from strategy_forge.engine.entity_registry import _memory_merge
+    pool = [
+        {"name": "史密斯", "aliases": ["史先生"], "type": "人物", "description": "d1", "id": "k1"},
+        {"name": "史先生", "aliases": [], "type": "人物", "description": "d2", "id": "k9"},
+    ]
+    merged, _ = _memory_merge(pool, "geo_strategy")
+    by_name = {m["name"]: m for m in merged}
+    assert "史先生" not in by_name, "别名条目应被主名吸收"
+    # 主名保留自身 ID（首个非空）；被吸收条目的 ID 不致主名 ID 为空
+    assert by_name["史密斯"]["id"] == "k1"
+
+
+def test_global_refine_reattaches_kuzu_id(monkeypatch):
+    """精修后按名称/别名回贴 Kuzu ID（P2 回归）。
+
+    LLM 精修输出无 id 字段：改名实体（旧名留在 aliases）须从预合并输入找回
+    ID；新造实体（输入中不存在）保持无 ID（无图谱节点，关系反哺正确跳过）。
+    """
+    from types import SimpleNamespace
+
+    from strategy_forge.core.llm_client import DeductionLLMClient
+    from strategy_forge.engine import entity_registry as er_mod
+
+    async def fake_chat_json(self, messages, system="", schema_name="", **kw):
+        # 精修 LLM 把 "史密斯" 改名为 "史密斯教授"（旧名保留在 aliases）+ 新造一个
+        return SimpleNamespace(content=json.dumps({"entities": [
+            {"name": "史密斯教授", "aliases": ["史密斯"], "type": "人物", "description": "d"},
+            {"name": "新造实体", "aliases": [], "type": "组织", "description": "d"},
+        ]}, ensure_ascii=False))
+
+    monkeypatch.setattr(DeductionLLMClient, "chat_json", fake_chat_json)
+    merged = [
+        {"name": "史密斯", "aliases": [], "type": "人物", "description": "d", "id": "k1"},
+    ]
+    out = asyncio.run(er_mod._layer1_global_refine(merged, [], "原文", None))
+    by_name = {e["name"]: e for e in out}
+    assert by_name["史密斯教授"].get("id") == "k1", "改名实体未经别名找回 ID"
+    assert not by_name["新造实体"].get("id"), "新造实体不应有 ID（无图谱节点）"

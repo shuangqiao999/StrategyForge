@@ -52,6 +52,7 @@ class DeductionEngine:
 
     def get_graph(self, session_id: str) -> DeductionGraphStore:
         with self._graph_lock:
+            self._evict_stale_graphs_locked(session_id)
             if self.graph is not None and self._graph_sid == session_id:
                 return self.graph
             # Check per-session cache
@@ -72,6 +73,32 @@ class DeductionEngine:
             self._graph_sid = session_id
             self._graph_cache[session_id] = self.graph
             return self.graph
+
+    def _evict_stale_graphs_locked(self, current_sid: str) -> None:
+        """淘汰 _graph_cache 中非运行中会话的图句柄（调用方持有 _graph_lock）。
+
+        P2 修复：已完成/失败/已删除会话的 Kuzu 句柄随历史会话数累积
+        （文件锁 + 内存），仅 _close_graph_locked 弹出一个条目。这里顺带
+        清理所有非运行中会话的缓存条目；当前请求的会话与 self.graph
+        （可能正被其他运行中编排器引用）不受影响。
+        """
+        try:
+            stale: list[str] = []
+            for sid in self._graph_cache:
+                if sid == current_sid:
+                    continue
+                row = self.session_store.get(sid)
+                if row is None or row.get("status") not in self._RUNNING_GRAPH_STATUSES:
+                    stale.append(sid)
+            for sid in stale:
+                g = self._graph_cache.pop(sid, None)
+                if g is not None and g is not self.graph:
+                    try:
+                        g.close()
+                    except Exception as _ce:
+                        logger.debug("[Engine] 淘汰图句柄关闭失败 %s: %s", sid, _ce)
+        except Exception as _e:
+            logger.debug("[Engine] 图缓存淘汰失败（忽略）: %s", _e)
 
     def close_graph(self) -> None:
         with self._graph_lock:
@@ -184,8 +211,9 @@ class DeductionEngine:
         if ev:
             ev.set()
 
-    def get_logs(self, session_id: str, limit: int = 0) -> list[dict[str, Any]]:
-        return self.session_store.get_logs(session_id, limit=limit)
+    def get_logs(self, session_id: str, limit: int = 0,
+                 after_id: int = 0) -> list[dict[str, Any]]:
+        return self.session_store.get_logs(session_id, limit=limit, after_id=after_id)
 
     def _ensure_event(self, session_id: str) -> asyncio.Event:
         if session_id not in self._stream_events:
@@ -245,8 +273,12 @@ class DeductionEngine:
             try:
                 self._materialize_book(session_id, session.book_id)
             except FileNotFoundError as e:
-                self.store.update(session_id, status=SessionStatus.FAILED.value,
-                                  error=str(e)[:500])
+                # P0 修复：旧版误写 self.store（本类只有 session_store）——
+                # 错误处理器自身抛 AttributeError，会话状态永不置 FAILED，
+                # 用户看到的是无意义的 AttributeError 而非"书籍图谱资产缺失"
+                self.session_store.update(session_id,
+                                          status=SessionStatus.FAILED.value,
+                                          error=str(e)[:500])
                 raise
 
         graph = self.get_graph(session_id)

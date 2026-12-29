@@ -134,7 +134,13 @@ class PipelineEngine:
             )
         parts = condition.split()
         if len(parts) < 3:
-            return True
+            # P1 修复：fail-closed——畸形条件（解析不了）旧版返回 True，
+            # 条件无法求值时模块照样执行，静默放大错误分支；宁可不执行
+            # 也不错误执行（内置规则包 90 条条件均只用受支持操作符，
+            # 不受影响；自定义规则包的畸形条件由此显式暴露而非静默放行）
+            logger.warning("[Pipeline] 条件格式无法解析，按 fail-closed 跳过: %r",
+                           condition)
+            return False
         key, op, val = parts[0], parts[1], parts[2]
         actual = ctx.metadata.get(key)
         if actual is None:
@@ -157,4 +163,8 @@ class PipelineEngine:
                 return actual > val
         except (TypeError, ValueError):
             return False
-        return True
+        # P1 修复：fail-closed——不支持的操作符（如 >=/<=/contains）旧版
+        # 落到此 return True，条件根本没求值模块就执行
+        logger.warning("[Pipeline] 条件操作符不支持（%r），按 fail-closed 跳过: %r",
+                       op, condition)
+        return False

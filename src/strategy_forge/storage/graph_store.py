@@ -5,8 +5,10 @@ Primary key required on all node tables.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -65,13 +67,21 @@ class GraphProvenance:
             if not self._dirty:
                 return
             data = {"entities": self._entities, "relations": self._relations}
+            # P1 修复：原子写（临时文件 + os.replace）——旧版直接 write_text
+            # 覆盖最终路径：写入中途崩溃/进程被杀留下半截 JSON，_load 按
+            # "读取失败按空处理"静默丢弃全部溯源数据。replace 同目录内
+            # 原子替换，读者要么看到旧版要么看到新版。
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
             try:
                 self._path.parent.mkdir(parents=True, exist_ok=True)
-                self._path.write_text(
+                tmp.write_text(
                     json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, self._path)
                 self._dirty = False
             except Exception as e:
                 logger.warning("[Provenance] 溯源文件写入失败: %s", e)
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
 
     # ── 写入（图谱构建期） ──
 
@@ -413,6 +423,34 @@ class DeductionGraphStore:
                 {"eid": event_id, "tid": target_id, "m": metric, "a": float(amount)},
             )
 
+    def clear_session_data(self) -> int:
+        """清空本会话图的全部节点（Entity/Event）与关系，返回清空前节点数。
+
+        阶段 2 重跑的幂等性保障：会话图库为会话私有（graphs/<sid>/kuzu），
+        重跑（失败重试 / 早期取消后恢复重跑）时旧版 MERGE 只增不删——未再
+        被抽取出的实体残留为僵尸节点（可被 Layer2 判 tier1 生成幽灵智能体），
+        旧事件/关系同样污染检索。首次构建为空操作。清空失败返回 -1。
+        """
+        self._check_conn()
+        with self._lock:
+            n = 0
+            try:
+                cnt = self._conn.execute(
+                    f"MATCH (e:{self.NODE_TABLE}) RETURN count(e)")
+                if cnt.has_next():
+                    n = int(cnt.get_next()[0])
+            except Exception:
+                n = 0
+            for table in (self.NODE_TABLE, getattr(self, "EVENT_TABLE", "")):
+                if not table:
+                    continue
+                try:
+                    self._conn.execute(f"MATCH (n:{table}) DETACH DELETE n")
+                except Exception as e:
+                    logger.warning("[GraphStore] 重跑清空 %s 表失败: %s", table, e)
+                    return -1
+            return n
+
     # ── Query helpers ──
 
     def query(self, cypher: str, params: dict | None = None) -> list[list[Any]]:
@@ -683,6 +721,16 @@ class DeductionGraphStore:
             logger.warning("[DeductionGraph] 溯源落盘失败: %s", e)
         with self._lock:
             self._closed = True
+            # P1 修复：显式关闭 Kuzu 连接/数据库——旧版只把引用置 None，
+            # 库文件锁要等 GC 终结器才释放：会话删除/缓存淘汰后目录
+            # 仍被锁住（Windows 上无法删除），且连接资源随会话数累积。
+            for _obj, _label in ((self._conn, "connection"), (self._db, "database")):
+                if _obj is None:
+                    continue
+                try:
+                    _obj.close()
+                except Exception as e:
+                    logger.warning("[DeductionGraph] 关闭 Kuzu %s 失败: %s", _label, e)
             self._conn = None
             self._db = None
         logger.info("[DeductionGraph] Kuzu database closed")

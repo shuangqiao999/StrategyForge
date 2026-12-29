@@ -4,6 +4,7 @@ Embedding calls use synchronous HTTP (requests); LLM entity discovery uses async
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
 import os
@@ -190,12 +191,15 @@ class DeductionPreprocessor:
         会话物化时从 meta.json 重建，供注册中心/报告器使用）。"""
         self._result = result
 
-    def attach_chunk_table(self, table_name: str) -> bool:
-        """挂载已存在的 chunk 表（书籍摄入产物 book_chunks_<bid>）做检索。
+    def attach_chunk_table(self, table_name: str, rebuild_result: bool = False) -> bool:
+        """挂载已存在的 chunk 表（书籍摄入产物 book_chunks_<bid> 或会话
+        自有表 deduction_chunks_<sid>）做检索。
 
         书籍会话不重跑 preprocess——chunk 向量/FTS 索引在摄入时已建好，
         所有引用该书的会话共享同一张表（只读）。挂载后 retrieve_for_entity
         等检索路径照常工作；事件表按需初始化（会话私有，写入不污染书籍资产）。
+        rebuild_result=True 时额外从表内容重建 PreprocessResult 骨架（非书籍
+        会话暂停/恢复用： chunks/坐标可读回，频次/别名数据无持久化只能置空）。
         表不存在/打开失败返回 False（调用方降级为无原文召回）。
         """
         if self._db is None:
@@ -239,9 +243,50 @@ class DeductionPreprocessor:
                 self._ensure_event_table(self._dim)
             except Exception as e:
                 logger.warning("[Preprocessor] 事件表初始化失败: %s", e)
-        logger.info("[Preprocessor] 已挂载书籍 chunk 表 %s (dim=%d, fts=%s)",
+        logger.info("[Preprocessor] 已挂载 chunk 表 %s (dim=%d, fts=%s)",
                     table_name, self._dim, self._fts_ready)
+        if rebuild_result:
+            try:
+                self.rebuild_result_from_table()
+            except Exception as e:
+                logger.warning("[Preprocessor] 从表重建预处理结果失败"
+                               "（原文召回可用，频次/别名数据缺失）: %s", e)
         return True
+
+    def rebuild_result_from_table(self) -> PreprocessResult:
+        """从已挂载的 chunk 表重建 PreprocessResult（非书籍会话暂停/恢复）。
+
+        chunks 与叙事时序坐标可从 LanceDB 读回；实体频次/别名/覆盖度是
+        纯内存数据（无持久化），重建后置空——注册中心/智能体工厂退化为
+        精确名匹配模式（好过不挂载：原文召回、事件记忆、干预指令全部可用）。
+        """
+        if self._table is None:
+            raise RuntimeError("未挂载 chunk 表")
+        from strategy_forge.core.chunker import ChunkResult
+        rows = self._table.to_arrow().to_pylist()
+        chunks: list[Any] = []
+        for r in rows:
+            content = str(r.get("content", "") or "")
+            ci = r.get("chunk_index")
+            chunks.append(ChunkResult(
+                index=int(ci) if ci is not None else len(chunks),
+                content=content,
+                token_estimate=max(1, len(content) // 2),
+                source_title=str(r.get("chapter_title", "") or ""),
+                source_pos=int(r.get("source_pos") or 0),
+                chapter_index=int(r.get("chapter_index"))
+                if r.get("chapter_index") is not None else -1,
+            ))
+        self._result = PreprocessResult(
+            session_id=self.session_id, chunks=chunks,
+            high_freq_entities={}, low_freq_entities={},
+            entity_aliases={}, total_chunks=len(chunks), total_entities=0,
+            entity_frequencies={}, entity_chunk_coverage={},
+            chapters=[],
+        )
+        logger.info("[Preprocessor] 从表重建预处理结果: %d chunks（频次/别名为空）",
+                    len(chunks))
+        return self._result
 
     def drop_table(self, name: str) -> None:
         """删除指定表（书籍摄入续传保护：写入中途崩溃的残留表重建前清掉）。"""
@@ -599,27 +644,35 @@ class DeductionPreprocessor:
                     len(chunks), len(chapters))
 
         # 2. Jieba POS entity extraction
-        all_entities = extract_named_entities(source, top_k=1000, min_freq=1)
-        high_freq: dict[str, set[str]] = {}
-        low_freq: dict[str, set[str]] = {}
-        entity_freq: dict[str, int] = {}
-        entity_chunk_cov: dict[str, int] = {}
-        for std_name, aliases in all_entities.items():
-            count = len(re.findall(re.escape(std_name), source))
-            for alias in aliases:
-                # P2-8: 双向排除子串重叠——alias ⊂ std_name 与 std_name ⊂ alias
-                # 都会与 std_name 的 findall 重复计数（如 std="美国"、
-                # alias="美国国防部"：后者的每次出现都已含"美国"）。
-                if alias != std_name and alias not in std_name and std_name not in alias:
-                    count += len(re.findall(re.escape(alias), source))
-            entity_freq[std_name] = count
-            entity_chunk_cov[std_name] = sum(
-                1 for ct in chunk_texts
-                if std_name in ct or any(a in ct for a in aliases))
-            if count >= 2:
-                high_freq[std_name] = aliases
-            else:
-                low_freq[std_name] = aliases
+        # P2 修复：jieba 分词 + 逐别名 findall 计数是 CPU 密集操作（长材料
+        # 数秒级），旧版直接在事件循环里跑会冻结全部在途请求（SSE 心跳、
+        # 状态轮询）。移入工作线程。
+        def _extract_and_count() -> tuple[dict, dict, dict, dict, dict]:
+            ents = extract_named_entities(source, top_k=1000, min_freq=1)
+            _hf: dict[str, set[str]] = {}
+            _lf: dict[str, set[str]] = {}
+            _freq: dict[str, int] = {}
+            _cov: dict[str, int] = {}
+            for std_name, aliases in ents.items():
+                count = len(re.findall(re.escape(std_name), source))
+                for alias in aliases:
+                    # P2-8: 双向排除子串重叠——alias ⊂ std_name 与 std_name ⊂ alias
+                    # 都会与 std_name 的 findall 重复计数（如 std="美国"、
+                    # alias="美国国防部"：后者的每次出现都已含"美国"）。
+                    if alias != std_name and alias not in std_name and std_name not in alias:
+                        count += len(re.findall(re.escape(alias), source))
+                _freq[std_name] = count
+                _cov[std_name] = sum(
+                    1 for ct in chunk_texts
+                    if std_name in ct or any(a in ct for a in aliases))
+                if count >= 2:
+                    _hf[std_name] = aliases
+                else:
+                    _lf[std_name] = aliases
+            return ents, _hf, _lf, _freq, _cov
+
+        all_entities, high_freq, low_freq, entity_freq, entity_chunk_cov = \
+            await asyncio.to_thread(_extract_and_count)
         logger.info("[Preprocessor] Entities (jieba): %d total, %d high-freq, %d low-freq",
                     len(all_entities), len(high_freq), len(low_freq))
 
@@ -639,6 +692,16 @@ class DeductionPreprocessor:
                 entity_frequencies=entity_freq, entity_chunk_coverage=entity_chunk_cov,
                 chapters=chapters_json)
             return self._result
+
+        # P0 修复：重跑幂等——旧版 _table.add() 是追加式：阶段 2 重跑
+        # （失败重试 / 早期取消后恢复重跑）时 chunk 向量翻倍、挤占 top_k×3
+        # 检索预算（去重后有效召回缩水），事件表残留还会把上一轮次的事件
+        # 记忆混入新一轮动态召回。会话表私有（deduction_*_<sid>）先清后建；
+        # 书籍共享表（book_chunks_<bid>）不在清理范围（book_ingest 自带
+        # 续传保护，先 drop_table 再 preprocess）。
+        self.drop_tables()
+        self._table = None
+        self._event_table = None
 
         self._ensure_table(dim)
         self._ensure_event_table(dim)

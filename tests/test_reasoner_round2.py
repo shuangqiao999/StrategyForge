@@ -239,6 +239,28 @@ def test_reason_llm_fail_marker_on_exception():
     assert "llm_fail" in result and "400" in result["llm_fail"]
 
 
+def test_reason_llm_fail_marker_on_unparseable_content():
+    """模型输出非空但提不出合法动作（截断 JSON/散文）→ observe 回退必须带
+    llm_fail 标记（P0 静默 observe 修复）。
+
+    旧版 _llm_fail 只在异常时置位：解析失败静默回退 observe 且 UI 零痕迹，
+    与「模型主动选择观察」无法区分（Strata 400 事故同构）。
+    """
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    def chat_fn(messages, system, temperature):
+        # 非空但无合法动作结构（截断的 JSON + 散文）
+        return "我认为局势很复杂，我们需要谨慎……{\"actions\": [{\"act"
+
+    r = StrategicReasoner(candidate_count=1, chat_fn=chat_fn)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(r.reason(agent, {"recent_events": "无"}, 1))
+    assert result["selected"]["action"] == "observe"
+    assert "llm_fail" in result and "候选解析失败" in result["llm_fail"], \
+        f"非空不可解析输出未标记 llm_fail: {result.get('llm_fail')}"
+
+
 def test_candidate_prompt_matches_object_schema():
     """决策提示词必须与对象包裹 schema 同步。
 

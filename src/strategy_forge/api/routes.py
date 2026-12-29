@@ -472,6 +472,8 @@ async def delete_session(session_id: str, request: Request):
     # Cleanup accumulator to free memory
     from strategy_forge.core.token_counter import accumulator
     accumulator.remove_session(session_id)
+    # P2 修复：同步清理干预预处理器缓存（持 LanceDB 连接，防无界累积）
+    _pp_cache(request.app).pop(session_id, None)
     return {"deleted": session_id}
 
 
@@ -493,10 +495,22 @@ async def force_delete_session(session_id: str, request: Request):
     engine.delete_session(session_id, force=True)
     from strategy_forge.core.token_counter import accumulator
     accumulator.remove_session(session_id)
+    # P2 修复：同步清理干预预处理器缓存（同普通删除端点）
+    _pp_cache(request.app).pop(session_id, None)
     return {"deleted": session_id}
 
 
 # ── Pipeline control ──
+
+def _pp_cache(app):
+    """会话干预预处理器缓存（sid → DeductionPreprocessor）。
+
+    P2 修复：集中 dict 管理（替代旧版 app.state 上的 _pp_{sid} 动态属性，
+    后者无法枚举、会话删除时无法清理）——删除端点同步 pop。"""
+    if not hasattr(app.state, "pp_cache"):
+        app.state.pp_cache = {}
+    return app.state.pp_cache
+
 
 def _ded_state(app):
     """主推演任务的取消事件与任务句柄注册表（sid → Event / Task）。
@@ -896,37 +910,50 @@ async def intervene_session(session_id: str, req: InterventionRequest, request: 
     session = engine.get_session(session_id)
     if session is None:
         raise HTTPException(404, "Session not found")
+    # P1 修复：空内容/负轮次校验——旧版 content 默认 ""，空干预照样注入
+    # （priority=1.0 的空事件污染动态召回与报告引用）
+    content = (req.content or "").strip()
+    if not content:
+        raise HTTPException(400, "干预内容不能为空")
+    if req.round_number is not None and req.round_number < 0:
+        raise HTTPException(400, "round_number 不能为负")
     # 修复（第二轮审计 P2-19）：scope 字段旧版被完全忽略——一律按 during
     # 注入事件，scope:"pre" 的调用方得到语义错误的注入。pre = 推演前
     # 目标（写入 pre_goals，供不可变目标注入与优化器胜利条件回退消费）。
     if (req.scope or "during").strip().lower() == "pre":
         # 问句目标归一化（与 pre-goal 端点一致）：问句不可收敛裁决
         from strategy_forge.core.goal_utils import normalize_pre_goal
-        content = normalize_pre_goal(req.content)
+        goal = normalize_pre_goal(content)
 
         def _mutate(cfg: dict) -> dict:
             goals = list(cfg.get("pre_goals", []) or [])
-            goals.append(content)
+            goals.append(goal)
             cfg["pre_goals"] = goals
             return cfg
         engine.session_store.mutate_config(session_id, _mutate)
-        engine.log(session_id, "intervene", f"用户推演前目标: {content}")
+        engine.log(session_id, "intervene", f"用户推演前目标: {goal}")
         return {"session_id": session_id, "injected": "pre_goal", "scope": "pre"}
     round_num = req.round_number or (session.current_round + 1)
     try:
         from strategy_forge.engine.preprocessor import DeductionPreprocessor
-        preprocessor = getattr(request.app.state, f"_pp_{session_id}", None)
+        # P2 修复：缓存有界化——旧版 setattr(app.state, f"_pp_{sid}", pp)
+        # 每会话挂一个属性且会话删除从不清理：预处理器（持 LanceDB 连接）
+        # 随历史会话数无界累积。改为集中 dict + 删除端点同步清理。
+        cache = _pp_cache(request.app)
+        preprocessor = cache.get(session_id)
         if preprocessor is None:
             preprocessor = DeductionPreprocessor(
                 engine._data_dir.parent.parent, session_id)
-            setattr(request.app.state, f"_pp_{session_id}", preprocessor)
+            cache[session_id] = preprocessor
         preprocessor.add_event_memory(
-            content=req.content, agent_id="system_user",
+            content=content, agent_id="system_user",
             round_number=round_num,
             event_type="user_intervention", priority=1.0,
         )
-        engine.log(session_id, "intervene", f"用户干预: {req.content}")
+        engine.log(session_id, "intervene", f"用户干预: {content}")
         return {"session_id": session_id, "injected": True, "round_number": round_num}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(500, f"干预注入失败: {e}") from e
 
@@ -1188,12 +1215,14 @@ async def stream_deduction(session_id: str, request: Request):
 
         # Push existing logs on connect so the frontend can catch up
         # （Last-Event-ID 续传：跳过已推送过的日志，仅补增量）
-        existing = engine.get_logs(session_id, limit=0)
+        # P2 修复：after_id 增量拉取——旧版全量拉取后客户端过滤。
+        # last_log_id 须以 resume_id 打底：否则 SQL 过滤后轮询阶段
+        # 会把 resume_id 之前的旧行重新拉取重发。
+        last_log_id = max(last_log_id, resume_id)
+        existing = engine.get_logs(session_id, limit=0, after_id=resume_id)
         for log_entry in existing:
             lid = log_entry.get("id", 0)
             last_log_id = max(last_log_id, lid)
-            if lid <= resume_id:
-                continue
             yield f"id: {lid}\ndata: {json.dumps(log_entry, ensure_ascii=False)}\n\n"
             await asyncio.sleep(0)  # 防止大批量推送时浏览器缓冲区溢出
 
@@ -1218,8 +1247,9 @@ async def stream_deduction(session_id: str, request: Request):
                 return
 
             # ── push new log entries ──
-            logs = engine.get_logs(session_id, limit=0)
-            new_logs = [entry for entry in logs if entry.get("id", 0) > last_log_id]
+            # P2 修复：after_id 增量拉取——旧版每 5s 全量拉取再客户端过滤，
+            # 长会话×多 SSE 客户端时 DB 读取/序列化开销线性放大
+            new_logs = engine.get_logs(session_id, limit=0, after_id=last_log_id)
             for log_entry in new_logs:
                 lid = log_entry.get("id", 0)
                 last_log_id = max(last_log_id, lid)

@@ -99,6 +99,18 @@ async def build_graph(
     from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
     from strategy_forge.core.providers import registry as _reg
 
+    # P0 修复：重跑幂等——阶段 2 重跑（失败重试 / 早期取消后恢复重跑）时
+    # 会话图库仍含上一次的实体/关系/事件，MERGE 只增不删：未再被抽取出的
+    # 实体残留为僵尸节点（可被 Layer2 判 tier1 生成幽灵智能体）。会话图库
+    # 为会话私有（graphs/<sid>/kuzu，书籍模式不走本函数），构建前整体清空；
+    # 首次构建为空操作。
+    try:
+        _stale = graph.clear_session_data()
+        if _stale > 0:
+            log_fn("graph", f"检测到重跑：已清空上次图谱残留节点 {_stale} 个")
+    except Exception as _ce:
+        logger.warning("[GraphBuilder] 清空图谱残留数据失败（可能残留僵尸实体）: %s", _ce)
+
     client = LLMClient()
 
     entity_type_names, relation_type_names = ontology_type_lists(ontology)
