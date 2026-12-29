@@ -3290,6 +3290,10 @@ class SimulationEngine:
                 )
 
         # 构造行动 + 内存事件历史
+        # 阶段 2 过程耦合：每个行动的叙事（content，结果未知时写下）与本轮
+        # 规则引擎真实结算（deltas）在构建时刻即做一致性核对，结果写入
+        # metadata["outcome"]——报告逐事件标注、质量评估逐行动打分都消费它。
+        from strategy_forge.core.deduction_eval import mark_action_outcome
         for dec in decisions:
             actor = dec["actor_id"]
             agent = next((a for a in self.agents if a.entity_id == actor), None)
@@ -3311,6 +3315,7 @@ class SimulationEngine:
                 "intensity": dec.get("intensity", dec.get("budget", 0.5)),
                 "deltas": d_applied,
                 "metrics": dict(states[actor].metrics) if actor in states else {},
+                "outcome": mark_action_outcome(content, d_applied),
             }
             if alloc:
                 meta["budget"] = dec.get("budget", dec.get("intensity", 0.5))

@@ -7,7 +7,10 @@ ODE / 导演反馈）都是凭信仰添加的。本模块给出确定性质量�
 
 五维度（加权，缺失自动重归一）：
   1. 叙事-裁决一致性 (0.30) —— 报告叙事与客观裁决是否吻合（"两张皮"核心病灶）
-  2. 行动-指标耦合   (0.25) —— 叙事的强结果断言是否有真实指标变化背书
+  2. 行动-指标耦合   (0.25) —— 叙事的强结果断言是否有真实指标变化背书；
+     阶段 2 起优先消费行动构建时的逐行动一致性标记（metadata["outcome"]，
+     mark_action_outcome 单一事实源），按过度声称率精确打分；旧数据退回
+     聚合口径（强断言总数 vs 决定性变化总数）
   3. 结果合理性      (0.20) —— 胜利条件可达性 + 淘汰率健康度
   4. 目标-模式匹配   (0.15) —— 描述性问题是否被强套胜负框架
   5. 机制效率        (0.10) —— 行动量是否产出决定性变化（空转检测）
@@ -77,21 +80,65 @@ def _history(st: Any) -> list:
     return getattr(st, "history", None) or []
 
 
+# ── 行动级结果一致性标记（量化路径行动构建时调用，单一事实源）──
+
+def mark_action_outcome(content: str, deltas: dict | None) -> dict:
+    """对单个行动做叙事-结果一致性标记。
+
+    content 是决策 LLM 在行动时写下的叙事（结果未知时写的），deltas 是本轮
+    规则引擎结算的真实增量。判定：
+      consistent — 有强结果断言且有决定性指标变化背书
+      overclaim  — 有强结果断言但本轮无任何决定性指标变化（叙事跑在机制前）
+      neutral    — 无强结果断言（不可评，不代表一致）
+
+    下划线前缀键为内部交互标记（_intel_exposed 等），非真实指标，不计入。
+    """
+    text = str(content or "")
+    claim = any(kw in text for kw in _STRONG_OUTCOME_KW)
+    decisive = False
+    for k, v in (deltas or {}).items():
+        if str(k).startswith("_"):
+            continue
+        try:
+            if abs(float(v)) >= _DECISIVE_DELTA:
+                decisive = True
+                break
+        except (TypeError, ValueError):
+            continue
+    if not claim:
+        verdict = "neutral"
+    elif decisive:
+        verdict = "consistent"
+    else:
+        verdict = "overclaim"
+    return {"strong_claim": claim, "decisive": decisive, "verdict": verdict}
+
+
 # ── 行动统计（实时评估与 payload 落盘共用，支撑历史回测）──
 
 def compute_action_stats(rounds: list, states: dict) -> dict:
-    """行动-叙事统计：总动作数 / 强结果断言数 / 决定性指标变化数。
+    """行动-叙事统计：总动作数 / 强结果断言数 / 决定性指标变化数 /
+    已标记行动数 / 过度声称行动数。
 
     随报告 payload 落盘（action_stats 键），使历史会话也能重评 D2/D5。
+    marked/overclaims 来自行动构建时写入的 metadata["outcome"]（阶段 2
+    过程耦合）；旧数据无此键时 marked=0，D2 退回聚合口径。
     """
     total = 0
     claims = 0
+    marked = 0
+    overclaims = 0
     for r in rounds or []:
         for a in _round_actions(r):
             total += 1
             content = str(_act_field(a, "content", "") or "")
             if any(kw in content for kw in _STRONG_OUTCOME_KW):
                 claims += 1
+            meta = _act_field(a, "metadata", None)
+            if isinstance(meta, dict) and isinstance(meta.get("outcome"), dict):
+                marked += 1
+                if meta["outcome"].get("verdict") == "overclaim":
+                    overclaims += 1
     decisive = 0
     for st in (states or {}).values():
         for h in _history(st):
@@ -100,7 +147,8 @@ def compute_action_stats(rounds: list, states: dict) -> dict:
                     decisive += 1
             except (TypeError, ValueError, AttributeError):
                 continue
-    return {"total": total, "strong_claims": claims, "decisive_changes": decisive}
+    return {"total": total, "strong_claims": claims, "decisive_changes": decisive,
+            "marked": marked, "overclaims": overclaims}
 
 
 # ── 维度 1：叙事-裁决一致性 ──
@@ -135,10 +183,23 @@ def _dim_narrative_verdict(report_text: str, verdict: dict | None) -> dict | Non
 def _dim_action_metric(stats: dict) -> dict | None:
     """叙事的强结果断言是否有真实指标变化背书。断言多而变化少 = 叙事跑在机制前。
 
-    无任何行动（total==0）时返回 None——没有行动就无从评估耦合度。
+    优先口径（阶段 2 过程耦合）：行动构建时已做逐行动一致性标记
+    （metadata["outcome"]），直接按过度声称率打分——精确到行动。
+    无标记（旧 payload / 叙事路径）退回聚合口径：强断言总数 vs 决定性
+    变化总数。无任何行动（total==0）时返回 None——没有行动就无从评估。
     """
     if int(stats.get("total", 0)) == 0:
         return None
+    marked = int(stats.get("marked", 0))
+    if marked > 0:
+        oc = int(stats.get("overclaims", 0))
+        rate = oc / marked
+        # 无过度声称 → 90；全部过度声称 → 35（线性）
+        score = 90.0 - 55.0 * rate
+        flags: list[str] = []
+        if oc > 0:
+            flags.append(f"{oc}/{marked} 个行动叙事过度声称（强结果断言但无决定性指标变化）")
+        return {"score": round(score, 1), "flags": flags}
     c = int(stats.get("strong_claims", 0))
     m = int(stats.get("decisive_changes", 0))
     if c == 0:

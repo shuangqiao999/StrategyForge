@@ -245,6 +245,22 @@ def _settlement_suffix(deltas: Any) -> str:
     return f"（{'，'.join(parts)}）" if parts else ""
 
 
+def _outcome_marker(action: Any) -> str:
+    """行动级过度声称标注（消费 metadata["outcome"]，simulator 行动构建时写入）。
+
+    强结果断言但本轮无决定性指标变化的事件，行尾追加警示——报告 LLM
+    （硬性规则9 语境）与人类读者都能看到哪些事件的叙事跑在了机制前面，
+    不得把这类事件转写成既成事实。无标记/非过度声称返回空串。
+    """
+    meta = getattr(action, "metadata", None)
+    if not isinstance(meta, dict):
+        return ""
+    outcome = meta.get("outcome")
+    if isinstance(outcome, dict) and outcome.get("verdict") == "overclaim":
+        return "（⚠叙事过度声称：本轮无决定性指标变化）"
+    return ""
+
+
 def _causal_dir_label(amt: float, metric: str, negative_metrics: set[str] | None) -> str:
     """因果方向标签（含量级）。
 
@@ -687,7 +703,8 @@ async def generate_report(
             _deltas = _meta.get("deltas") if isinstance(_meta, dict) else None
             key_events.append(
                 f"[轮{rnd.round_number}] {_agent_name(action.agent_id)}: "
-                f"{action.action_type} — {brief}{_settlement_suffix(_deltas)}")
+                f"{action.action_type} — {brief}{_settlement_suffix(_deltas)}"
+                f"{_outcome_marker(action)}")
             agent_trajectories.setdefault(action.agent_id, []).append(action.content[:60])
             if hasattr(action, "metadata") and isinstance(action.metadata, dict):
                 for m, v in action.metadata.get("deltas", {}).items():

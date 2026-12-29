@@ -11,6 +11,8 @@
 5. 机制效率：行动空转
 6. 维度缺失重归一（叙事模式无 verdict、旧 payload 缺 action_stats）
 7. score_from_payload 历史回测路径 + 等级分档
+8. 阶段 2 过程耦合：mark_action_outcome 逐行动一致性标记 + D2 优先
+   口径/聚合回退 + reporter 事件标注 + 量化轮端到端写入验证
 """
 import os
 import sys
@@ -26,9 +28,11 @@ from strategy_forge.core.deduction_eval import (
     _grade,
     compute_action_stats,
     evaluate_deduction,
+    mark_action_outcome,
     score_from_payload,
 )
 from strategy_forge.engine.models import EntityState, SimulationAction, SimulationRound
+from strategy_forge.engine.reporter import _outcome_marker
 
 
 def _state(name, metrics, history=None):
@@ -214,3 +218,138 @@ def test_score_from_payload_legacy():
     names = {d["name"] for d in q["dimensions"]}
     assert "行动-指标耦合" not in names and "机制效率" not in names
     assert "叙事-裁决一致性" in names and "结果合理性" in names
+
+
+# ── 阶段 2：行动级叙事-结果一致性标记 ──
+
+def test_mark_action_outcome_verdicts():
+    """mark_action_outcome 三种判定 + 内部键过滤。"""
+    # 强断言 + 决定性变化 → consistent
+    m = mark_action_outcome("封锁行动完成，海峡已被掌控", {"strength": -12.0})
+    assert m == {"strong_claim": True, "decisive": True, "verdict": "consistent"}
+    # 强断言 + 无决定性变化 → overclaim
+    m = mark_action_outcome("宣布重大胜利", {"strength": -2.0})
+    assert m["verdict"] == "overclaim"
+    # 强断言 + 空增量 → overclaim
+    m = mark_action_outcome("吞并计划达成", {})
+    assert m["verdict"] == "overclaim"
+    # 无强断言 → neutral（即使有决定性变化）
+    m = mark_action_outcome("继续观察局势", {"strength": -12.0})
+    assert m == {"strong_claim": False, "decisive": True, "verdict": "neutral"}
+    # 内部标记键（下划线前缀）不算决定性变化
+    m = mark_action_outcome("达成封锁", {"_intel_exposed": 99.0, "strength": 1.0})
+    assert m["verdict"] == "overclaim"
+    # 非数值增量容错
+    m = mark_action_outcome("完成部署", {"strength": "bad", "unity": 9.0})
+    assert m["verdict"] == "consistent"
+
+
+def test_stats_counts_marked_overclaims():
+    """compute_action_stats 统计已标记行动数与过度声称数。"""
+    def _act(content, outcome):
+        return SimulationAction(agent_id="a", action_type="decision",
+                                content=content, metadata={"outcome": outcome})
+    actions = [
+        _act("封锁完成", {"strong_claim": True, "decisive": False, "verdict": "overclaim"}),
+        _act("继续观察", {"strong_claim": False, "decisive": False, "verdict": "neutral"}),
+        SimulationAction(agent_id="a", action_type="observe", content="观察"),  # 无标记
+    ]
+    rounds = [SimulationRound(round_number=1, actions=actions)]
+    stats = compute_action_stats(rounds, {})
+    assert stats["total"] == 3
+    assert stats["marked"] == 2
+    assert stats["overclaims"] == 1
+
+
+def test_d2_prefers_per_action_rate():
+    """有逐行动标记时 D2 按过度声称率打分（90 → 35 线性）。"""
+    def _act(content, verdict):
+        return SimulationAction(agent_id="a", action_type="decision", content=content,
+                                metadata={"outcome": {"strong_claim": verdict != "neutral",
+                                                      "decisive": verdict == "consistent",
+                                                      "verdict": verdict}})
+    actions = [_act("封锁完成", "overclaim"), _act("掌控局势", "overclaim"),
+               _act("观察", "neutral"), _act("观察2", "neutral")]
+    rounds = [SimulationRound(round_number=1, actions=actions)]
+    q = evaluate_deduction(rounds, {}, verdict=None)
+    d2 = _dim(q, "行动-指标耦合")
+    # 2/4 过度声称 → rate 0.5 → 90 - 27.5 = 62.5
+    assert d2["score"] == 62.5
+    assert any("过度声称" in f for f in d2["flags"])
+
+
+def test_d2_legacy_aggregate_fallback():
+    """无标记行动（旧路径）→ D2 退回聚合口径，行为与阶段 1 一致。"""
+    actions = [SimulationAction(agent_id="a", action_type="decision",
+                                content="封锁霍尔木兹海峡完成")]
+    rounds = [SimulationRound(round_number=1, actions=actions)]
+    states = {"a": _state("a", {"strength": 50}, history=[])}
+    stats = compute_action_stats(rounds, states)
+    assert stats["marked"] == 0 and stats["overclaims"] == 0
+    q = evaluate_deduction(rounds, states, verdict=None)
+    d2 = _dim(q, "行动-指标耦合")
+    assert d2["score"] <= 40  # 聚合口径：1 断言 0 变化 → 35
+    assert any("跑在机制前" in f for f in d2["flags"])
+
+
+def test_outcome_marker_helper():
+    """reporter._outcome_marker 仅对 overclaim 行动输出警示。"""
+    oc = SimulationAction(agent_id="a", action_type="decision", content="x",
+                          metadata={"outcome": {"verdict": "overclaim"}})
+    ok = SimulationAction(agent_id="a", action_type="decision", content="x",
+                          metadata={"outcome": {"verdict": "consistent"}})
+    plain = SimulationAction(agent_id="a", action_type="decision", content="x")
+    assert "过度声称" in _outcome_marker(oc)
+    assert _outcome_marker(ok) == ""
+    assert _outcome_marker(plain) == ""
+
+
+# ── 阶段 2 集成：量化轮行动构建写入 outcome 标记 ──
+
+def test_quantized_round_writes_outcome_marker(monkeypatch):
+    """量化轮端到端冒烟（fake LLM + 真实规则引擎）：每个行动的
+    metadata["outcome"] 在构建时刻即携带叙事-结果一致性判定。"""
+    import asyncio
+
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.rule_engine import RuleEngine
+    from strategy_forge.engine.simulator import SimulationEngine
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    agents = [
+        DeductionAgentProfile(entity_id="a1", name="甲方", persona="p1", goals=["测试"]),
+        DeductionAgentProfile(entity_id="a2", name="乙方", persona="p2", goals=["测试"]),
+    ]
+    eng = SimulationEngine(agents=agents, graph=None, total_rounds=2,
+                           log_fn=lambda p, m: None, seed=42)
+    re_eng = RuleEngine.from_domain("military")
+    eng._quantified = True
+    eng._rule_engine = re_eng
+    eng._states = {"a1": re_eng.init_state("a1", "甲方"),
+                   "a2": re_eng.init_state("a2", "乙方")}
+    eng._persist_events = False
+    eng._enable_narrate = False
+
+    # fake LLM 决策：甲方作出强结果断言（"击溃"），乙方纯观察
+    async def _fake_rq(self, agent, state, rule_engine, **kw):
+        if agent.entity_id == "a1":
+            return {"action_type": "attack", "target": "乙方", "intensity": 0.8,
+                    "rationale": "发动决定性打击，击溃敌方防线"}
+        return {"action_type": "observe", "target": "", "intensity": 0.2,
+                "rationale": "观察局势变化"}
+
+    monkeypatch.setattr(StrategicReasoner, "reason_quantified", _fake_rq)
+    rnd = asyncio.run(eng.run_round(1))
+
+    assert len(rnd.actions) == 2
+    by_agent = {a.agent_id: a for a in rnd.actions}
+    out_a1 = by_agent["a1"].metadata.get("outcome")
+    out_a2 = by_agent["a2"].metadata.get("outcome")
+    # 甲方：强结果断言被识别（verdict 取决于自身增量，但 strong_claim 必为 True）
+    assert isinstance(out_a1, dict) and out_a1["strong_claim"] is True
+    assert out_a1["verdict"] in ("overclaim", "consistent")
+    # 乙方：无强断言 → neutral
+    assert isinstance(out_a2, dict) and out_a2["verdict"] == "neutral"
+    # 标记可 JSON 序列化（暂停快照/报告落盘硬契约）
+    import json
+    json.dumps([a.metadata for a in rnd.actions], ensure_ascii=False)
