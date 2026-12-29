@@ -37,7 +37,9 @@ hiddenimports += [
     'numba.core',
     'numba.core.types',
     'numba.core.typing',
-    'numba.targets',
+    # 注：numba>=0.62 已移除 numba.targets 兼容别名，显式列出会报
+    # "Hidden import not found"（exit 1）；collect_submodules('numba')
+    # 已覆盖全部实际模块。
     'llvmlite',
     'llvmlite.binding',
 ]
@@ -81,6 +83,12 @@ a = Analysis(
         'tkinter',
         'matplotlib',
         'pandas',
+        # lancedb 已被 sqlite-vec 替换（hiddenimports 亦已移除）；pyarrow
+        # 仅被 kuzu.query_result 的 TYPE_CHECKING 类型注解静态引用（运行期
+        # 永不执行，xref 证实无其他运行期入口），静态分析仍拖入 ~77MB——
+        # 显式排除。
+        'lancedb',
+        'pyarrow',
         'numpy.testing',
         'scipy.optimize',
         'scipy.optimize._highspy',
