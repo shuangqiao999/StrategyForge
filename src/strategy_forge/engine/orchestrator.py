@@ -55,6 +55,31 @@ def _norm_seed_name(name: str) -> str:
     return _SEED_NAME_STRIP_RE.sub('', str(name or '').lower())
 
 
+# ── 描述性/预测型目标判定 ──
+# 此类目标问的是"局势会怎样"而非"谁胜出"：收敛判据与导演反馈不应强求
+# "决定性摊牌/胜负裁决"。实测「6个月后的世界局势」在竞争性判据下 9 次
+# 收敛检查全未收敛，导演反馈反复催促摊牌事件，与描述性问题错位。
+_DESCRIPTIVE_MARKERS = ("局势", "形势", "趋势", "走向", "展望", "前景",
+                        "影响", "演变", "格局", "态势", "发展脉络")
+_COMPETITIVE_MARKERS = ("谁", "哪方", "哪个国家", "胜出", "胜负", "赢家",
+                        "战胜", "击败", "淘汰", "达成目标", "胜利")
+
+
+def _is_descriptive_goal(goals: list[str] | None) -> bool:
+    """目标是否描述性/预测型（问局势走向而非胜负归属）。
+
+    保守判定：含竞争性标记（谁/胜出/淘汰…）一律视为竞争型；仅当命中
+    描述性标记（局势/趋势/走向…）且无竞争标记时才放宽收敛判据。
+    空目标返回 False（无目标时本就不做收敛检查）。
+    """
+    text = "；".join(goals or [])
+    if not text:
+        return False
+    if any(m in text for m in _COMPETITIVE_MARKERS):
+        return False
+    return any(m in text for m in _DESCRIPTIVE_MARKERS)
+
+
 def _rounds_to_json(rounds: list[SimulationRound]) -> list[dict[str, Any]]:
     """SimulationRound 列表 → JSON 安全结构（暂停快照持久化用）。
 
@@ -1261,16 +1286,26 @@ class DeductionOrchestrator:
                 if verdict:
                     self._log("simulation", f"目标收敛检查(第{rnd}轮): 尚未收敛 — {verdict}")
                     # 导演反馈闭环：把"缺失的决定性事件"注入后续轮次，
-                    # 推动局势向可判定演进（只提示缺什么，不指定谁该赢）
+                    # 推动局势向可判定演进（只提示缺什么，不指定谁该赢）。
+                    # 描述性目标不强求"摊牌"——改为催促产出可支撑判断的
+                    # 实质性事件（竞争性判据对预测型问题错位，实测 9 次
+                    # 收敛检查全未收敛且反馈反复催促摊牌）。
                     pp = getattr(self, "_preprocessor", None)
                     if pp is not None:
                         try:
                             goals_text = "；".join(pre_goals)
-                            pp.add_event_memory(
-                                content=(f"【导演提示·第{rnd}轮】核心问题（{goals_text}）尚无法判定，"
+                            if _is_descriptive_goal(pre_goals):
+                                _hint = (f"【导演提示·第{rnd}轮】核心问题（{goals_text}）尚无法明确判定，"
+                                         f"当前缺失的判断依据：{verdict}。后续行动应产生足以支撑对该问题"
+                                         f"作出明确判断的实质性事件——立场与方式由你根据自身利益决定，"
+                                         f"不要原地观望或重复既有行为。")
+                            else:
+                                _hint = (f"【导演提示·第{rnd}轮】核心问题（{goals_text}）尚无法判定，"
                                          f"缺失的决定性进展：{verdict}。后续行动应实质性推动此类摊牌"
                                          f"事件发生——立场与方式由你根据自身利益决定，不要原地观望"
-                                         f"或重复既有行为。"),
+                                         f"或重复既有行为。")
+                            pp.add_event_memory(
+                                content=_hint,
                                 agent_id="director", round_number=rnd,
                                 event_type="user_intervention", priority=0.95,
                             )
@@ -1318,12 +1353,29 @@ class DeductionOrchestrator:
             return False, ""
 
         goals_text = "；".join(getattr(self, "_pre_goals", []))
+        # 描述性/预测型目标放宽判据：足以明确回答核心问题即收敛，不强求
+        # "决定性力量对比变化/对手淘汰屈服"（竞争性判据对预测型问题错位）
+        if _is_descriptive_goal(getattr(self, "_pre_goals", [])):
+            criterion = (
+                "这是描述性/预测型推演：只要事件序列已足以对核心问题给出明确、可辩护的判断"
+                "（如明确的趋势走向、格局结论、关键各方的立场定局），即判定为已收敛；"
+                "不要求出现胜负裁决、某方被淘汰或压倒性军事胜利。\n"
+                "局势仍混沌、各方立场未明、缺乏支撑判断的关键事件时判定为未收敛。"
+            )
+            example = ('已收敛：{"resolved": true, "verdict": "中东局势已明确走向阵营对抗：A国与B国'
+                       '公开决裂并军事对峙，C国选边站队。关键依据：[事件5]的断交+[事件12]的军援"}\n')
+        else:
+            criterion = (
+                "只有当事件序列显示出决定性的力量对比变化（如某方掌握了压倒性筹码、对手被淘汰或屈服）"
+                "时才判定为已收敛；局势仍胶着、各方仅在试探或表态时判定为未收敛。"
+            )
+            example = ('已收敛：{"resolved": true, "verdict": "A公司通过价格战+收购完成市场垄断，'
+                       '竞争对手C已退出。关键依据：[事件5]的降价+[事件12]的收购"}\n')
         prompt = (
             "你是推演裁判。基于近期事件，判断推演核心问题是否已经可以给出明确、可辩护的答案。\n"
-            "只有当事件序列显示出决定性的力量对比变化（如某方掌握了压倒性筹码、对手被淘汰或屈服）时才判定为已收敛；"
-            "局势仍胶着、各方仅在试探或表态时判定为未收敛。\n\n"
+            + criterion + "\n\n"
             "## 示例\n"
-            '已收敛：{"resolved": true, "verdict": "A公司通过价格战+收购完成市场垄断，竞争对手C已退出。关键依据：[事件5]的降价+[事件12]的收购"}\n'
+            + example +
             '未收敛：{"resolved": false, "verdict": "各方仍在试探性外交，尚未出现决定性军事行动或实质性联盟破裂"}\n\n'
             f"## 核心问题\n{goals_text}\n\n"
             "## 近期事件\n" + "\n".join(events[-40:]) + "\n\n"

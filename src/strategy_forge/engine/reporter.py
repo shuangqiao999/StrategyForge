@@ -210,6 +210,10 @@ _FORMAT_HINT = (
 # 客观裁决一致性后置校验用：胜出断言关键词 + 否定前缀（命中否定则不算断言）
 _WIN_CLAIM_KW = ("胜出", "获胜", "胜利", "达成目标")
 _WIN_NEG_PREFIX = ("未能", "没有", "无从", "难以", "不得", "绝不", "未", "没")
+# 胜利关键词后接这些词 = 引用判据本身而非胜出断言（"无实体满足全部胜利
+# 条件"与裁决一致，旧版却误报并追加"叙事与裁决不一致"标注——否定前缀
+# 仅回看 4 字，覆盖不到句首的"无实体"）
+_WIN_CRITERIA_REF = ("条件", "指标", "阈值", "判据", "标准")
 
 
 def _metric_cn(metric: str) -> str:
@@ -276,11 +280,17 @@ def _claims_victory(text: str) -> bool:
     """扫描文本是否出现"胜出断言"（客观裁决矛盾后置校验用）。
 
     保守处理：否定前缀（未能/没有/未…）命中的不算断言，避免"未能达成目标"误报。
+    胜利关键词后接判据词（条件/指标/阈值…）视为引用判据而非断言——
+    "无实体满足全部胜利条件"与裁决一致，不得误报（否定前缀仅回看 4 字，
+    覆盖不到句首"无实体"这类远距离否定）。
     """
     if not text:
         return False
     for kw in _WIN_CLAIM_KW:
         for m in re.finditer(re.escape(kw), text):
+            after = text[m.end():m.end() + 2]
+            if any(after.startswith(s) for s in _WIN_CRITERIA_REF):
+                continue  # 引用判据本身（"胜利条件/指标/阈值"），非胜出断言
             pre = text[max(0, m.start() - 4):m.start()]
             if not any(neg in pre for neg in _WIN_NEG_PREFIX):
                 return True
@@ -434,8 +444,10 @@ def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[
     # "自定义判定逻辑"（weighted_score 显式列出）。
     logic_desc = {"all": "全部满足", "any": "任一满足",
                   "weighted_score": "加权得分≥0.5"}.get(logic, f"自定义判定逻辑（{logic}）")
-    summary_parts = [f"客观裁决（胜利条件：{thr_desc}，{logic_desc}）：",
-                     f"达标方：{'、'.join(winners)}" if winners else "无实体达标"]
+    # 修复：旧版 header 以"："结尾又与正文用"；"join → "）：；无实体达标"悬空
+    # 分号。现 header 单独前置，正文分号连接。
+    header = f"客观裁决（胜利条件：{thr_desc}，{logic_desc}）："
+    summary_parts = [f"达标方：{'、'.join(winners)}" if winners else "无实体达标"]
     if eliminated:
         summary_parts.append(f"已淘汰方：{'、'.join(eliminated)}")
     if not_met:
@@ -459,7 +471,7 @@ def compute_objective_verdict(rule_engine: Any, states: dict[str, Any]) -> dict[
         "not_met": not_met,
         "entities": entities,
         "score_note": score_note,
-        "summary": "；".join(summary_parts),
+        "summary": header + "；".join(summary_parts),
     }
 
 

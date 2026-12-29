@@ -292,6 +292,15 @@ _REL_FOE_KW = ("敌", "对立", "对抗", "对手", "竞争", "冲突", "背叛"
 # 元指令模式：LLM 偶尔把 prompt 中的约束（"禁止/不应/不得…"）当作准则回吐，需在写入前丢弃。
 # （顶部已 import re，此处不再重复导入——原 mid-file `import re as _re` 触发 E402）
 _META_INSTRUCTION_RE = re.compile(r'^(禁止|不应|不得|必须|应该|不要|请勿|严禁|不得)')
+# 准则截断护栏：模型输出被截断时剥除的悬挂尾部标点（"补给优先，"→"补给优先"）。
+# 半截准则若原样进入人格 prompt 会被每轮消费（实测"[人格演化] 以色列 新增准则:
+# 补给优先，"——逗号结尾即模型截断信号）。尾部标点不承载准则语义，剥除安全。
+_RULE_DANGLING_TAIL = "，、；：,.;:。！？!?  "
+
+
+def _sanitize_rule_text(text: str) -> str:
+    """剥除截断模型输出的悬挂尾部标点；剥除后不足 2 字由调用方按无调整处理。"""
+    return (text or "").strip().rstrip(_RULE_DANGLING_TAIL)
 
 
 class SimulationEngine:
@@ -1697,6 +1706,10 @@ class SimulationEngine:
                 text = rule_text
             if not text or "无需调整" in text or len(text) < 2:
                 return False
+            # 截断护栏：悬挂尾标点剥除；剥后不足 2 字按无调整（防半截准则入库）
+            text = _sanitize_rule_text(text)
+            if len(text) < 2:
+                return False
             if _META_INSTRUCTION_RE.match(text):
                 return False  # 元指令回吐（"禁止/不应…"），不作为准则存库
             old_extra = agent.system_prompt_extra
@@ -2549,6 +2562,10 @@ class SimulationEngine:
             )
             text = extract_text(resp).strip()
             if not text or "无需调整" in text or "保留" in text or len(text) < 2:
+                return None
+            # 截断护栏：悬挂尾标点剥除；剥后不足 2 字按无调整（防半截准则入库）
+            text = _sanitize_rule_text(text)
+            if len(text) < 2:
                 return None
             if _META_INSTRUCTION_RE.match(text):
                 return None  # 元指令回吐（"禁止/不应…"），不作为准则存库
