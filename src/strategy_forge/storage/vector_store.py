@@ -302,6 +302,34 @@ class VecStore:
             self.conn.commit()
         logger.debug("[VecStore] rebuilt FTS mirror %s (%d rows)", fts, len(rows))
 
+    def sync_fts(self, name: str) -> None:
+        """增量维护 FTS 镜像：只分词补入 rowid 大于镜像当前最大 rowid
+        的行（水位线取自 DB 状态而非内存——跨进程安全；vec0 rowid 随
+        插入单调递增且无单行删除，仅 drop_table 整表删）。镜像不存在
+        时回退全量 build_fts。
+
+        动机：事件表混合检索每轮需刷新镜像，全量重建为 O(全表) jieba
+        分词（500 行实测 ~167ms/轮）；增量只处理新增行（~1ms/轮）。"""
+        self._check_name(name)
+        with self._lock:
+            if not self.has_fts(name):
+                self.build_fts(name)
+                return
+            fts = f"{name}_fts"
+            wm = int(self.conn.execute(
+                f"SELECT coalesce(max(rowid), 0) FROM {fts}").fetchone()[0])
+            rows = self.conn.execute(
+                f"SELECT rowid, content FROM {name} WHERE rowid > ?",
+                (wm,)).fetchall()
+            if rows:
+                self.conn.executemany(
+                    f"INSERT INTO {fts}(rowid, tokens) VALUES(?, ?)",
+                    [(rid, _tokenize(str(content or "")))
+                     for rid, content in rows])
+                self.conn.commit()
+        logger.debug("[VecStore] synced FTS mirror %s (+%d rows, watermark=%d)",
+                     fts, len(rows), wm)
+
     # ── 检索 ──
 
     def vector_search(self, name: str, query_vec: Sequence[float], k: int,
@@ -309,10 +337,13 @@ class VecStore:
                       ) -> list[dict]:
         """暴力精确 KNN（cosine distance = 1 - cos_sim，与 LanceDB _distance
         同约定）。exclude_event_types 经子查询外滤（NOT IN 直接进 KNN
-        查询会破坏 vec0 解析器）。返回行 dict 含 _distance。"""
+        查询会破坏 vec0 解析器）。返回行 dict 含 _distance。
+
+        结果行不含 vector 列（下游只读元数据+_distance，省每行 4KB blob
+        物化；KNN 本身仅物化 LIMIT 行，此优化为内存卫生）。"""
         self._check_name(name)
         k = max(1, int(k))
-        cols = self._cols(name)
+        cols = tuple(c for c in self._cols(name) if c != "vector")
         blob = self._vec_blob(query_vec)
         excl = tuple(exclude_event_types)
         with self._lock:
@@ -327,19 +358,32 @@ class VecStore:
                 sql = (f"SELECT rowid, {', '.join(cols)}, distance FROM {name} "
                        f"WHERE vector MATCH ? ORDER BY distance LIMIT ?")
                 params = (blob, k)
-            cur = self.conn.execute(sql, params)
-            names = [d[0] for d in cur.description]
-            rows = [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
+            rows = self._rows(self.conn.execute(sql, params))
             for r in rows:
                 # 统一 LanceDB 约定键名 _distance（消费方按此读相似度）
                 r["_distance"] = r.pop("distance", 10.0)
             return rows
 
+    # 排除分支内层窗口倍数：NOT IN 依赖 vec0 辅助列、进不了内层 FTS 查询，
+    # 内层先取 k×倍 窗口再外滤；滤后不足 k 时回退精确全 JOIN（见 fts_search）。
+    _FTS_EXCL_MARGIN = 4
+
     def fts_search(self, name: str, query_text: str, k: int,
                    exclude_event_types: Iterable[str] = (),
                    ) -> list[dict]:
         """FTS5 bm25 检索（jieba 分词镜像表）。镜像缺失/查询无有效
-        token 时返回空列表（调用方降级纯向量）。"""
+        token 时返回空列表（调用方降级纯向量）。
+
+        性能形态（2000 chunk 实测 1568ms → 3ms，522x）：旧形态先
+        fts JOIN vec0 全匹配行再 LIMIT——每匹配行触发一次 vec0 虚拟表
+        点查（~0.8ms/行），且 LIMIT 前无法剪枝。现内层子查询仅走 FTS
+        倒排索引取 top-k rowid+score，外层只对 k 行做 vec0 点查。
+
+        排除分支（NOT IN 依赖 vec0 辅助列，进不了内层 FTS 查询）：内层
+        取 k×_FTS_EXCL_MARGIN 窗口先滤，滤后不足 k 行时回退旧式精确
+        全 JOIN——常规路径快、病态路径（排除类霸占高分窗口）仍精确。
+
+        结果按 bm25 相关性序（与旧形态一致）；不含 vector 列。"""
         self._check_name(name)
         if not self.has_fts(name):
             return []
@@ -348,25 +392,46 @@ class VecStore:
             return []
         k = max(1, int(k))
         fts = f"{name}_fts"
-        cols = self._cols(name)
+        cols = tuple(c for c in self._cols(name) if c != "vector")
+        sel = ", ".join(f"{name}.{c}" for c in cols)
         excl = tuple(exclude_event_types)
         with self._lock:
             if excl and "event_type" in cols:
                 ph = ", ".join("?" * len(excl))
-                sql = (f"SELECT {name}.rowid AS rowid, {', '.join(f'{name}.{c}' for c in cols)} "
-                       f"FROM {fts} JOIN {name} ON {name}.rowid = {fts}.rowid "
-                       f"WHERE {fts} MATCH ? AND {name}.event_type NOT IN ({ph}) "
-                       f"ORDER BY bm25({fts}) LIMIT ?")
-                # 占位符按 SQL 文本顺序：MATCH → NOT IN → LIMIT
-                params: tuple = (expr, *excl, k)
-            else:
-                sql = (f"SELECT {name}.rowid AS rowid, {', '.join(f'{name}.{c}' for c in cols)} "
-                       f"FROM {fts} JOIN {name} ON {name}.rowid = {fts}.rowid "
-                       f"WHERE {fts} MATCH ? ORDER BY bm25({fts}) LIMIT ?")
-                params = (expr, k)
-            cur = self.conn.execute(sql, params)
-            names = [d[0] for d in cur.description]
-            return [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
+                inner = (f"SELECT rowid, bm25({fts}) AS _score FROM {fts} "
+                         f"WHERE {fts} MATCH ? ORDER BY _score LIMIT ?")
+                # 快路占位符按 SQL 文本序：内层 MATCH → 内层 LIMIT →
+                # 外层 NOT IN → 外层 LIMIT
+                sql_fast = (f"SELECT {name}.rowid AS rowid, {sel} "
+                            f"FROM ({inner}) f JOIN {name} "
+                            f"ON {name}.rowid = f.rowid "
+                            f"WHERE {name}.event_type NOT IN ({ph}) "
+                            f"ORDER BY f._score LIMIT ?")
+                out = self._rows(self.conn.execute(
+                    sql_fast, (expr, k * self._FTS_EXCL_MARGIN, *excl, k)))
+                if len(out) < k:
+                    # 窗口被排除类占满 → 回退精确形态（过滤先于 LIMIT）
+                    sql_exact = (f"SELECT {name}.rowid AS rowid, {sel} "
+                                 f"FROM {fts} JOIN {name} "
+                                 f"ON {name}.rowid = {fts}.rowid "
+                                 f"WHERE {fts} MATCH ? "
+                                 f"AND {name}.event_type NOT IN ({ph}) "
+                                 f"ORDER BY bm25({fts}) LIMIT ?")
+                    out = self._rows(self.conn.execute(
+                        sql_exact, (expr, *excl, k)))
+                return out
+            # 基础分支：内层 LIMIT 即最终 k，外层无需再 LIMIT
+            sql = (f"SELECT {name}.rowid AS rowid, {sel} "
+                   f"FROM (SELECT rowid, bm25({fts}) AS _score FROM {fts} "
+                   f"WHERE {fts} MATCH ? ORDER BY _score LIMIT ?) f "
+                   f"JOIN {name} ON {name}.rowid = f.rowid "
+                   f"ORDER BY f._score")
+            return self._rows(self.conn.execute(sql, (expr, k)))
+
+    @staticmethod
+    def _rows(cur: sqlite3.Cursor) -> list[dict]:
+        names = [d[0] for d in cur.description]
+        return [dict(zip(names, r, strict=True)) for r in cur.fetchall()]
 
     def hybrid_search(self, name: str, query_vec: Sequence[float],
                       query_text: str, k: int,

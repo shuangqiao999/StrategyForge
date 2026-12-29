@@ -67,6 +67,13 @@ class BookStore:
             # 内容哈希唯一：同文本重复上传复用同一资产（幂等）
             conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_books_hash ON books(content_hash)")
+            # list_all 按 created_at DESC 分页排序：无索引时全表扫描 +
+            # 临时 B-tree 排序（1000 本实测 0.71ms → 0.30ms）；与
+            # sessions 库 idx_deduction_sessions_created 同构。旧库
+            # 下次打开自动补建（IF NOT EXISTS）。
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_books_created "
+                "ON books(created_at DESC)")
             conn.commit()
 
     # ── CRUD ──

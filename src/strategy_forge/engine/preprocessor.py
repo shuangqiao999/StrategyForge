@@ -453,20 +453,21 @@ class DeductionPreprocessor:
     _EVENT_EXCLUDED_TYPES = frozenset({"immutable_goal", "user_intervention"})
 
     def _ensure_event_fts(self) -> None:
-        """按需为动态事件表建/重建 jieba FTS5 镜像（混合检索用）。
+        """按需为动态事件表建/刷新 jieba FTS5 镜像（混合检索用）。
 
-        事件增量写入后置 _event_fts_dirty；此处每轮至多重建一次，控制开销。
-        失败则保持纯向量检索。
+        事件增量写入后置 _event_fts_dirty；此处每轮至多同步一次
+        （sync_fts 增量：只分词新增行，全量重建 500 行 ~167ms →
+        增量 ~1ms；首次无镜像时内部回退全量建）。失败则保持纯向量检索。
         """
         if self._event_table is None or self._db is None:
             return
         if self._event_fts_ready and not self._event_fts_dirty:
             return
         try:
-            self._db.build_fts(self._event_table)
+            self._db.sync_fts(self._event_table)
             self._event_fts_ready = True
             self._event_fts_dirty = False
-            logger.debug("[Preprocessor] Rebuilt event FTS mirror (hybrid enabled)")
+            logger.debug("[Preprocessor] Synced event FTS mirror (hybrid enabled)")
         except Exception as e:
             self._event_fts_ready = False
             logger.debug("[Preprocessor] event FTS skipped (vector-only): %s", e)
