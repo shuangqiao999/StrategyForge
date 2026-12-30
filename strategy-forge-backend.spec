@@ -32,28 +32,8 @@ hiddenimports += [
     'scipy.integrate._ivp',
     'scipy.integrate._ivp.rk',
     'scipy.integrate._ivp.common',
-    'numba',
-    'numba.core',
-    'numba.core.types',
-    'numba.core.typing',
-    # 注：numba>=0.62 已移除 numba.targets 兼容别名，显式列出会报
-    # "Hidden import not found"（exit 1）；collect_submodules('numba')
-    # 已覆盖全部实际模块。
-    'llvmlite',
-    'llvmlite.binding',
-]
-# numba/llvmlite：仅收集运行期模块，剔除测试树。numba.tests（232 模块）会经
-# numba.tests.support 拖入 pytest/_pytest/coverage/greenlet/psutil 整条开发链
-# （PYZ 死重数 MB）；numba.cuda.tests/numba.testing/llvmlite.tests 同理。
-# numba.cuda 主体保留（体积小，且避免触碰 numba 的 target 注册机制）。
-_NUMBA_TEST_PREFIXES = ("numba.tests", "numba.testing", "numba.cuda.tests")
-hiddenimports += [
-    m for m in collect_submodules('numba')
-    if not m.startswith(_NUMBA_TEST_PREFIXES)
-]
-hiddenimports += [
-    m for m in collect_submodules('llvmlite')
-    if not m.startswith('llvmlite.tests')
+    # numba/llvmlite 已整体移除（2026-12-30 决策，见下方 excludes）：冻结包
+    # 运行期 _jit_utils 探测 ImportError → 纯 numpy 回退（语义等价）。
 ]
 
 # python-multipart：FastAPI Form/UploadFile 路由运行期必需。正常经
@@ -145,8 +125,8 @@ a = Analysis(
         'networkx',
         'sympy',
         'mpmath',
-        # pytest/_pytest/py：开发期测试框架，运行期零引用（原经 numba.tests
-        # 测试树拖入，上方已过滤 collect_submodules，此处兜底）。
+        # pytest/_pytest/py：开发期测试框架，运行期零引用（历史经 numba.tests
+        # 测试树拖入——numba 现已整体排除，此处兜底）。
         'pytest',
         '_pytest',
         'py',
@@ -186,6 +166,14 @@ a = Analysis(
         'win32event',
         'win32file',
         'win32pipe',
+        # ── numba/llvmlite：整体移除（2026-12-30 决策）──
+        # 唯一消费方 _jit_utils.batch_apply_deltas（simulator ≥20 实体热路径）
+        # 已实现纯 numpy 回退（np.add+np.clip，与 JIT 版语义等价，test_p0_defects
+        # 回归覆盖）；llvmlite binding ~120MB 为 bundle 最大单项，加速收益与体积
+        # 不成比。排除父包即剪枝整个子树（本文件 networkx/cryptography 同法已验证）；
+        # 冻结包运行期 _jit_utils try/except ImportError → 回退路径。
+        'numba',
+        'llvmlite',
         # jieba.lac_small：仅当 paddle 安装时经 _compat 惰性加载（paddle 未打包，
         # check_paddle_install 恒 False），模型数据 13MB 死重；数据文件在下方
         # a.datas 过滤中剔除，此处排除模块本体。
@@ -234,6 +222,6 @@ coll = COLLECT(
     a.datas,
     strip=False,
     upx=True,
-    upx_exclude=['VCRUNTIME140.dll', 'python3.dll', '*.pyd', 'llvmlite*.dll'],
+    upx_exclude=['VCRUNTIME140.dll', 'python3.dll', '*.pyd'],
     name='strategy-forge-backend',
 )

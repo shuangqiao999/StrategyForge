@@ -79,7 +79,7 @@ jobs:
           echo "=========================================="
           echo " 版本: $RELEASE_TAG"
           echo " Python: 3.11"
-          echo " 依赖: kuzu, sqlite-vec, numba, scipy, numpy"
+          echo " 依赖: kuzu, sqlite-vec, scipy, numpy（numba 已移除，numpy 回退）"
           echo " 输出: StrategyForge_Setup.exe (NSIS)"
           echo "=========================================="
 
@@ -122,7 +122,7 @@ jobs:
           Add-Content $env:GITHUB_PATH $bin
           & (Join-Path $bin "upx.exe") --version
 
-      - name: 安装 Python 依赖 (含 numba)
+      - name: 安装 Python 依赖
         run: |
           python -m pip install --upgrade pip
           pip install -e .
@@ -131,7 +131,6 @@ jobs:
       - name: 显示关键依赖版本
         shell: bash
         run: |
-          python -c "import numba; print('numba', numba.__version__)"
           python -c "import numpy; print('numpy', numpy.__version__)"
           python -c "import scipy; print('scipy', scipy.__version__)"
 

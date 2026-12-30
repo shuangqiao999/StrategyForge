@@ -42,7 +42,12 @@ dependencies = [
     "python-docx>=1.1.0",
     "numpy>=1.24.0",
     "scipy>=1.10.0",
-    "numba>=0.59.0",
+    # numba 已移除（2026-12-30 决策）：唯一消费方 _jit_utils.batch_apply_deltas
+    # 仅服务 simulator ≥20 实体热路径，纯 numpy 回退（np.add+np.clip）语义等价
+    # 且已有回归覆盖（test_p0_defects）——llvmlite 单项 ~120MB（安装包 ~30MB）
+    # 与该加速的收益不成比。spec 已 excludes numba/llvmlite，冻结包走回退路径。
+    # 如确需 JIT：手动 pip install numba（代码自动探测；FORGE_DISABLE_NUMBA
+    # 开关保留）。
 ]
 
 [project.optional-dependencies]
