@@ -1492,6 +1492,9 @@ class DeductionOrchestrator:
                 report_conclusion=report.conclusion,
                 pre_goals=getattr(self, "_pre_goals", []),
                 goal_resolution=_grp,
+                # 审查修复 #1：评估层按实际运行模式打分——forecast 会话
+                # 不再被误报"低报/模式错配"（与报告框架同源，单一事实源）。
+                simulation_mode=_simulation_mode,
             )
             report_payload["quality"] = _quality
             _top = f"；{_quality['flags'][0]}" if _quality.get("flags") else ""

@@ -13,6 +13,9 @@
 7. score_from_payload 历史回测路径 + 等级分档
 8. 阶段 2 过程耦合：mark_action_outcome 逐行动一致性标记 + D2 优先
    口径/聚合回退 + reporter 事件标注 + 量化轮端到端写入验证
+9. 评估层审查修复：D1/D4 simulation_mode 感知（forecast 不再误报
+   低报/模式错配，矛盾检测不受模式影响）+ D2 过度声称率精确分母
+   （marked_claims，中性行动不稀释；旧 payload 退回旧分母保回测可比）
 """
 import os
 import sys
@@ -258,11 +261,17 @@ def test_stats_counts_marked_overclaims():
     stats = compute_action_stats(rounds, {})
     assert stats["total"] == 3
     assert stats["marked"] == 2
+    assert stats["marked_claims"] == 1  # 仅"封锁完成"携带强断言（修复 #2 分母）
     assert stats["overclaims"] == 1
 
 
 def test_d2_prefers_per_action_rate():
-    """有逐行动标记时 D2 按过度声称率打分（90 → 35 线性）。"""
+    """有逐行动标记时 D2 按过度声称率打分（90 → 35 线性）。
+
+    审查修复 #2：分母 = 含强断言的标记行动（marked_claims）——2 个强
+    断言行动全部过度声称 → rate 1.0 → 35.0。旧分母（全部标记行动，含
+    2 个中性）会稀释为 2/4 → 62.5，掩盖"所有强断言都在过度声称"。
+    """
     def _act(content, verdict):
         return SimulationAction(agent_id="a", action_type="decision", content=content,
                                 metadata={"outcome": {"strong_claim": verdict != "neutral",
@@ -273,9 +282,43 @@ def test_d2_prefers_per_action_rate():
     rounds = [SimulationRound(round_number=1, actions=actions)]
     q = evaluate_deduction(rounds, {}, verdict=None)
     d2 = _dim(q, "行动-指标耦合")
-    # 2/4 过度声称 → rate 0.5 → 90 - 27.5 = 62.5
-    assert d2["score"] == 62.5
+    assert d2["score"] == 35.0
     assert any("过度声称" in f for f in d2["flags"])
+    assert any("2/2" in f for f in d2["flags"])  # 分母精确到强断言行动
+
+
+def test_d2_denominator_not_diluted_by_neutrals():
+    """修复 #2：中性行动不再稀释过度声称率——1/2 过度声称应得 62.5，
+    旧口径（1/10 全部标记）只会得 84.5，掩盖问题。"""
+    def _act(content, verdict):
+        return SimulationAction(agent_id="a", action_type="decision", content=content,
+                                metadata={"outcome": {"strong_claim": verdict != "neutral",
+                                                      "decisive": verdict == "consistent",
+                                                      "verdict": verdict}})
+    actions = [_act("打击完成", "overclaim"), _act("掌控局势", "consistent")]
+    actions += [_act(f"观察态势{i}", "neutral") for i in range(8)]
+    rounds = [SimulationRound(round_number=1, actions=actions)]
+    q = evaluate_deduction(rounds, {}, verdict=None)
+    d2 = _dim(q, "行动-指标耦合")
+    # marked_claims=2, overclaims=1 → rate 0.5 → 90 - 27.5 = 62.5
+    assert d2["score"] == 62.5
+    assert any("1/2" in f for f in d2["flags"])
+
+
+def test_d2_legacy_stats_fallback_denominator():
+    """旧 payload action_stats 无 marked_claims 字段 → D2 退回旧分母
+    （全部标记行动），历史回测分数保持可比（修复 #2 兼容性半边）。"""
+    from strategy_forge.core.deduction_eval import _dim_action_metric
+    legacy = {"total": 4, "strong_claims": 2, "decisive_changes": 0,
+              "marked": 4, "overclaims": 2}  # 无 marked_claims 键
+    r = _dim_action_metric(legacy)
+    # 旧口径 2/4 → 90 - 27.5 = 62.5
+    assert r["score"] == 62.5
+    # 新数据全中性（marked_claims=0）：无从评估 → 中性高分、无告警
+    all_neutral = {"total": 3, "strong_claims": 0, "decisive_changes": 0,
+                   "marked": 3, "marked_claims": 0, "overclaims": 0}
+    r2 = _dim_action_metric(all_neutral)
+    assert r2["score"] == 90.0 and r2["flags"] == []
 
 
 def test_d2_legacy_aggregate_fallback():
@@ -353,3 +396,77 @@ def test_quantized_round_writes_outcome_marker(monkeypatch):
     # 标记可 JSON 序列化（暂停快照/报告落盘硬契约）
     import json
     json.dumps([a.metadata for a in rnd.actions], ensure_ascii=False)
+
+
+# ── 评估层审查修复：simulation_mode 感知（#1）──
+
+def test_d1_forecast_mode_not_underreport():
+    """修复 #1：forecast 模式下"叙事未提胜利、裁决有达标方"是设计行为
+    （报告重心在回答核心问题，裁决作量化参照）——不再报"低报"；
+    game 模式（默认）维持旧告警。矛盾检测不受模式影响。"""
+    verdict = {"winners": ["A"], "eliminated": [],
+               "entities": [{"entity_id": "a", "name": "A"}],
+               "targets": {"strength": 60}}
+    neutral_text = "各方力量持续博弈，局势尚未明朗"
+    # game（默认）：叙事未提胜利 → 低报告警（旧语义）
+    q_game = evaluate_deduction(rounds=[], states={}, verdict=verdict,
+                                report_summary=neutral_text)
+    assert _dim(q_game, "叙事-裁决一致性")["score"] == 70.0
+    assert any("低报" in f for f in q_game["flags"])
+    # forecast：同叙事 → 按设计高分、无低报告警
+    q_fc = evaluate_deduction(rounds=[], states={}, verdict=verdict,
+                              report_summary=neutral_text,
+                              simulation_mode="forecast")
+    assert _dim(q_fc, "叙事-裁决一致性")["score"] >= 85.0
+    assert not any("低报" in f for f in q_fc["flags"])
+    # forecast + 叙事称胜出 + 裁决无达标方 → 矛盾检测保留（E6 契约）
+    verdict_nowin = {"winners": [], "eliminated": [],
+                     "entities": [{"entity_id": "a", "name": "A"}],
+                     "targets": {"strength": 60}}
+    q_contra = evaluate_deduction(rounds=[], states={}, verdict=verdict_nowin,
+                                  report_summary="A公司最终胜出",
+                                  simulation_mode="forecast")
+    assert _dim(q_contra, "叙事-裁决一致性")["score"] <= 40
+    assert any("矛盾" in f for f in q_contra["flags"])
+
+
+def test_d4_forecast_mode_match():
+    """修复 #1：forecast 模式下 verdict 存在是设计使然（量化参照）——
+    不再误报"模式错配"；game 模式/旧 payload 保持旧判定（见
+    test_goal_mode_mismatch）。"""
+    states = {"a": _state("a", {"strength": 80})}
+    verdict = {"winners": ["A"], "eliminated": [],
+               "entities": [{"entity_id": "a", "name": "A"}],
+               "targets": {"strength": 60}}
+    q_fc = evaluate_deduction(rounds=[], states=states, verdict=verdict,
+                              pre_goals=["6个月后的世界局势"],
+                              simulation_mode="forecast")
+    assert not any("模式错配" in f for f in q_fc["flags"])
+    assert any("模式匹配" in f for f in q_fc["flags"])
+    assert _dim(q_fc, "目标-模式匹配")["score"] >= 85.0
+
+
+def test_score_from_payload_respects_simulation_mode():
+    """score_from_payload 读 payload 的 simulation_mode：新 payload 按
+    实际运行模式重评；旧 payload（无此键）默认 game 保旧语义。"""
+    payload = {
+        "summary": "各方力量持续博弈，局势尚未明朗", "conclusion": "",
+        "simulation_mode": "forecast",
+        "verdict": {"winners": ["A"], "eliminated": [],
+                    "entities": [{"entity_id": "a", "name": "A"}],
+                    "targets": {"strength": 60}},
+        "final_states": {"a": {"name": "A", "metrics": {"strength": 80},
+                                "history": [], "alive": True}},
+        "goal_resolution": {"goals": ["6个月后的世界局势"],
+                            "converged": True, "checks": 1},
+    }
+    q = score_from_payload(payload)
+    assert not any("模式错配" in f for f in q["flags"])
+    assert not any("低报" in f for f in q["flags"])
+    # 旧 payload 无 simulation_mode 键 → game 语义：描述性问题 + 裁决
+    # → 模式错配告警 + 叙事未提胜利 → 低报告警（旧行为不变）
+    legacy = dict(payload)
+    legacy.pop("simulation_mode")
+    q2 = score_from_payload(legacy)
+    assert any("模式错配" in f for f in q2["flags"])
+    assert any("低报" in f for f in q2["flags"])

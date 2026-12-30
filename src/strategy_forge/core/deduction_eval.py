@@ -15,6 +15,11 @@ ODE / 导演反馈）都是凭信仰添加的。本模块给出确定性质量�
   4. 目标-模式匹配   (0.15) —— 描述性问题是否被强套胜负框架
   5. 机制效率        (0.10) —— 行动量是否产出决定性变化（空转检测）
 
+阶段 3 模拟模式分叉（评估层审查修复 #1）：D1/D4 按 simulation_mode
+（game/forecast）打分——forecast 模式下报告按设计不强套胜负框架、
+客观裁决降级为量化参照，不再误报"低报/模式错配"。旧 payload 无该键
+默认 game（旧语义不变，回测可比）。
+
 设计原则：
   - 纯函数：输入推演产物（rounds/states/verdict/报告文本），输出评分卡；
     不调用 LLM，不产生新的不确定性（评估器自身绝不能成为新的噪声源）。
@@ -118,15 +123,18 @@ def mark_action_outcome(content: str, deltas: dict | None) -> dict:
 
 def compute_action_stats(rounds: list, states: dict) -> dict:
     """行动-叙事统计：总动作数 / 强结果断言数 / 决定性指标变化数 /
-    已标记行动数 / 过度声称行动数。
+    已标记行动数 / 已标记含强断言行动数 / 过度声称行动数。
 
     随报告 payload 落盘（action_stats 键），使历史会话也能重评 D2/D5。
     marked/overclaims 来自行动构建时写入的 metadata["outcome"]（阶段 2
     过程耦合）；旧数据无此键时 marked=0，D2 退回聚合口径。
+    marked_claims（审查修复 #2）：标记行动中携带强结果断言的子集——
+    D2 过度声称率的精确分母（中性行动不可能过度声称，不应稀释比率）。
     """
     total = 0
     claims = 0
     marked = 0
+    marked_claims = 0
     overclaims = 0
     for r in rounds or []:
         for a in _round_actions(r):
@@ -137,7 +145,10 @@ def compute_action_stats(rounds: list, states: dict) -> dict:
             meta = _act_field(a, "metadata", None)
             if isinstance(meta, dict) and isinstance(meta.get("outcome"), dict):
                 marked += 1
-                if meta["outcome"].get("verdict") == "overclaim":
+                outcome = meta["outcome"]
+                if outcome.get("strong_claim"):
+                    marked_claims += 1
+                if outcome.get("verdict") == "overclaim":
                     overclaims += 1
     decisive = 0
     for st in (states or {}).values():
@@ -148,16 +159,22 @@ def compute_action_stats(rounds: list, states: dict) -> dict:
             except (TypeError, ValueError, AttributeError):
                 continue
     return {"total": total, "strong_claims": claims, "decisive_changes": decisive,
-            "marked": marked, "overclaims": overclaims}
+            "marked": marked, "marked_claims": marked_claims, "overclaims": overclaims}
 
 
 # ── 维度 1：叙事-裁决一致性 ──
 
-def _dim_narrative_verdict(report_text: str, verdict: dict | None) -> dict | None:
+def _dim_narrative_verdict(report_text: str, verdict: dict | None,
+                           simulation_mode: str = "game") -> dict | None:
     """报告叙事是否与客观裁决吻合。叙事模式（无 verdict）返回 None。
 
     复用 reporter._claims_victory（单一事实源，含判据引用排除与否定前缀
     保护），避免逻辑分叉。核心检测"叙事称某方胜出、裁决却无达标方"。
+
+    审查修复 #1：forecast 模式（阶段 3）下报告按设计不强套胜负框架、
+    裁决降级为量化参照——"叙事未提胜利但裁决有达标方"是预期行为，
+    不再报"低报"。矛盾检测（叙事称胜出、裁决无达标方）不受模式影响：
+    叙事不得与权威裁决矛盾（E6 契约）。
     """
     if verdict is None:
         return None
@@ -171,8 +188,12 @@ def _dim_narrative_verdict(report_text: str, verdict: dict | None) -> dict | Non
     elif claims and winners:
         score = 85.0
     elif not claims and winners:
-        score = 70.0
-        flags.append("客观裁决有达标方，叙事未提胜利——低报")
+        if simulation_mode == "forecast":
+            # 按设计：报告重心在回答核心问题，裁决达标方仅作量化参照
+            score = 90.0
+        else:
+            score = 70.0
+            flags.append("客观裁决有达标方，叙事未提胜利——低报")
     else:
         score = 95.0
     return {"score": score, "flags": flags}
@@ -185,20 +206,29 @@ def _dim_action_metric(stats: dict) -> dict | None:
 
     优先口径（阶段 2 过程耦合）：行动构建时已做逐行动一致性标记
     （metadata["outcome"]），直接按过度声称率打分——精确到行动。
-    无标记（旧 payload / 叙事路径）退回聚合口径：强断言总数 vs 决定性
-    变化总数。无任何行动（total==0）时返回 None——没有行动就无从评估。
+    审查修复 #2：分母取含强结果断言的已标记行动（marked_claims）而非
+    全部标记行动——中性行动（无强断言、不可能过度声称）越多越稀释
+    比率，会掩盖严重过度声称。旧 payload（action_stats 无 marked_claims
+    字段）退回旧分母（全部标记行动），保持历史回测可比。
+    无任何行动（total==0）时返回 None——没有行动就无从评估。
     """
     if int(stats.get("total", 0)) == 0:
         return None
     marked = int(stats.get("marked", 0))
     if marked > 0:
         oc = int(stats.get("overclaims", 0))
-        rate = oc / marked
+        mc = stats.get("marked_claims")
+        mc = int(mc) if mc is not None else marked  # 旧 payload：旧分母
+        if mc <= 0:
+            # 标记行动全为中性（无强断言）：无从评估。mark_action_outcome
+            # 单一事实源下 overclaim 必蕴含 strong_claim，故 oc 必为 0 → 中性高分。
+            return {"score": 90.0, "flags": []}
+        rate = oc / mc
         # 无过度声称 → 90；全部过度声称 → 35（线性）
         score = 90.0 - 55.0 * rate
         flags: list[str] = []
         if oc > 0:
-            flags.append(f"{oc}/{marked} 个行动叙事过度声称（强结果断言但无决定性指标变化）")
+            flags.append(f"{oc}/{mc} 个行动叙事过度声称（强结果断言但无决定性指标变化）")
         return {"score": round(score, 1), "flags": flags}
     c = int(stats.get("strong_claims", 0))
     m = int(stats.get("decisive_changes", 0))
@@ -270,21 +300,31 @@ def _dim_outcome(verdict: dict | None, states: dict) -> dict | None:
 # ── 维度 4：目标-模式匹配 ──
 
 def _dim_goal_mode(pre_goals: list | None, verdict: dict | None,
-                   goal_resolution: dict | None) -> dict | None:
-    """描述性/预测型问题是否被强套胜负框架。无目标返回 None。"""
+                   goal_resolution: dict | None,
+                   simulation_mode: str = "game") -> dict | None:
+    """描述性/预测型问题是否被强套胜负框架。无目标返回 None。
+
+    审查修复 #1：forecast 模式（阶段 3 模拟模式分叉）下 verdict 的存在
+    是设计使然——报告裁决注入降级为量化参照、收敛/导演反馈已放宽，
+    不构成"模式错配"。game 模式 / 旧 payload（无 simulation_mode）保持
+    旧 frame 判定（描述性问题 + 有裁决 → 错配告警）。
+    """
     from strategy_forge.core.goal_utils import is_descriptive_goal
     if not pre_goals:
         return None
     desc = is_descriptive_goal(pre_goals)
     frame = verdict is not None
     flags: list[str] = []
-    if desc and frame:
+    if simulation_mode == "forecast":
+        score = 90.0
+        flags.append("描述性/预测型问题按 forecast 模式处理——模式匹配（客观裁决作量化参照）")
+    elif desc and frame:
         score = 60.0
         flags.append("描述性/预测型问题被套入胜负框架——模式错配（收敛与导演反馈应放宽压力）")
     elif desc and not frame:
         score = 90.0
         flags.append("描述性问题且未强套胜负框架——模式匹配")
-    elif not desc and frame:
+    elif frame:
         score = 85.0
     else:
         score = 80.0
@@ -354,6 +394,7 @@ def evaluate_deduction(
     report_conclusion: str = "",
     pre_goals: list | None = None,
     goal_resolution: dict | None = None,
+    simulation_mode: str = "game",
 ) -> dict:
     """对一次推演做确定性质量评分（实时路径，全数据）。
 
@@ -365,16 +406,20 @@ def evaluate_deduction(
       report_conclusion 报告结论
       pre_goals       推演前目标列表
       goal_resolution 收敛情况 payload（_goal_resolution_payload 产出）
+      simulation_mode 阶段 3 模拟模式（game/forecast）——D1/D4 按实际
+      运行模式打分；默认 "game" 向后兼容（审查修复 #1）
 
     返回评分卡：{overall, grade, dimensions[], flags[], stats}
     """
     stats = compute_action_stats(rounds, states)
     report_text = f"{report_summary or ''}\n{report_conclusion or ''}"
     dims = [
-        ("叙事-裁决一致性", "narrative_verdict", _dim_narrative_verdict(report_text, verdict)),
+        ("叙事-裁决一致性", "narrative_verdict",
+         _dim_narrative_verdict(report_text, verdict, simulation_mode)),
         ("行动-指标耦合", "action_metric", _dim_action_metric(stats)),
         ("结果合理性", "outcome", _dim_outcome(verdict, states)),
-        ("目标-模式匹配", "goal_mode", _dim_goal_mode(pre_goals, verdict, goal_resolution)),
+        ("目标-模式匹配", "goal_mode",
+         _dim_goal_mode(pre_goals, verdict, goal_resolution, simulation_mode)),
         ("机制效率", "mechanism", _dim_mechanism(stats)),
     ]
     return _assemble(dims, stats)
@@ -385,6 +430,9 @@ def score_from_payload(payload: dict) -> dict:
 
     payload 无原始 rounds：action_stats（新报告随附）提供 D2/D5；旧 payload
     缺 action_stats 时 D2/D5 降级缺失，仅评 D1/D3/D4（仍可比）。
+
+    阶段 3 起 payload 随附 simulation_mode（game/forecast）——D1/D4 按
+    实际运行模式重评；旧 payload 无此键默认 game（旧语义，回测可比）。
     """
     verdict = payload.get("verdict")
     final_states = payload.get("final_states") or {}
@@ -392,12 +440,15 @@ def score_from_payload(payload: dict) -> dict:
     stats = payload.get("action_stats") if has_stats else compute_action_stats([], final_states)
     gr = payload.get("goal_resolution") or {}
     pre_goals = gr.get("goals") if isinstance(gr, dict) else None
+    simulation_mode = str(payload.get("simulation_mode") or "game")
     report_text = f"{payload.get('summary', '') or ''}\n{payload.get('conclusion', '') or ''}"
     dims = [
-        ("叙事-裁决一致性", "narrative_verdict", _dim_narrative_verdict(report_text, verdict)),
+        ("叙事-裁决一致性", "narrative_verdict",
+         _dim_narrative_verdict(report_text, verdict, simulation_mode)),
         ("行动-指标耦合", "action_metric", _dim_action_metric(stats) if has_stats else None),
         ("结果合理性", "outcome", _dim_outcome(verdict, final_states)),
-        ("目标-模式匹配", "goal_mode", _dim_goal_mode(pre_goals, verdict, gr)),
+        ("目标-模式匹配", "goal_mode",
+         _dim_goal_mode(pre_goals, verdict, gr, simulation_mode)),
         ("机制效率", "mechanism", _dim_mechanism(stats) if has_stats else None),
     ]
     return _assemble(dims, stats)
