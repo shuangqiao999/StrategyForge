@@ -10,7 +10,6 @@ hiddenimports += [
     'sqlite_vec',
     'jieba',
     'starlette',
-    'sse_starlette',
     'anyio',
     'h11',
     'httpcore',
@@ -43,8 +42,19 @@ hiddenimports += [
     'llvmlite',
     'llvmlite.binding',
 ]
-hiddenimports += collect_submodules('numba')
-hiddenimports += collect_submodules('llvmlite')
+# numba/llvmlite：仅收集运行期模块，剔除测试树。numba.tests（232 模块）会经
+# numba.tests.support 拖入 pytest/_pytest/coverage/greenlet/psutil 整条开发链
+# （PYZ 死重数 MB）；numba.cuda.tests/numba.testing/llvmlite.tests 同理。
+# numba.cuda 主体保留（体积小，且避免触碰 numba 的 target 注册机制）。
+_NUMBA_TEST_PREFIXES = ("numba.tests", "numba.testing", "numba.cuda.tests")
+hiddenimports += [
+    m for m in collect_submodules('numba')
+    if not m.startswith(_NUMBA_TEST_PREFIXES)
+]
+hiddenimports += [
+    m for m in collect_submodules('llvmlite')
+    if not m.startswith('llvmlite.tests')
+]
 
 # python-multipart：FastAPI Form/UploadFile 路由运行期必需。正常经
 # starlette.formparsers 的（try/except 保护但字节码静态可见的）顶层导入
@@ -122,9 +132,81 @@ a = Analysis(
         'transformers',
         'sklearn',
         'scikit-learn',
+        # ── 2026-12-30 依赖审查：静态分析拖入、运行期从不执行的死重 ──
+        # sse-starlette：全库零引用（SSE 走 StreamingResponse），hiddenimports 亦删。
+        'sse_starlette',
+        # mypy/ast_serialize：仅被 pydantic.mypy（mypy 插件入口）静态导入，运行期
+        # 永不加载；ast_serialize 是 mypy 的 AST 序列化绑定（.pyd ~2.5MB）。
+        'mypy',
+        'ast_serialize',
+        # networkx/sympy/mpmath：唯一入口是 kuzu.query_result 的 TYPE_CHECKING
+        # 注解 + get_as_networkx() 方法内惰性导入（本项目从不调用），xref 证实
+        # 无其他运行期引用。
+        'networkx',
+        'sympy',
+        'mpmath',
+        # pytest/_pytest/py：开发期测试框架，运行期零引用（原经 numba.tests
+        # 测试树拖入，上方已过滤 collect_submodules，此处兜底）。
+        'pytest',
+        '_pytest',
+        'py',
+        # cryptography/OpenSSL/pyopenssl：requests 2.34 仅在 stdlib ssl 缺 SNI
+        # 时才注入 pyopenssl（requests/__init__ 的 try 块 + help.py），Python 3.11
+        # 的 ssl.HAS_SNI 恒为 True → 此路径永久死代码；本部署 LLM/嵌入均走
+        # http/127.0.0.1，HTTPS 能力由 stdlib _ssl.pyd（保留）提供。~10MB。
+        'cryptography',
+        'OpenSSL',
+        'urllib3.contrib.pyopenssl',
+        # pywin32 家族：唯一运行期入口是 numba.misc.appdirs / pkg_resources.
+        # _vendor.appdirs 的 try-import（ImportError 即回退 ctypes，已核源码
+        # L505-518）+ logging.handlers.NTEventLogHandler（永不实例化）+
+        # setuptools msvccompiler（构建期死代码）。Pythonwin/mfc140u.dll ~6.8MB。
+        'win32com',
+        'pywin',
+        'Pythonwin',
+        'win32api',
+        'win32core',
+        'win32con',
+        'pywintypes',
+        'pythoncom',
+        'win32evtlog',
+        'win32evtlogutil',
+        'win32trace',
+        'win32traceutil',
+        'win32gui',
+        'win32ui',
+        'win32pdh',
+        'win32process',
+        'win32security',
+        'win32service',
+        'win32timezone',
+        'win32wnet',
+        'win32clipboard',
+        'win32console',
+        'win32event',
+        'win32file',
+        'win32pipe',
+        # jieba.lac_small：仅当 paddle 安装时经 _compat 惰性加载（paddle 未打包，
+        # check_paddle_install 恒 False），模型数据 13MB 死重；数据文件在下方
+        # a.datas 过滤中剔除，此处排除模块本体。
+        'jieba.lac_small',
     ],
     noarchive=False,
 )
+
+# jieba 随 wheel 附带 LAC/TF-IDF 模型数据（lac_small ~13MB + analyse/idf.txt
+# ~6.2MB），但本项目只用核心分词（cut/cut_for_search，dict.txt）+ posseg（实体
+# 提取，tokenizer 消费）+ finalseg（__init__ 顶层导入）。lac_small 仅当 paddle
+# 安装时才惰性加载（paddle 未打包），analyse 全库零引用——这两组数据是纯死重，
+# 从 COLLECT 剔除（excludes 只能去模块，数据文件须在此过滤 a.datas）。
+def _jieba_dead_data(entry) -> bool:
+    dest = str(entry[0]).replace("\\", "/")
+    return dest.startswith("jieba/lac_small") or dest.startswith("jieba/analyse")
+
+_before = len(a.datas)
+a.datas = [x for x in a.datas if not _jieba_dead_data(x)]
+print(f"[spec] jieba 死数据过滤：{_before} -> {len(a.datas)} 条 datas "
+      f"(剔除 {_before - len(a.datas)} 条)")
 
 pyz = PYZ(a.pure)
 
