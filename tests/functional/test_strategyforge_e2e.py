@@ -6,7 +6,10 @@ Tests: config API, provider catalog, model listing, connection test,
 Usage:  pytest tests/functional/test_strategyforge_e2e.py -v -s
 
 Requires:
-  - LM Studio running at http://127.0.0.1:1234
+  - Chat LLM at TEST_CHAT_BASE (default: LM Studio http://127.0.0.1:1234;
+    本机 LM Studio 显存耗尽无法加载聊天模型时，可经 TEST_CHAT_BASE 指向
+    Strata http://127.0.0.1:47831/v1 等 OpenAI 兼容端点)
+  - LM Studio embeddings at http://127.0.0.1:1234（TEST_EMBED_MODEL 覆盖模型名）
   - StrategyForge backend running: python run.py (port 8000)
 """
 from __future__ import annotations
@@ -19,6 +22,12 @@ import requests
 
 API_BASE = "http://127.0.0.1:8000/api/forge"
 LMSTUDIO_BASE = "http://127.0.0.1:1234/v1"
+# 聊天端点可覆盖（TEST_CHAT_BASE）：本机 LM Studio 唯一聊天模型 ud 因显存
+# 耗尽无法加载（Strata 占用双 V100 ~27GB 服务同一模型），本地验证经环境变量
+# 指向 Strata；缺省保持原行为（LM Studio 供聊天）。嵌入恒走 LM Studio。
+CHAT_BASE = (os.environ.get("TEST_CHAT_BASE", "").rstrip("/") or LMSTUDIO_BASE)
+CHAT_PROVIDER = os.environ.get("TEST_CHAT_PROVIDER", "").strip() or (
+    "lmstudio" if CHAT_BASE == LMSTUDIO_BASE else "custom")
 CHAT_MODEL = os.environ.get("TEST_CHAT_MODEL", "qwen/qwen3.5-9b")
 EMBED_MODEL = os.environ.get("TEST_EMBED_MODEL", "text-embedding-embeddinggemma-300m-qat")
 
@@ -42,13 +51,21 @@ _sid: str = ""
 @pytest.fixture(scope="session")
 def setup():
     """Check LM Studio + backend, configure providers."""
-    # Check LM Studio
+    # Check chat endpoint (TEST_CHAT_BASE may point to Strata etc.)
     try:
-        r = requests.get(f"{LMSTUDIO_BASE}/models", timeout=5)
+        r = requests.get(f"{CHAT_BASE}/models", timeout=5)
         models = {m["id"] for m in r.json()["data"]}
         assert CHAT_MODEL in models, f"Chat model {CHAT_MODEL} not loaded: {sorted(models)}"
-        assert EMBED_MODEL in models, f"Embed model {EMBED_MODEL} not loaded"
-        print(f"\n  LM Studio OK: chat={CHAT_MODEL}, embed={EMBED_MODEL}")
+        print(f"\n  Chat LLM OK: {CHAT_MODEL} @ {CHAT_BASE}")
+    except requests.RequestException:
+        pytest.skip(f"Chat LLM not running at {CHAT_BASE}")
+
+    # Check LM Studio embeddings
+    try:
+        r = requests.get(f"{LMSTUDIO_BASE}/models", timeout=5)
+        embed_models = {m["id"] for m in r.json()["data"]}
+        assert EMBED_MODEL in embed_models, f"Embed model {EMBED_MODEL} not loaded"
+        print(f"  LM Studio OK: embed={EMBED_MODEL}")
     except requests.RequestException:
         pytest.skip("LM Studio not running at 127.0.0.1:1234")
 
@@ -63,8 +80,8 @@ def setup():
     # Configure
     print("\n  Configuring...")
     requests.post(f"{API_BASE}/config/llm", json={
-        "llm_base_url": LMSTUDIO_BASE, "llm_api_key": "lm-studio",
-        "llm_model": CHAT_MODEL, "provider_slug": "lmstudio", "llm_temperature": 0.3,
+        "llm_base_url": CHAT_BASE, "llm_api_key": "lm-studio",
+        "llm_model": CHAT_MODEL, "provider_slug": CHAT_PROVIDER, "llm_temperature": 0.3,
     })
     requests.post(f"{API_BASE}/config/embedding", json={
         "embedding_api_base": LMSTUDIO_BASE, "embedding_api_key": "lm-studio",
@@ -85,7 +102,7 @@ class TestPipeline:
     def test_01_config_readback(self):
         r = requests.get(f"{API_BASE}/config/llm")
         d = r.json()
-        assert d["llm_base_url"] == LMSTUDIO_BASE
+        assert d["llm_base_url"] == CHAT_BASE
         print(f"    LLM config OK: {d['llm_base_url']} model={d['llm_model']}")
 
     def test_02_providers(self):
@@ -99,7 +116,7 @@ class TestPipeline:
 
     def test_03_list_models(self):
         r = requests.post(f"{API_BASE}/config/list-models", json={
-            "base_url": LMSTUDIO_BASE, "api_key": "lm-studio",
+            "base_url": CHAT_BASE, "api_key": "lm-studio",
         })
         d = r.json()
         assert not d.get("error"), f"Error: {d.get('error')}"
@@ -109,7 +126,7 @@ class TestPipeline:
 
     def test_04_test_connection(self):
         r = requests.post(f"{API_BASE}/config/test-connection", json={
-            "base_url": LMSTUDIO_BASE, "api_key": "lm-studio",
+            "base_url": CHAT_BASE, "api_key": "lm-studio",
         })
         d = r.json()
         assert d["ok"], f"Connection test failed: {d}"
@@ -132,6 +149,14 @@ class TestPipeline:
         _sid = d["id"]
         assert d["status"] == "created"
         print(f"    Session: {_sid}")
+        # 目标必填（/start 守卫）：无 pre-goal 的会话启动被 400 拦截——与
+        # 前端"创建 → 设定目标 → 启动"链路一致。选描述性/预测型目标：
+        # 收敛判据走描述型分支（足以明确回答即收敛），e2e 可在合理轮数收束。
+        r = requests.post(f"{API_BASE}/session/{_sid}/pre-goal", json={
+            "content": "确定星辰科技与华光半导体在量子/光子芯片路线竞争中的优势走向",
+        })
+        assert r.status_code == 200, f"pre-goal failed: {r.status_code} {r.text[:200]}"
+        print(f"    Pre-goal: {r.json().get('pre_goals')}")
 
     def test_07_start_deduction(self):
         global _sid
@@ -139,7 +164,9 @@ class TestPipeline:
         print(f"    Starting deduction {_sid}...")
         r = requests.post(f"{API_BASE}/session/{_sid}/start", timeout=600)
 
-        for i in range(300):
+        # 预算 60 分钟（旧 10 分钟）：轮数已改自适应（有目标上限 100、收敛
+        # 检查判定提前收束），推理模型单轮耗时数分钟级，会话可能合法长跑
+        for i in range(1800):
             r = requests.get(f"{API_BASE}/session/{_sid}")
             s = r.json()
             if s["status"] in ("complete", "failed"):
@@ -151,7 +178,7 @@ class TestPipeline:
         s = requests.get(f"{API_BASE}/session/{_sid}").json()
         status = s["status"]
         print(f"    Done: {s['entity_count']} entities, {s['agent_count']} agents, {s['current_round']} rounds, status={status}")
-        assert status in ("complete", "failed"), "Still running after 10min"
+        assert status in ("complete", "failed"), "Still running after 60min"
         # Don't assert complete — report/graph tests will verify data
 
     def test_08_graph(self):
