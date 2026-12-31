@@ -79,6 +79,30 @@ def test_sanitize_rule_text_pure_punctuation_becomes_empty():
     assert _sanitize_rule_text(None) == ""
 
 
+def test_sanitize_rule_text_strips_markdown_and_multiline():
+    """关思考后格式违规回吐：markdown 粗体 + 多行理由段落 → 取首行准则。
+
+    实测 internal 通道回吐 "**准则：制裁之下，先固内需链再谋反制。**\n\n理由：…200字"
+    ——整段入人格 prompt 每轮消费，行为锚点失效。
+    """
+    raw = "**准则：制裁之下，先固内需链再谋反制。**\n\n理由：当前无既有准则覆盖这一模式。" \
+          "Delta已切断主要结算通道、出口企业大量违约——这是结构性冲击而非单一事件。"
+    assert _sanitize_rule_text(raw) == "制裁之下，先固内需链再谋反制"
+
+
+def test_sanitize_rule_text_caps_overlong():
+    """超长回吐限长 60 字：优先句读截断，无句读硬截。"""
+    long_with_punct = "第一条准则内容。" + "填充" * 40  # >60 字，含句号
+    out = _sanitize_rule_text(long_with_punct)
+    assert len(out) <= 60
+    long_no_punct = "无标点" * 40  # >60 字无句读
+    out2 = _sanitize_rule_text(long_no_punct)
+    assert len(out2) <= 60
+    # 句读在截断窗口内 → 句读处截断（不硬切半词；尾随句号按既有约定剥除）
+    boundary = "填" * 35 + "。" + "填" * 30
+    assert _sanitize_rule_text(boundary) == "填" * 35
+
+
 # ── 4. 描述性目标判定 ──
 
 def test_descriptive_goal_detection():

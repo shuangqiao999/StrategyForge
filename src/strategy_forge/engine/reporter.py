@@ -1120,8 +1120,8 @@ async def generate_report(
         # 极性修正），不再依赖 LLM 输出（prompt/schema 从不要求 → 恒空死链路）
         causal_summary=causal_summary_lines,
         stage_narratives=report_data.get("stage_narratives", []) or report_data.get("character_arcs", []),
-        # 修复（P2）：deviation_analysis 确无生产方（prompt/schema 从不要求），
-        # 从返回链路移除——前端死区块由他人清理。
+        # deviation_analysis 死链路已整体移除（字段/payload 键/前端区块；
+        # prompt/schema 从不要求 → 恒空，质量审查 P2）
         conclusion=conclusion,
         raw_graph_stats={"entities": session.entity_count, "relations": session.relation_count},
     )

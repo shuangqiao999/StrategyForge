@@ -61,7 +61,6 @@ interface ReportData {
   final_states?: Record<string, { name: string; metrics: Record<string, number>; history?: any[]; alive: boolean }>;
   causal_summary?: string[];
   stage_narratives?: Array<{ stage: string; round_range: string; start_state: string; key_decisions: string; causal_logic: string; end_state: string }>;
-  deviation_analysis?: Array<{ round: number; agent: string; decision: string; deviation_level: string; reason: string }>;
   conclusion?: string;
   // 修复（第二轮审计 P1-6）：客观裁决（规则包阈值确定性判定）此前只注入
   // LLM prompt 与落盘，前端零消费——权威胜负对用户不可见。
@@ -1782,28 +1781,7 @@ export default function App() {
                         )
                       )}
 
-                      {/* ── 四、偏离分析 ── */}
-                      {report.deviation_analysis && report.deviation_analysis.length > 0 && (
-                        <details open style={{ marginBottom: 18 }}>
-                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#fb923c", cursor: "pointer", borderLeft: "3px solid #fb923c", paddingLeft: 8, marginBottom: 6 }}>
-                            决策偏离分析（{report.deviation_analysis.length} 次偏离）
-                          </summary>
-                          {report.deviation_analysis.map((d: any, i: number) => (
-                            <div key={i} style={{ marginBottom: 8, background: "#0e1626", borderRadius: 6, padding: 10, borderLeft: "2px solid #fb923c" }}>
-                              <div style={{ fontWeight: 600, color: "#fcd9a8", marginBottom: 4 }}>
-                                第{d.round}轮 · {d.agent}
-                                <span style={{ fontSize: 11, marginLeft: 8, background: d.deviation_level === "显著" ? "#7c2d12" : "#422006", padding: "1px 6px", borderRadius: 4, color: d.deviation_level === "显著" ? "#fcd9a8" : "#f5b942" }}>
-                                  {d.deviation_level}偏离
-                                </span>
-                              </div>
-                              <div style={{ fontSize: 12, color: "#e8edf8", marginBottom: 2 }}>决策：{d.decision}</div>
-                              <div style={{ fontSize: 12, color: "#8fa0c2" }}>原因：{d.reason}</div>
-                            </div>
-                          ))}
-                        </details>
-                      )}
-
-                      {/* ── 五、结论 ── */}
+                      {/* ── 四、结论 ── */}
                       {report.conclusion && (
                         report.quantified ? (
                           <details open style={{ marginBottom: 18 }}>

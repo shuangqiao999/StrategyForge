@@ -116,7 +116,8 @@ class DeductionReport:
     raw_graph_stats: dict[str, Any] = field(default_factory=dict)
     causal_summary: list[str] = field(default_factory=list)
     stage_narratives: list[dict[str, Any]] = field(default_factory=list)
-    deviation_analysis: list[dict[str, Any]] = field(default_factory=list)
+    # deviation_analysis 死链路已整体移除（prompt/schema 从不要求 → 恒空；
+    # payload 键/前端区块/本字段一并清理，质量审查 P2）
     conclusion: str = ""
 
 

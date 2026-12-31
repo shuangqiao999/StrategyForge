@@ -130,7 +130,6 @@ async def main():
     print(f"  Summary: {report.summary[:100]}...")
     print(f"  Causal chains: {len(report.causal_summary)}")
     print(f"  Stage narratives: {len(report.stage_narratives)}")
-    print(f"  Deviation analysis: {len(report.deviation_analysis)}")
     print(f"  Risk alerts: {len(report.risk_alerts)}")
     print(f"  Recommendations: {len(report.recommendations)}")
     print(f"  Conclusion: {report.conclusion[:80]}...")
@@ -141,7 +140,7 @@ async def main():
         "summary": report.summary, "key_events": report.key_events,
         "risk_alerts": report.risk_alerts, "recommendations": report.recommendations,
         "causal_summary": report.causal_summary, "stage_narratives": report.stage_narratives,
-        "deviation_analysis": report.deviation_analysis, "conclusion": report.conclusion,
+        "conclusion": report.conclusion,
     }
     serialized = test_json.dumps(payload, ensure_ascii=False)
     assert isinstance(serialized, str) and len(serialized) > 100, "json serialization failed!"

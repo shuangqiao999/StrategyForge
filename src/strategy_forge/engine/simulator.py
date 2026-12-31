@@ -296,11 +296,42 @@ _META_INSTRUCTION_RE = re.compile(r'^(禁止|不应|不得|必须|应该|不要|
 # 半截准则若原样进入人格 prompt 会被每轮消费（实测"[人格演化] 以色列 新增准则:
 # 补给优先，"——逗号结尾即模型截断信号）。尾部标点不承载准则语义，剥除安全。
 _RULE_DANGLING_TAIL = "，、；：,.;:。！？!?  "
+# 准则限长：各通道 prompt 规格为单行短句（≤15-25 字），60 字已是宽限上限；
+# 超限多为关思考后的格式违规回吐（实测 internal 通道回吐 "**准则：…**\n\n理由：…200字"
+# ——整段 markdown 入人格 prompt 每轮消费，行为锚点失效）。
+_RULE_MAX_LEN = 60
+_RULE_LABEL_RE = re.compile(r"^(新准则|行为准则|准则)\s*[:：]\s*")
 
 
 def _sanitize_rule_text(text: str) -> str:
-    """剥除截断模型输出的悬挂尾部标点；剥除后不足 2 字由调用方按无调整处理。"""
-    return (text or "").strip().rstrip(_RULE_DANGLING_TAIL)
+    """准则文本护栏：markdown 剥除 → 取首个非空行 → 标签剥除 → 限长 → 尾标点剥除。
+
+    剥除后不足 2 字由调用方按无调整处理。限长优先在句读处截断（避免半截
+    准则语义尽失），无句读则硬截。
+    """
+    t = (text or "").strip()
+    # markdown 强调符/行内代码剥除（关思考后模型偶发回吐 **粗体**）
+    t = t.replace("**", "").replace("`", "")
+    # 多行回吐只取首个非空行（准则规格：一行短句）
+    for line in t.splitlines():
+        line = line.strip()
+        if line:
+            t = line
+            break
+    # "准则：" 类标签剥除
+    t = _RULE_LABEL_RE.sub("", t).strip()
+    # 限长：优先在句读处截断
+    if len(t) > _RULE_MAX_LEN:
+        cut = t[:_RULE_MAX_LEN]
+        for p in "。！？!?；;":
+            idx = cut.rfind(p)
+            if idx >= _RULE_MAX_LEN // 2:
+                cut = cut[:idx + 1]
+                break
+        else:
+            cut = cut.rstrip(_RULE_DANGLING_TAIL)
+        t = cut
+    return t.rstrip(_RULE_DANGLING_TAIL)
 
 
 class SimulationEngine:
@@ -1686,7 +1717,18 @@ class SimulationEngine:
         try:
             resp = await client.chat(
                 [Message(role="user", content=prompt)],
-                system="你是潜意识分析师，输出简短行为准则或'无需调整'。",
+                # 空值纪律（关思考后合规偏差修复）：无 CoT 的模型有"总要产出点
+                # 什么"倾向，产出率从 27% 翻转 100%——3 个准则槽位每轮轮转，
+                # 行为锚点失去跨轮连续性（D4 纠错 churn 连带上升）。硬判据把
+                # "无需调整"从兜底选项提为默认选项。
+                # emotional/deep/reconstruct 模板本身要求必产出（本能应激/
+                # 价值观重构），不适用闸门，维持原 system。
+                system=(
+                    "你是潜意识分析师。仅当新准则会改变该角色未来多轮的"
+                    "长期最优行为时才输出准则；影响仅限当下、或与现有准则"
+                    "重复、或不确定时，一律只输出'无需调整'。"
+                ) if mode not in ("emotional", "deep", "reconstruct") else
+                "你是潜意识分析师，输出简短行为准则或'无需调整'。",
                 temperature=0.3 if mode != "emotional" else 0.5,
                 max_tokens=_mt,
                 # 辅助微调用（≤400 字准则输出，护栏齐全）：强制关思考，
@@ -2569,7 +2611,16 @@ class SimulationEngine:
         try:
             resp = await client.chat(
                 [Message(role="user", content=prompt)],
-                system="你是潜意识分析师，输出简短行为准则或'无需调整'。",
+                # 空值纪律（同 _reflect_narrative 注）：关思考后的合规偏差
+                # 使产出率 1%→98%，硬判据恢复"无需调整"为默认选项。
+                # emotional/deep 模板本身要求必产出（本能应激/指标告急重构），
+                # 不适用闸门，维持原 system。
+                system=(
+                    "你是潜意识分析师。仅当新准则会改变该角色未来多轮的"
+                    "长期最优行为时才输出准则；影响仅限当下、或与现有准则"
+                    "重复、或不确定时，一律只输出'无需调整'。"
+                ) if mode not in ("emotional", "deep") else
+                "你是潜意识分析师，输出简短行为准则或'无需调整'。",
                 temperature=_temp, max_tokens=_mt,
                 # 辅助微调用：强制关思考（同 _reflect_narrative 注）。
                 # 叙事 _narrate_round 不在此列——用户可见散文保留全局开关质量档

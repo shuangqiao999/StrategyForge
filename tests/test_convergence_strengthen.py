@@ -120,6 +120,7 @@ def _run_phase4(config, pre_goals, *, total_rounds_session,
     orch._goal_converged = False
     orch._goal_converged_round = 0
     orch._goal_check_count = 0
+    orch._goal_resolved_streak = 0
     orch._goal_last_gap = ""
     orch._goal_resolution = ""
     orch._best_effort = False
@@ -128,6 +129,9 @@ def _run_phase4(config, pre_goals, *, total_rounds_session,
 
     async def _fake_check(rounds, round_no=0):
         orch._check_calls.append(round_no)
+        if isinstance(check_result, list):
+            # 序列结果：按调用序消费，末项重复（验证确认闸门连击/重置用）
+            return check_result[min(len(orch._check_calls) - 1, len(check_result) - 1)]
         return check_result
 
     async def _fake_best(rounds):
@@ -192,12 +196,12 @@ def test_best_effort_verdict_applied_at_cap():
 
 
 def test_best_effort_skipped_when_converged():
-    """已收敛会话（第 3 轮判定通过提前收束）不触发兜底裁决。"""
+    """已收敛会话（第 3 轮判定通过、第 4 轮复核通过 → 收束）不触发兜底裁决。"""
     orch = _run_phase4({"total_rounds": 6}, ["核心问题"], total_rounds_session=6,
                        check_result=(True, "明确答案"),
                        best_effort=("兜底不该触发", "低"))
     assert orch._goal_converged is True
-    assert orch._goal_converged_round == 3
+    assert orch._goal_converged_round == 4  # 确认闸门：连续两次通过（3→4 轮）
     assert orch._goal_resolution == "明确答案"
     assert orch._best_effort is False
 
@@ -229,13 +233,27 @@ def test_per_round_check_starts_at_third_round():
     assert orch._check_calls == [3, 4]
 
 
-def test_per_round_check_converges_immediately():
-    """每轮判定：100 轮会话第 3 轮裁判通过 → 立即收束，仅判定一次。"""
+def test_per_round_check_converges_after_confirmation():
+    """每轮判定 + 确认闸门：100 轮会话第 3 轮裁判通过 → 第 4 轮复核通过
+    才收束，判定两次。单次利好判定不立即收束（防假阳性早收——实测 3 轮
+    会话首次检查即通过产出单薄报告）。"""
     orch = _run_phase4({"total_rounds": 100}, ["核心问题"], total_rounds_session=100,
                        check_result=(True, "明确答案"))
     assert orch._goal_converged is True
-    assert orch._goal_converged_round == 3
-    assert orch._check_calls == [3]
+    assert orch._goal_converged_round == 4
+    assert orch._check_calls == [3, 4]
+
+
+def test_resolved_streak_resets_on_fail():
+    """确认闸门：第 3 轮通过 → 第 4 轮未通过 → 连击重置；第 5-6 轮连续
+    通过才收束（假阳性被拦下，真收敛不被延误超过一轮复核）。"""
+    results = [(True, "答案A"), (False, "缺口"), (True, "答案B"), (True, "答案C")]
+    orch = _run_phase4({"total_rounds": 20}, ["核心问题"], total_rounds_session=20,
+                       check_result=results)
+    assert orch._goal_converged is True
+    assert orch._goal_converged_round == 6
+    assert orch._goal_resolution == "答案C"
+    assert orch._check_calls == [3, 4, 5, 6]
 
 
 def test_director_feedback_throttled_every_5_rounds():

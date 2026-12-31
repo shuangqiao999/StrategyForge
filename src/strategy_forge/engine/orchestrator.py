@@ -65,8 +65,15 @@ _ADAPTIVE_NOGOAL_MAX = 20
 # 检查点才收束，上限提到 100 后空转浪费同比放大；且 interval 与 total_rounds
 # 联动（total_rounds//10），大轮数会话每 10 轮才判一次，系统性错过早收窗口。
 # 现自第 _FIRST_CONV_CHECK_ROUND 轮起每轮判定（保留前 2 轮观察——早期事件
-# 信息过少，裁判判定噪声大），判定即收敛立即收束。
+# 信息过少，裁判判定噪声大），判定通过且经确认闸门复核后收束（见下）。
 _FIRST_CONV_CHECK_ROUND = 3
+
+# ── 收敛确认闸门 ──
+# 单次"resolved"判定可能是裁判噪声：实测同材料三次推演 3/13/17 轮早停，
+# 其中 3 轮会话首次检查即通过（checks=1），报告覆盖度明显单薄（39 个行动）。
+# 现要求连续 _CONV_CONFIRM_STREAK 次判定一致通过才收束——一次性利好信号
+# 仅作记录，下一轮复核；代价至多一轮，换取对假阳性收敛的稳健性。
+_CONV_CONFIRM_STREAK = 2
 
 # 导演反馈节流：每轮判定下若每次失败都注入会刷屏事件记忆（100 轮会话 ≈ 100
 # 条高优先干预，淹没 agents 自身事件、干扰正常推演）。注入节流为每
@@ -348,6 +355,7 @@ class DeductionOrchestrator:
         self._goal_converged: bool = False
         self._goal_converged_round: int = 0
         self._goal_check_count: int = 0
+        self._goal_resolved_streak: int = 0  # 连续 resolved 判定计数（确认闸门）
         self._goal_last_gap: str = ""
         # 上限兜底方向性裁决（收敛强化 L3）：推演到上限仍未收敛时追加一次
         # 最宽判据裁决，报告呈现"方向性结论"而非只有"未收敛+缺口"
@@ -1402,14 +1410,26 @@ class DeductionOrchestrator:
                 self._goal_check_count = getattr(self, "_goal_check_count", 0) + 1
                 resolved, verdict = await self._check_goal_convergence(rounds, rnd)
                 if resolved:
-                    self._goal_resolution = verdict
-                    self._goal_converged = True
-                    self._goal_converged_round = rnd
+                    # 确认闸门：单次利好判定可能是裁判噪声，连续两次一致才收束
+                    # （防一次性假阳性早收导致报告单薄，见 _CONV_CONFIRM_STREAK）。
+                    # getattr 兜底：object.__new__ 构造的最小实例可能未跑 __init__。
+                    self._goal_resolved_streak = getattr(self, "_goal_resolved_streak", 0) + 1
+                    if self._goal_resolved_streak >= _CONV_CONFIRM_STREAK:
+                        self._goal_resolution = verdict
+                        self._goal_converged = True
+                        self._goal_converged_round = rnd
+                        self._log("simulation",
+                                  f"目标收敛检查(第{rnd}轮): 核心问题已有明确答案"
+                                  f"（连续{self._goal_resolved_streak}次确认），提前收束 — {verdict}")
+                        break
                     self._log("simulation",
-                              f"目标收敛检查(第{rnd}轮): 核心问题已有明确答案，提前收束 — {verdict}")
-                    break
-                self._goal_last_gap = verdict or ""
-                if verdict:
+                              f"目标收敛检查(第{rnd}轮): 出现收敛信号"
+                              f"（{self._goal_resolved_streak}/{_CONV_CONFIRM_STREAK}次确认），"
+                              f"下一轮复核 — {verdict}")
+                else:
+                    self._goal_resolved_streak = 0
+                    self._goal_last_gap = verdict or ""
+                if verdict and not resolved:
                     self._log("simulation", f"目标收敛检查(第{rnd}轮): 尚未收敛 — {verdict}")
                     # 导演反馈闭环：把"缺失的决定性事件"注入后续轮次，
                     # 推动局势向可判定演进（只提示缺什么，不指定谁该赢）。
@@ -1540,18 +1560,21 @@ class DeductionOrchestrator:
             f"## 核心问题\n{goals_text}\n\n"
             "## 近期事件\n" + "\n".join(events[-40:]) + "\n\n"
             '## 输出 JSON（纯 JSON）\n'
-            '{"resolved": true或false, "verdict": "若已收敛：明确答案+关键依据(80字内)；'
-            '若未收敛：还缺什么决定性事件(40字内)"}'
+            '{"resolved": true或false, "verdict": "若已收敛：明确答案+关键依据(150字内，'
+            '务必完整成句，禁止写半句)；若未收敛：还缺什么决定性事件(40字内)"}'
         )
         try:
             client = LLMClient()
             resp = await client.chat_json(
                 [Message(role="user", content=prompt)],
                 system="你是推演收敛判定裁判，只输出 JSON。",
-                schema_name="convergence", temperature=0.2, max_tokens=300)
+                # max_tokens/切片放宽：旧值 300/[:200] 使多点格局判词被砍成
+                # 半句（"…停火路线图进入"截断实例）——判词是报告结论的门面，
+                # 宁可多花 token 不可断句。
+                schema_name="convergence", temperature=0.2, max_tokens=600)
             data = extract_json(extract_text(resp))
             if isinstance(data, dict):
-                return bool(data.get("resolved")), str(data.get("verdict", ""))[:200]
+                return bool(data.get("resolved")), str(data.get("verdict", ""))[:400]
         except Exception as e:
             logger.debug("[Orchestrator] 目标收敛判定失败(忽略): %s", e)
         return False, ""
@@ -1585,7 +1608,7 @@ class DeductionOrchestrator:
             f"## 核心问题\n{goals_text}\n\n"
             "## 近期事件\n" + "\n".join(events[-40:]) + "\n\n"
             "## 输出 JSON（纯 JSON）\n"
-            '{"verdict": "方向性判断+关键依据(100字内)", '
+            '{"verdict": "方向性判断+关键依据(150字内，务必完整成句，禁止写半句)", '
             '"confidence": "高/中/低", '
             '"missing": "仍缺失的决定性事件(40字内，无则空字符串)"}'
         )
@@ -1594,10 +1617,11 @@ class DeductionOrchestrator:
             resp = await client.chat_json(
                 [Message(role="user", content=prompt)],
                 system="你是推演总裁判，只输出 JSON。",
-                schema_name="best_effort_verdict", temperature=0.2, max_tokens=400)
+                # 放宽同 _check_goal_convergence：旧值 400/[:200] 会砍出半句
+                schema_name="best_effort_verdict", temperature=0.2, max_tokens=600)
             data = extract_json(extract_text(resp))
             if isinstance(data, dict):
-                verdict = str(data.get("verdict", ""))[:200]
+                verdict = str(data.get("verdict", ""))[:400]
                 if verdict:
                     missing = str(data.get("missing", ""))[:60]
                     if missing:
@@ -1683,7 +1707,6 @@ class DeductionOrchestrator:
             "recommendations": report.recommendations,
             "causal_summary": report.causal_summary,
             "stage_narratives": report.stage_narratives,
-            "deviation_analysis": report.deviation_analysis,
             "conclusion": report.conclusion,
         }
         # 阶段 3：模拟模式随报告落盘——前端/API 可明示本报告按胜负框架

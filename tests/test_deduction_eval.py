@@ -223,6 +223,60 @@ def test_score_from_payload_legacy():
     assert "叙事-裁决一致性" in names and "结果合理性" in names
 
 
+# ── 无指标层分叉（质量审查修复：叙事域结构性误罚）──
+
+def test_narrative_session_metric_dims_excluded():
+    """叙事域会话（states 恒空、无行动标记、决定性变化结构性为零）→ D2/D5 剔除。
+
+    旧版对此类会话恒给 35/50（强断言必然"无背书"、零决定性变化是必然），
+    quality 恒卡 54.5/"较差"毫无区分度——三个 forecast 会话实测即此病灶。
+    """
+    actions = [SimulationAction(agent_id="a", action_type="decision",
+                                content="封锁霍尔木兹海峡完成")]
+    rounds = [SimulationRound(round_number=i, actions=actions) for i in range(1, 14)]
+    q = evaluate_deduction(rounds, {}, verdict=None,
+                           pre_goals=["6个月后的世界局势"],
+                           simulation_mode="forecast")
+    names = {d["name"] for d in q["dimensions"]}
+    assert "行动-指标耦合" not in names
+    assert "机制效率" not in names
+    assert "推演充分度" in names  # 替代维度顶上
+    assert any("无量化指标层" in f for f in q["flags"])
+
+
+def test_narrative_thin_session_flagged():
+    """3 轮早收（覆盖单薄）→ 充分度低分 + 过早收敛告警。
+
+    旧评分卡区分不出的恰是这种会话（与 13 轮会话同被误罚成 54.5）。
+    """
+    actions = [SimulationAction(agent_id="a", action_type="decision",
+                                content="继续观察局势")]
+    rounds = [SimulationRound(round_number=i, actions=actions) for i in (1, 2, 3)]
+    q = evaluate_deduction(rounds, {}, verdict=None)
+    d = _dim(q, "推演充分度")
+    assert d["score"] == 50.0
+    assert any("过早收敛" in f for f in d["flags"])
+
+
+def test_score_from_payload_narrative_legacy_stats():
+    """存量叙事 payload（action_stats 无 metric_layer/rounds_executed、
+    无 final_states）→ 重评按同口径推断无指标层：D2/D5 剔除、充分度按
+    converged_round 顶上（消除存量会话重评误罚）。"""
+    payload = {
+        "summary": "局势演进中……", "conclusion": "",
+        "simulation_mode": "forecast",
+        "goal_resolution": {"goals": ["6个月后的世界局势"], "converged": True,
+                            "checks": 4, "converged_round": 3},
+        "action_stats": {"total": 39, "strong_claims": 5, "decisive_changes": 0,
+                         "marked": 0, "marked_claims": 0, "overclaims": 0},
+    }
+    q = score_from_payload(payload)
+    names = {d["name"] for d in q["dimensions"]}
+    assert "行动-指标耦合" not in names and "机制效率" not in names
+    assert "推演充分度" in names
+    assert _dim(q, "推演充分度")["score"] == 50.0  # converged_round=3 → 覆盖单薄
+
+
 # ── 阶段 2：行动级叙事-结果一致性标记 ──
 
 def test_mark_action_outcome_verdicts():

@@ -20,6 +20,12 @@ ODE / 导演反馈）都是凭信仰添加的。本模块给出确定性质量�
 客观裁决降级为量化参照，不再误报"低报/模式错配"。旧 payload 无该键
 默认 game（旧语义不变，回测可比）。
 
+无指标层分叉（质量审查修复）：叙事域会话没有量化指标层（states 恒空、
+决定性指标变化结构性为零），D2/D5 旧版对其恒给 35/50 结构性误罚——
+三个 forecast 会话 quality 分毫不差 54.5/"较差"、毫无区分度即此病灶。
+现 compute_action_stats 产出 metric_layer 标记：False 时 D2/D5 剔除，
+改评维度 6"推演充分度"（轮数 × 行动密度，过早收敛的单薄报告会被标出）。
+
 设计原则：
   - 纯函数：输入推演产物（rounds/states/verdict/报告文本），输出评分卡；
     不调用 LLM，不产生新的不确定性（评估器自身绝不能成为新的噪声源）。
@@ -29,6 +35,7 @@ ODE / 导演反馈）都是凭信仰添加的。本模块给出确定性质量�
 """
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 # 强结果断言关键词：叙事出现这些词即声称某事已成，须有真实指标变化背书。
@@ -47,6 +54,7 @@ _DIM_WEIGHTS = {
     "outcome": 0.20,
     "goal_mode": 0.15,
     "mechanism": 0.10,
+    "sufficiency": 0.10,  # 无量化层会话的替代维度（推演充分度）
 }
 
 
@@ -136,7 +144,11 @@ def compute_action_stats(rounds: list, states: dict) -> dict:
     marked = 0
     marked_claims = 0
     overclaims = 0
+    rounds_executed = 0
     for r in rounds or []:
+        _rn = r.get("round_number", 0) if isinstance(r, dict) else getattr(r, "round_number", 0)
+        with contextlib.suppress(TypeError, ValueError):
+            rounds_executed = max(rounds_executed, int(_rn))
         for a in _round_actions(r):
             total += 1
             content = str(_act_field(a, "content", "") or "")
@@ -158,8 +170,17 @@ def compute_action_stats(rounds: list, states: dict) -> dict:
                     decisive += 1
             except (TypeError, ValueError, AttributeError):
                 continue
+    # metric_layer：本会话是否存在量化指标层。叙事域会话 states 恒空且
+    # 行动无 outcome 标记（mark_action_outcome 仅量化路径调用），决定性
+    # 指标变化结构性为零——D2/D5 旧版按"行动空转/叙事跑在机制前"误罚
+    # （三个 forecast 会话 quality 恒 54.5/较差 即此病灶）。metric_layer=False
+    # 时 D2/D5 剔除，改评 _dim_sufficiency。判据取 states 非空 **或** 存在
+    # 逐行动标记（任一即量化路径）；payload 无 states 的旧报告按
+    # final_states 键同判（score_from_payload 传入）。
     return {"total": total, "strong_claims": claims, "decisive_changes": decisive,
-            "marked": marked, "marked_claims": marked_claims, "overclaims": overclaims}
+            "marked": marked, "marked_claims": marked_claims, "overclaims": overclaims,
+            "rounds_executed": rounds_executed or len(rounds or []),
+            "metric_layer": bool(states) or marked > 0}
 
 
 # ── 维度 1：叙事-裁决一致性 ──
@@ -211,8 +232,12 @@ def _dim_action_metric(stats: dict) -> dict | None:
     比率，会掩盖严重过度声称。旧 payload（action_stats 无 marked_claims
     字段）退回旧分母（全部标记行动），保持历史回测可比。
     无任何行动（total==0）时返回 None——没有行动就无从评估。
+    无量化指标层（metric_layer=False，叙事域会话）时返回 None——"决定性
+    指标变化"结构性为零，强断言必然"无背书"，属结构性误罚而非质量问题。
     """
     if int(stats.get("total", 0)) == 0:
+        return None
+    if not stats.get("metric_layer", True):
         return None
     marked = int(stats.get("marked", 0))
     if marked > 0:
@@ -338,10 +363,16 @@ def _dim_goal_mode(pre_goals: list | None, verdict: dict | None,
 # ── 维度 5：机制效率 ──
 
 def _dim_mechanism(stats: dict) -> dict | None:
-    """行动量是否产出决定性变化（空转检测）。无动作返回 None。"""
+    """行动量是否产出决定性变化（空转检测）。无动作返回 None。
+
+    无量化指标层（metric_layer=False）时返回 None——零决定性变化是
+    结构性必然而非空转（同 _dim_action_metric 注）。
+    """
     a = int(stats.get("total", 0))
     m = int(stats.get("decisive_changes", 0))
     if a == 0:
+        return None
+    if not stats.get("metric_layer", True):
         return None
     flags: list[str] = []
     if m == 0:
@@ -355,6 +386,37 @@ def _dim_mechanism(stats: dict) -> dict | None:
     else:
         score = 85.0
     return {"score": score, "flags": flags}
+
+
+# ── 维度 6：推演充分度（无量化层会话的替代维度）──
+
+def _dim_sufficiency(stats: dict) -> dict | None:
+    """无指标层会话（叙事域）的"推演深度够不够"评估。
+
+    D2/D5 依赖指标层、无指标层时整体剔除，本维度顶上：轮数 × 行动密度。
+    实测病灶：3 轮早收会话（39 个行动）与 13/17 轮会话在旧评分卡上同被
+    结构性误罚成 54.5/较差，毫无区分度——过早收敛的单薄报告恰恰最需要
+    被质量信号标出来。有指标层会话不评本维度（D2/D5 已覆盖深度信号，
+    避免重复计分）。
+    """
+    rnds = int(stats.get("rounds_executed", 0) or 0)
+    a = int(stats.get("total", 0))
+    if rnds <= 0 and a == 0:
+        return None
+    apr = a / rnds if rnds else 0.0
+    flags: list[str] = []
+    if rnds and rnds < 4:
+        score = 50.0
+        flags.append(f"推演仅 {rnds} 轮即收束（{a} 个行动，{apr:.1f} 个/轮）——"
+                     f"覆盖单薄，核查是否过早收敛")
+    elif rnds and apr < 3:
+        score = 65.0
+        flags.append(f"行动密度偏低（{apr:.1f} 个/轮 × {rnds} 轮）——推演深度有限")
+    else:
+        score = 85.0
+        if rnds:
+            flags.append(f"{rnds} 轮 / {a} 个行动（{apr:.1f} 个/轮）——覆盖充分")
+    return {"score": round(score, 1), "flags": flags}
 
 
 # ── 汇总 ──
@@ -382,6 +444,10 @@ def _assemble(dims: list[tuple[str, str, dict | None]], stats: dict) -> dict:
         for name, k, res in active
     ]
     flags = [f for _, _, res in active for f in res["flags"]]
+    # 无指标层会话的评分卡透明化：明示哪些维度被剔除、为什么
+    if stats and stats.get("metric_layer") is False:
+        flags.insert(0, "无量化指标层（叙事域会话）——行动-指标耦合/机制效率"
+                        "不可评已剔除，改评推演充分度")
     return {"overall": round(overall, 1), "grade": _grade(overall),
             "dimensions": dimensions, "flags": flags, "stats": stats}
 
@@ -422,6 +488,10 @@ def evaluate_deduction(
          _dim_goal_mode(pre_goals, verdict, goal_resolution, simulation_mode)),
         ("机制效率", "mechanism", _dim_mechanism(stats)),
     ]
+    if not stats.get("metric_layer", True):
+        # 无量化层会话：D2/D5 已剔除，推演充分度顶上（避免重复计分，
+        # 有指标层会话不加此维度）
+        dims.append(("推演充分度", "sufficiency", _dim_sufficiency(stats)))
     return _assemble(dims, stats)
 
 
@@ -439,6 +509,19 @@ def score_from_payload(payload: dict) -> dict:
     has_stats = isinstance(payload.get("action_stats"), dict)
     stats = payload.get("action_stats") if has_stats else compute_action_stats([], final_states)
     gr = payload.get("goal_resolution") or {}
+    # 旧落盘 action_stats 无 metric_layer/rounds_executed 键（本修复前生成）：
+    # 按同口径推断——叙事 payload 无 final_states 且无行动标记 → 无指标层
+    # （消除存量会话重评时的同一误罚）；量化 payload 有 final_states → 旧语义。
+    # 轮数取 converged_round（收敛轮次 ≈ 实际运行轮数），供充分度维度评估。
+    if "metric_layer" not in stats or "rounds_executed" not in stats:
+        _patch = dict(stats)
+        if "metric_layer" not in _patch:
+            _patch["metric_layer"] = bool(final_states) or int(_patch.get("marked", 0)) > 0
+        if "rounds_executed" not in _patch and isinstance(gr, dict):
+            _cr = int(gr.get("converged_round", 0) or 0)
+            if _cr > 0:
+                _patch["rounds_executed"] = _cr
+        stats = _patch
     pre_goals = gr.get("goals") if isinstance(gr, dict) else None
     simulation_mode = str(payload.get("simulation_mode") or "game")
     report_text = f"{payload.get('summary', '') or ''}\n{payload.get('conclusion', '') or ''}"
@@ -451,4 +534,6 @@ def score_from_payload(payload: dict) -> dict:
          _dim_goal_mode(pre_goals, verdict, gr, simulation_mode)),
         ("机制效率", "mechanism", _dim_mechanism(stats) if has_stats else None),
     ]
+    if not stats.get("metric_layer", True):
+        dims.append(("推演充分度", "sufficiency", _dim_sufficiency(stats)))
     return _assemble(dims, stats)

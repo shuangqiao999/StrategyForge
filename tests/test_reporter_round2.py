@@ -248,7 +248,7 @@ def test_narrative_mode_agent_names_and_settlement_parens(monkeypatch):
     # 注：此处无量化配置，极性不可得 → 兜底空集合（旧口径），极性修正见
     # test_causal_polarity_* 两测。
     assert rep.causal_summary and "疲劳度" in rep.causal_summary[0]
-    assert rep.deviation_analysis == [], "deviation_analysis 死链路已移除"
+    assert not hasattr(rep, "deviation_analysis"), "deviation_analysis 死链路已整体移除"
     assert rep.summary == "完整正文"
 
 
