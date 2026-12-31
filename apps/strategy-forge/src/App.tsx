@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import ForceGraph3D from "react-force-graph-3d";
 
 const API_BASE = import.meta.env.DEV
@@ -1180,6 +1180,16 @@ export default function App() {
 
   const selected = sessions.find(s => s.id === selectedId);
 
+  // 实体图 类型→颜色：按图中实际出现的类型首次出现顺序分配（10 色板）。
+  // 旧版 hash(group)%5 会让不同实体类型撞同色且无图例，类型语义实际丢失。
+  const typeColorMap = useMemo(() => {
+    const palette = ["#93a4fb", "#f5b942", "#34d399", "#a78bfa", "#fda4af", "#38bdf8", "#fb923c", "#4ade80", "#e879f9", "#facc15"];
+    const types = [...new Set((graphData?.nodes || []).map(n => n.type || "未知"))];
+    const map = new Map<string, string>();
+    types.forEach((t, i) => map.set(t, palette[i % palette.length]));
+    return { map, types };
+  }, [graphData]);
+
   return (
     <div className="grid h-full overflow-hidden" style={{ gridTemplateColumns: "320px 1fr" }}>
       {/* 修复（F3）：后端不可达时的全局可见提示（轮询 20 次失败后出现） */}
@@ -1583,17 +1593,13 @@ export default function App() {
                       ref={graphRef}
                       graphData={{
                         nodes: graphData.nodes.map(n => ({ id: n.id, name: n.name, group: n.type, desc: n.description })),
-                        links: graphData.links.map(l => ({ source: l.source, target: l.target, value: l.relation })),
+                        links: graphData.links.map(l => ({ source: l.source, target: l.target, value: l.relation, weight: l.weight })),
                       }}
-                      nodeLabel={(n: any) => `${n.name}\n${n.group}`}
-                      nodeColor={(n: any) => {
-                        const palette = ["#93a4fb", "#f5b942", "#34d399", "#a78bfa", "#fda4af"];
-                        const hash = [...(n.group || "")].reduce((h, c) => h + c.charCodeAt(0), 0);
-                        return palette[hash % palette.length];
-                      }}
+                      nodeLabel={(n: any) => `${n.name}\n${n.group}${n.desc ? `\n${String(n.desc).slice(0, 60)}` : ""}`}
+                      nodeColor={(n: any) => typeColorMap.map.get(n.group) || "#8fa0c2"}
                       nodeVal={(n: any) => (graphData.links.filter(l => l.source === n.id || l.target === n.id).length || 1) * 2}
                       linkLabel={(l: any) => String(l.value)}
-                      linkWidth={0.5}
+                      linkWidth={(l: any) => Math.max(0.5, Math.min(4, 0.5 + (Number(l.weight) || 1)))}
                       backgroundColor="#0a0f1e"
                     />
                     <div style={{ position: "absolute", top: 8, right: 8, display: "flex", flexDirection: "column", gap: 4, zIndex: 10 }}>
@@ -1606,6 +1612,13 @@ export default function App() {
                           style={{ width: 28, height: 28, borderRadius: 4, cursor: "pointer", background: "rgba(6,10,20,0.78)", color: "#e8edf8", border: "1px solid #223050", fontSize: 14, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
                           {b.label}
                         </button>
+                      ))}
+                    </div>
+                    <div style={{ position: "absolute", top: 8, left: 8, display: "flex", flexDirection: "column", gap: 3, zIndex: 10, background: "rgba(6,10,20,0.78)", border: "1px solid #223050", borderRadius: 6, padding: "6px 8px" }}>
+                      {typeColorMap.types.map(t => (
+                        <span key={t} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#c8d3ea" }}>
+                          <span style={{ width: 8, height: 8, borderRadius: 2, background: typeColorMap.map.get(t), flexShrink: 0 }} />{t}
+                        </span>
                       ))}
                     </div>
                   </div>
@@ -2144,11 +2157,12 @@ export default function App() {
                              ref={causalGraphRef}
                              graphData={{
                                nodes: causal.nodes.map(n => ({ id: n.id, name: n.label, group: n.kind })),
-                               links: causal.links.map(l => ({ source: l.source, target: l.target, value: l.label })),
+                               links: causal.links.map(l => ({ source: l.source, target: l.target, value: l.label, type: l.type })),
                              }}
                              nodeLabel={(n: any) => `${n.name}\n${n.group}`}
                              nodeColor={(n: any) => n.group === "agent" ? "#6d7ffb" : n.group === "event" ? "#a78bfa" : "#f5b942"}
                              linkLabel={(l: any) => String(l.value)}
+                             linkColor={(l: any) => l.type === "ACTED" ? "#5b6a8c" : "#f5b942"}
                              linkDirectionalArrowLength={3}
                              backgroundColor="#0a0f1e"
                              onNodeClick={(n: any) => setSelectedCausalNode(n ? n.id : null)}
@@ -2165,6 +2179,19 @@ export default function App() {
                                  {b.label}
                                </button>
                              ))}
+                           </div>
+                           <div style={{ position: "absolute", top: 8, left: 8, display: "flex", flexDirection: "column", gap: 3, zIndex: 10, background: "rgba(6,10,20,0.78)", border: "1px solid #223050", borderRadius: 6, padding: "6px 8px" }}>
+                             {[["#6d7ffb", "智能体"], ["#a78bfa", "事件"], ["#f5b942", "实体"]].map(([c, t]) => (
+                               <span key={t} style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#c8d3ea" }}>
+                                 <span style={{ width: 8, height: 8, borderRadius: "50%", background: c, flexShrink: 0 }} />{t}
+                               </span>
+                             ))}
+                             <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#c8d3ea", marginTop: 2 }}>
+                               <span style={{ width: 12, height: 2, background: "#5b6a8c", flexShrink: 0 }} />ACTED 行动
+                             </span>
+                             <span style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: "#c8d3ea" }}>
+                               <span style={{ width: 12, height: 2, background: "#f5b942", flexShrink: 0 }} />CAUSED 因果（指标±量）
+                             </span>
                            </div>
                          </div>
                          {selectedCausalNode && (
