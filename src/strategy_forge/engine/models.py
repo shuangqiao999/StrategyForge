@@ -157,24 +157,40 @@ class EntityState:
     _pending_delays: list[dict[str, Any]] = field(default_factory=list)
 
     def schedule_delays(self, current_round: int, delay_rounds: int,
-                        effects: dict[str, float]) -> None:
-        """调度延迟效应：在 current_round + delay_rounds 轮结算。"""
+                        effects: dict[str, float], src: dict[str, Any] | None = None) -> None:
+        """调度延迟效应：在 current_round + delay_rounds 轮结算。
+
+        src：因果归因载荷（如 {"agent_id": ..., "action": ..., "round": ...}），
+        到期结算时 simulator 据此回溯源事件写 CAUSED 边——延迟后果不再
+        游离于因果图之外（终局状态变化量 > 因果图可解释量的缺口）。
+        """
         self._pending_delays.append({
             "apply_round": current_round + int(delay_rounds),
             "effects": dict(effects),
+            "src": dict(src or {}),
         })
+        if not hasattr(self, "_last_fired"):
+            self._last_fired: list[dict[str, Any]] = []
 
     def resolve_delays(self, current_round: int) -> dict[str, float]:
-        """返回本轮到期的延迟效应累加结果，移除已结算项。"""
+        """返回本轮到期的延迟效应累加结果，移除已结算项。
+
+        副作用：_last_fired 记录本轮到期项（src + effects），供调用方写因果边；
+        无归因 src 的项不入列（保持旧行为语义）。
+        """
         result: dict[str, float] = {}
         remaining: list[dict[str, Any]] = []
+        fired: list[dict[str, Any]] = []
         for item in self._pending_delays:
             if item["apply_round"] <= current_round:
                 for k, v in item["effects"].items():
                     result[k] = result.get(k, 0.0) + v
+                if item.get("src"):
+                    fired.append({"src": item["src"], "effects": dict(item["effects"])})
             else:
                 remaining.append(item)
         self._pending_delays = remaining
+        self._last_fired = fired
         return result
 
     def flush_delays(self) -> dict[str, float]:
@@ -183,12 +199,17 @@ class EntityState:
         修复（P3）：apply_round 超过 total_rounds 的延迟在正常 resolve_delays
         语义下永远不会到期，旧版静默丢失（如末轮调度的"2 轮后生效"效应）。
         推演结束时由 simulator 调用，确保已调度的后果不会无声蒸发。
+        冲刷项同样入 _last_fired（带 src 者），因果边与结算口径一致。
         """
         result: dict[str, float] = {}
+        fired: list[dict[str, Any]] = []
         for item in self._pending_delays:
             for k, v in item["effects"].items():
                 result[k] = result.get(k, 0.0) + v
+            if item.get("src"):
+                fired.append({"src": item["src"], "effects": dict(item["effects"])})
         self._pending_delays = []
+        self._last_fired = fired
         return result
 
     def get_metric(self, name: str) -> float:

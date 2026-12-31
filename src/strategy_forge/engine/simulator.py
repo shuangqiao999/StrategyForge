@@ -2762,7 +2762,34 @@ class SimulationEngine:
                     except (TypeError, ValueError):
                         continue
                 if eff:
-                    states[actor].schedule_delays(round_number, dr, eff)
+                    states[actor].schedule_delays(
+                        round_number, dr, eff,
+                        src={"agent_id": actor, "action": action, "round": round_number})
+
+    def _write_delay_causal(self, target_id: str, fired: list) -> None:
+        """延迟效应到期归因：回溯源事件写 CAUSED 边。
+
+        延迟后果此前只进状态结算、不进因果图（终局状态变化量大于因果图
+        可解释量）。源事件按 (agent_id, round) 唯一定位——每 agent 每轮仅
+        一个事件节点；缺失时（resume 裁剪等）跳过并记 debug，不阻断结算。
+        """
+        if not self._persist_events or self.graph is None or not fired:
+            return
+        try:
+            for item in fired:
+                src = item.get("src") or {}
+                aid = src.get("agent_id", "")
+                rnd = src.get("round")
+                if not aid or rnd is None:
+                    continue
+                eid = self.graph.find_event_by_agent_round(aid, int(rnd))
+                if not eid:
+                    logger.debug("[Simulator] 延迟因果归因跳过：源事件缺失 agent=%s round=%s", aid, rnd)
+                    continue
+                for metric, amount in (item.get("effects") or {}).items():
+                    self.graph.add_caused(eid, target_id, metric, float(amount))
+        except Exception as e:
+            logger.warning("[Simulator] 延迟效应因果边写入失败: %s", e)
 
     def _flush_final_delays(self, re_engine: Any, states: dict[str, Any],
                             round_number: int, ranges: dict[str, Any],
@@ -2786,6 +2813,10 @@ class SimulationEngine:
             flush_d = st.flush_delays()
             if flush_d:
                 st.apply_deltas(flush_d, round_number, ranges)
+                # 冲刷项同样归因入因果图（与结算口径一致；getattr 守卫同 resolve 侧）
+                _w = getattr(self, "_write_delay_causal", None)
+                if _w:
+                    _w(_eid, getattr(st, "_last_fired", []))
 
     def flush_pending_delays_final(self, round_number: int) -> None:
         """强制结算全部待决延迟（编排器提前终止时调用：收敛/全灭 break）。
@@ -3163,10 +3194,15 @@ class SimulationEngine:
         for eid, d in auto_deltas.items():
             if eid in states and re_engine.is_alive(states[eid]):
                 states[eid].apply_deltas(d, round_number, ranges)
-        for st in states.values():
+        for _st_id, st in states.items():
             delay_d = st.resolve_delays(round_number)
             if delay_d and re_engine.is_alive(st):
                 st.apply_deltas(delay_d, round_number, ranges)
+                # 因果图覆盖延迟后果：到期项带归因源者写 CAUSED 边
+                # （getattr 守卫：单元测试以 SimpleNamespace 桩调用本方法）
+                _w = getattr(self, "_write_delay_causal", None)
+                if _w:
+                    _w(_st_id, getattr(st, "_last_fired", []))
 
         # 轮初快照(批量应用语义) + 交互解算（收集逐交互归因，供因果链硬档写入）
         deltas, interactions = re_engine.resolve_round(
@@ -3382,7 +3418,9 @@ class SimulationEngine:
                         for _metric, _amount in _it["deltas"].items():
                             self.graph.add_caused(_eid, _it["target"], _metric, float(_amount))
                 except Exception as e:
-                    logger.debug("[Simulator] 量化因果写入 Kuzu 失败: %s", e)
+                    # P3-2 同类观测性：生产日志默认可见的 warning——因果边
+                    # 静默丢失会让因果图残缺无迹可查（旧版 debug 级）
+                    logger.warning("[Simulator] 量化因果写入 Kuzu 失败: %s", e)
             evt_suffix = (f"［{alloc_txt}］" if alloc_txt else "") + (f"（{delta_txt}）" if delta_txt else "")
             self._append_event({
                 "agent": actor, "agent_name": nm, "action": dec["action_type"],

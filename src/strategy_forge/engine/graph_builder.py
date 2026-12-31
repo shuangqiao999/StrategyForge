@@ -52,7 +52,7 @@ $alias_map
 ## 输出格式 — 必须是纯 JSON 对象
 {
   "entities": [{"entity": "实体名", "type": "类型", "description": "简短描述"}],
-  "relations": [{"source": "实体A", "target": "实体B", "relation": "关系名", "evidence": "原文证据"}]
+  "relations": [{"source": "实体A", "target": "实体B", "relation": "关系名", "evidence": "原文证据", "strength": 0.8}]
 }
 
 ## 规则
@@ -62,10 +62,11 @@ $alias_map
 4. 仅提取本文本片段中实际出现的实体和关系——不要输出候选清单中在本文本内未出现的实体名
 5. 如果以上实体类型无一匹配该实体的本质特征，type 字段请填 "_UNKNOWN"
 6. relation 字段优先用体现「盟友/对手」极性的动词（结盟/同盟/安全承诺/合作/援助/支持 = 盟友向；对抗/制裁/封锁/遏制/战争/威胁/冲突 = 对手向），避免只写「签署协议」「影响」等无法判断敌友的中性词
+7. strength 为关系强度（0-1：1=核心强绑定，如生死同盟/宣战；0.3=弱关联，如一般性贸易往来），可选字段，缺省按 1 处理
 
 ## 正确示例
 文本片段："A国商务部将X科技等多家新兴市场科技企业列入贸易限制清单"
-→ {"entities": [{"entity": "A国", "type": "国家", "description": "实施贸易限制的主权国家"}], "relations": [{"source": "A国", "target": "X科技", "relation": "制裁", "evidence": "将...列入清单"}]}
+→ {"entities": [{"entity": "A国", "type": "国家", "description": "实施贸易限制的主权国家"}], "relations": [{"source": "A国", "target": "X科技", "relation": "制裁", "evidence": "将...列入清单", "strength": 0.9}]}
 
 ## 错误示例（禁止）
 文本片段："全球经济增长率从3.4%下降至2.8%"
@@ -401,9 +402,14 @@ async def _extract_from_chunks(
             # 关系端点同样归一，防止"华府→美国"与"美国→华盛顿"端点分裂
             sname = rev_alias.get(rel.get("source", ""), rel.get("source", ""))
             tname = rev_alias.get(rel.get("target", ""), rel.get("target", ""))
+            # 关系强度（prompt 可选字段）：缺省/非法值回退 1.0，限幅防越界
+            try:
+                _w = max(0.1, min(2.0, float(rel.get("strength", 1.0))))
+            except (TypeError, ValueError):
+                _w = 1.0
             pending_relations.append((_make_id(sname, ""), _make_id(tname, ""),
                                       rel.get("relation", ""), rel.get("evidence", ""),
-                                      meta))
+                                      meta, _w))
             total_relations += 1
         _report = f"  块 {i+1}/{len(chunks)}: {len(entities)} 实体, {len(relations)} 关系"
         if relations:
@@ -414,12 +420,18 @@ async def _extract_from_chunks(
     # 统一写库：先实体（upsert_relation 校验端点存在性，实体必须先注册），后关系。
     for ent_id, info in best_entities.items():
         graph.upsert_entity(ent_id, info["name"], info["type"], info["description"])
-    for sid, tid, rel, ev, meta in pending_relations:
-        graph.upsert_relation(sid, tid, rel, evidence=ev)
+    lost_relations = 0
+    for sid, tid, rel, ev, meta, weight in pending_relations:
+        # P1-3 收尾：端点缺失的悬空关系统计进 stats（旧版忽略返回值，
+        # 只有逐条 warning，图谱残缺规模不可见）
+        if not graph.upsert_relation(sid, tid, rel, weight=weight, evidence=ev):
+            lost_relations += 1
         # P1: 关系溯源（出自第几回）——证据视界过滤关系边用
         _record_prov(graph, "record_relation_provenance", sid, tid, rel,
                      chapter_index=meta["chapter_index"],
                      first_pos=meta["source_pos"])
+    if lost_relations:
+        log_fn("graph", f"⚠️ {lost_relations} 条关系因端点缺失被跳过（详见 warning），图谱可能残缺")
 
     # 抽取失败显性化：有块被丢弃时 prominent 提示（旧版仅单行 warning，
     # 主内容块被丢弃时图谱残缺/过浅，管线却照常推进）
@@ -428,7 +440,7 @@ async def _extract_from_chunks(
                         f"{parse_failed_chunks} 块解析失败 / 共 {len(texts)} 块，"
                         f"实体覆盖不完整")
     stats = {"entities": total_entities, "relations": total_relations,
-             "chunks": len(texts),
+             "chunks": len(texts), "lost_relations": lost_relations,
              "failed": failed_chunks + parse_failed_chunks,
              "parse_failed": parse_failed_chunks,
              "empty": empty_chunks}

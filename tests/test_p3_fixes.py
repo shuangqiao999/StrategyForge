@@ -237,3 +237,68 @@ def test_smart_sample_tiny_budget():
     out = _smart_sample(src, max_chars=100)
     assert out.startswith(src[:25])
     assert out.endswith(src[-25:])
+
+
+def test_schedule_delay_effects_carries_src():
+    """延迟调度携带因果归因载荷（源事件回溯依据）。"""
+    pack = {"delay_effects": {"sanction": {"delay": 2, "effects": {"supply": -5.0}}}}
+    re = _FakeRE(pack, alive_ids={"a1"})
+    states = {"a1": _st("a1")}
+    decisions = [{"actor_id": "a1", "action_type": "sanction", "intensity": 1.0}]
+    SimulationEngine._schedule_delay_effects(None, re, states, decisions, round_number=4)
+    item = states["a1"]._pending_delays[0]
+    assert item["src"] == {"agent_id": "a1", "action": "sanction", "round": 4}
+
+
+def test_resolve_delays_records_fired_with_src():
+    """到期项入 _last_fired（带 src 者）；无 src 项不入列。"""
+    st = _st("a1")
+    st.schedule_delays(1, 2, {"supply": -3.0}, src={"agent_id": "a1", "round": 1})
+    st.schedule_delays(1, 9, {"supply": -1.0})
+    assert st.resolve_delays(2) == {}
+    assert st._last_fired == []
+    d = st.resolve_delays(3)
+    assert d == {"supply": -3.0}
+    assert st._last_fired == [{"src": {"agent_id": "a1", "round": 1},
+                               "effects": {"supply": -3.0}}]
+
+
+def test_write_delay_causal_writes_caused_edges():
+    """延迟到期归因接线：按 (agent_id, round) 回溯源事件写 CAUSED 边。"""
+    from strategy_forge.engine.simulator import SimulationEngine
+
+    written: list = []
+
+    class _FakeGraph:
+        def find_event_by_agent_round(self, aid, rnd):
+            assert (aid, rnd) == ("a1", 1)
+            return "evt-abc"
+
+        def add_caused(self, eid, tid, metric, amount):
+            written.append((eid, tid, metric, amount))
+            return True
+
+    fake_self = SimpleNamespace(_persist_events=True, graph=_FakeGraph())
+    SimulationEngine._write_delay_causal(
+        fake_self, "a2",
+        [{"src": {"agent_id": "a1", "action": "sanction", "round": 1},
+          "effects": {"supply": -3.0, "morale": -1.0}}])
+    assert written == [("evt-abc", "a2", "supply", -3.0),
+                       ("evt-abc", "a2", "morale", -1.0)]
+
+
+def test_write_delay_causal_skips_when_event_missing():
+    """源事件缺失（resume 裁剪等）不写边、不抛错。"""
+    from strategy_forge.engine.simulator import SimulationEngine
+
+    class _FakeGraph:
+        def find_event_by_agent_round(self, aid, rnd):
+            return None
+
+        def add_caused(self, *a):
+            raise AssertionError("source event missing must not write edge")
+
+    fake_self = SimpleNamespace(_persist_events=True, graph=_FakeGraph())
+    SimulationEngine._write_delay_causal(
+        fake_self, "a2",
+        [{"src": {"agent_id": "a1", "round": 1}, "effects": {"supply": -1.0}}])

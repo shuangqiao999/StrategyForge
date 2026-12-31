@@ -404,24 +404,62 @@ class DeductionGraphStore:
                 f"effect: '{safe_eff}', driver: '{safe_drv}'}})"
             )
 
-    def add_acted(self, agent_id: str, event_id: str, action: str, timestamp: str = "") -> None:
+    def add_acted(self, agent_id: str, event_id: str, action: str, timestamp: str = "") -> bool:
         self._check_conn()
         with self._lock:
+            probe = self._conn.execute(
+                f"MATCH (a:{self.AGENT_TABLE} {{id: $aid}}), (ev:{self.EVENT_TABLE} {{id: $eid}}) "
+                "RETURN a.id LIMIT 1",
+                {"aid": agent_id, "eid": event_id},
+            )
+            if not probe.has_next():
+                logger.warning("[GraphStore] add_acted 端点缺失，跳过 agent=%s event=%s", agent_id, event_id)
+                return False
             self._conn.execute(
                 f"MATCH (a:{self.AGENT_TABLE} {{id: $aid}}), (ev:{self.EVENT_TABLE} {{id: $eid}}) "
                 "CREATE (a)-[:ACTED {action: $act, timestamp: $ts}]->(ev)",
                 {"aid": agent_id, "eid": event_id, "act": action, "ts": timestamp},
             )
+            return True
 
-    def add_caused(self, event_id: str, target_id: str, metric: str, amount: float) -> None:
-        """事件对目标某指标造成的精确数值影响（因果链：造成什么后果）。"""
+    def add_caused(self, event_id: str, target_id: str, metric: str, amount: float) -> bool:
+        """事件对目标某指标造成的精确数值影响（因果链：造成什么后果）。
+
+        P1-3 同类加固：Kuzu 参数化 MATCH 在端点缺失时静默 no-op（0 行匹配→
+        CREATE 不执行），因果边会无声丢失。现探测端点，缺失记 warning 并
+        返回 False，调用方可统计/告警。
+        """
         self._check_conn()
         with self._lock:
+            probe = self._conn.execute(
+                f"MATCH (ev:{self.EVENT_TABLE} {{id: $eid}}), (e:{self.NODE_TABLE} {{id: $tid}}) "
+                "RETURN ev.id LIMIT 1",
+                {"eid": event_id, "tid": target_id},
+            )
+            if not probe.has_next():
+                logger.warning("[GraphStore] add_caused 端点缺失，跳过因果边 event=%s -> %s", event_id, target_id)
+                return False
             self._conn.execute(
                 f"MATCH (ev:{self.EVENT_TABLE} {{id: $eid}}), (e:{self.NODE_TABLE} {{id: $tid}}) "
                 "CREATE (ev)-[:CAUSED {metric: $m, amount: $a}]->(e)",
                 {"eid": event_id, "tid": target_id, "m": metric, "a": float(amount)},
             )
+            return True
+
+    def find_event_by_agent_round(self, agent_id: str, round_no: int) -> str | None:
+        """按 (agent_id, round) 定位事件节点 id——每 agent 每轮仅一个事件。
+
+        供延迟效应到期归因回溯源事件（simulator._write_delay_causal）。
+        """
+        self._check_conn()
+        with self._lock:
+            result = self._conn.execute(
+                f"MATCH (ev:{self.EVENT_TABLE} {{agent_id: $aid, round: $rnd}}) RETURN ev.id LIMIT 1",
+                {"aid": agent_id, "rnd": int(round_no)},
+            )
+            if result.has_next():
+                return result.get_next()[0]
+            return None
 
     def clear_session_data(self) -> int:
         """清空本会话图的全部节点（Entity/Event/Agent）与关系，返回清空前节点数。
@@ -668,8 +706,24 @@ class DeductionGraphStore:
         rows = self.query(
             f"MATCH (a:{self.AGENT_TABLE})-[:ACTED]->(ev:{self.EVENT_TABLE}) "
             "RETURN a.id, a.name, a.background, ev.id, ev.event_type, ev.round, ev.description "
-            f"ORDER BY ev.round LIMIT {int(limit)}"
+            f"ORDER BY ev.round ASC LIMIT {max(1, int(limit) // 2)}"
         )
+        # 超限截断偏置修复：旧版单向 ASC 截断只保留最早轮，超大 cast 丢残局。
+        # 现双端取（最早一半 + 最近一半，按事件 id 去重），开局归因与残局
+        # 后果都进因果图。
+        rows += list(reversed(self.query(
+            f"MATCH (a:{self.AGENT_TABLE})-[:ACTED]->(ev:{self.EVENT_TABLE}) "
+            "RETURN a.id, a.name, a.background, ev.id, ev.event_type, ev.round, ev.description "
+            f"ORDER BY ev.round DESC LIMIT {max(1, int(limit) // 2)}"
+        )))
+        _seen_ev: set = set()
+        _deduped = []
+        for r in rows:
+            if r[3] in _seen_ev:
+                continue
+            _seen_ev.add(r[3])
+            _deduped.append(r)
+        rows = _deduped
         for r in rows:
             aid, aname, abg, eid, etype, rnd, edesc = r[0], r[1], r[2], r[3], r[4], r[5], r[6]
             nodes.setdefault(aid, {"id": aid, "kind": "agent", "label": aname or aid[:8],
