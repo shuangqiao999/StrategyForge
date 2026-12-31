@@ -2,18 +2,117 @@
 @tailwind components;
 @tailwind utilities;
 
+@layer base {
+  body {
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+      "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+  ::selection { background: rgba(109, 127, 251, 0.35); }
+  /* 统一细滚动条（深色主题，Firefox + WebKit） */
+  * { scrollbar-width: thin; scrollbar-color: #2d3d63 transparent; }
+  *::-webkit-scrollbar { width: 8px; height: 8px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: #2d3d63; border-radius: 4px; }
+  *::-webkit-scrollbar-thumb:hover { background: #3a4c78; }
+  /* 输入聚焦环：只用 box-shadow，不动 border——内联 border 颜色优先级
+     更高（如"推演目标必填"空校验红边），避免聚焦样式覆盖校验态 */
+  input:focus, textarea:focus, select:focus {
+    outline: none;
+    box-shadow: 0 0 0 3px rgba(109, 127, 251, 0.16);
+  }
+}
+
 @layer components {
+  /* ── 主按钮：靛蓝→紫渐变（创建/启动/保存等主 CTA）── */
+  .btnPrimary {
+    font-weight: 600;
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    background: linear-gradient(135deg, #6d7ffb 0%, #8b5cf6 100%);
+    box-shadow: 0 2px 10px rgba(109, 127, 251, 0.25);
+    cursor: pointer;
+  }
+  .btnPrimary:hover:not(:disabled) {
+    filter: brightness(1.07);
+    box-shadow: 0 4px 16px rgba(109, 127, 251, 0.35);
+  }
+  .btnPrimary:active:not(:disabled) { transform: translateY(1px); }
+  .btnPrimary:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+
   .btnSmall {
-    @apply h-[26px] text-xs rounded-md border border-border cursor-pointer px-2.5 bg-bg-card text-text transition-colors;
+    height: 26px; font-size: 12px; border-radius: 7px;
+    border: 1px solid #2d3d63; cursor: pointer;
+    padding: 0 10px; background: #1a2440; color: #c8d3ea;
+    transition: background 0.15s ease, border-color 0.15s ease;
   }
-  .btnSmall:hover { @apply bg-[#263346]; }
-  .btnSmallPrimary { @apply bg-accent text-white border-accent; }
-  .btnSmallPrimary:hover { @apply bg-accent-hover; }
+  .btnSmall:hover { background: #223050; border-color: #3a4c78; }
+  .btnSmallPrimary {
+    background: linear-gradient(135deg, #6d7ffb 0%, #8b5cf6 100%);
+    color: #fff; border: none;
+  }
+  .btnSmallPrimary:hover {
+    filter: brightness(1.08);
+    background: linear-gradient(135deg, #6d7ffb 0%, #8b5cf6 100%);
+  }
+
   .pill {
-    @apply inline-block text-[11px] text-text bg-bg-card rounded-[10px] px-2 py-0.5;
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 11px; color: #c8d3ea;
+    background: #1a2440; border: 1px solid #2d3d63;
+    border-radius: 999px; padding: 2px 9px;
   }
-  .topbarStatusRow { @apply flex flex-wrap gap-1.5 mb-1 items-center; }
-  .topbarWs { @apply text-sm font-semibold text-text; }
+  .topbarStatusRow { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; align-items: center; }
+  .topbarWs { font-size: 14px; font-weight: 700; color: #f7f9fe; letter-spacing: 0.2px; }
+
+  /* ── 品牌标识：渐变方块 + 字形 ── */
+  .brandMark {
+    width: 34px; height: 34px; border-radius: 9px; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(135deg, #6d7ffb 0%, #8b5cf6 100%);
+    color: #fff; font-size: 15px; font-weight: 800;
+    box-shadow: 0 2px 10px rgba(109, 127, 251, 0.35);
+  }
+
+  /* ── 会话卡片：1px 细边 + 选中态靛蓝描边/微光，取代旧 2px 粗边 ── */
+  .sessionCard {
+    padding: 10px 12px; margin-bottom: 8px; border-radius: 10px; cursor: pointer;
+    background: #131b31; border: 1px solid #223050;
+    transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+  }
+  .sessionCard:hover { border-color: #2d3d63; background: #16203a; }
+  .sessionCardActive {
+    border-color: rgba(109, 127, 251, 0.65);
+    background: rgba(109, 127, 251, 0.09);
+    box-shadow: 0 0 0 1px rgba(109, 127, 251, 0.3), 0 4px 14px rgba(0, 0, 0, 0.25);
+  }
+  .sessionCardActive:hover { background: rgba(109, 127, 251, 0.12); }
+
+  /* ── 状态点（会话列表/顶栏）：运行中=主色呼吸，完成=绿，失败=红，暂停=黄 ── */
+  .statusDot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: inline-block; }
+  .statusDotRunning { background: #6d7ffb; animation: dotPulse 1.6s ease-in-out infinite; }
+  .statusDotComplete { background: #34d399; }
+  .statusDotFailed { background: #fb7185; }
+  .statusDotPaused { background: #f5b942; }
+  .statusDotIdle { background: #5b6a8c; }
+  @keyframes dotPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  /* ── 分段式 Tab（主区切换）：容器内凹 + 选中项靛蓝微光 ── */
+  .segBar {
+    display: inline-flex; gap: 2px; padding: 3px;
+    background: #0d1526; border: 1px solid #223050; border-radius: 10px;
+  }
+  .segTab {
+    padding: 5px 14px; border-radius: 7px; font-size: 13px; cursor: pointer;
+    border: none; background: transparent; color: #8fa0c2;
+    transition: background 0.15s ease, color 0.15s ease;
+  }
+  .segTab:hover { color: #c8d3ea; background: #16203a; }
+  .segTabActive { background: rgba(109, 127, 251, 0.16); color: #b6c2fd; font-weight: 600; }
+  .segTabActive:hover { background: rgba(109, 127, 251, 0.2); color: #b6c2fd; }
+
   .spinIcon { animation: spin 1s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
 }

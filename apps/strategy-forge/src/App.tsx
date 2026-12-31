@@ -5,9 +5,9 @@ const API_BASE = import.meta.env.DEV
   ? "/api/forge"
   : "http://127.0.0.1:8000/api/forge";
 
-const lbl: React.CSSProperties = { fontSize: 13, color: "#cbd5e1", marginBottom: 4, display: "block" };
-const inp: React.CSSProperties = { height: 32, marginBottom: 8, width: "100%", background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, padding: "0 8px", fontSize: 13 };
-const btn: React.CSSProperties = { height: 28, fontSize: 13, borderRadius: 6, border: "1px solid #334155", cursor: "pointer", padding: "0 12px", background: "#1e293b", color: "#cbd5e1" };
+const lbl: React.CSSProperties = { fontSize: 13, color: "#c8d3ea", marginBottom: 4, display: "block" };
+const inp: React.CSSProperties = { height: 32, marginBottom: 8, width: "100%", background: "#161f38", color: "#e8edf8", border: "1px solid #223050", borderRadius: 6, padding: "0 8px", fontSize: 13 };
+const btn: React.CSSProperties = { height: 28, fontSize: 13, borderRadius: 6, border: "1px solid #223050", cursor: "pointer", padding: "0 12px", background: "#161f38", color: "#c8d3ea" };
 
 // ── Types ──
 
@@ -189,7 +189,7 @@ const Toggle = ({ checked, onChange }: { checked: boolean; onChange: (v: boolean
       style={{ position: "absolute", opacity: 0, width: 0, height: 0 }} />
     <span style={{
       position: "relative", display: "inline-block", width: 36, height: 20,
-      borderRadius: 10, background: checked ? "#22c55e" : "#475569",
+      borderRadius: 10, background: checked ? "#34d399" : "#2d3d63",
       transition: "background 0.2s ease",
     }}>
       <span style={{
@@ -210,12 +210,12 @@ const Toggle = ({ checked, onChange }: { checked: boolean; onChange: (v: boolean
 function renderReportBody(text: string) {
   const lines = String(text || "").split("\n");
   return (
-    <div style={{ lineHeight: 2, color: "#e2e8f0" }}>
+    <div style={{ lineHeight: 2, color: "#e8edf8" }}>
       {lines.map((line, i) => {
         const m = /^(#{1,4})\s+(.+)$/.exec(line);
         if (m) {
           return (
-            <div key={i} style={{ fontWeight: 700, color: "#93c5fd", marginTop: 12, marginBottom: 2, fontSize: m[1].length <= 2 ? 15 : 14 }}>
+            <div key={i} style={{ fontWeight: 700, color: "#b6c2fd", marginTop: 12, marginBottom: 2, fontSize: m[1].length <= 2 ? 15 : 14 }}>
               {m[2].trim()}
             </div>
           );
@@ -1186,15 +1186,21 @@ export default function App() {
       {backendDown && (
         <div style={{ position: "fixed", top: 0, left: 0, right: 0, zIndex: 9999, background: "#7f1d1d", color: "#fecaca", padding: "10px 16px", fontSize: 13, display: "flex", alignItems: "center", gap: 12, borderBottom: "1px solid #b91c1c" }}>
           <span>⚠ 无法连接后端服务（127.0.0.1:8000），会话列表不可用。</span>
-          <span style={{ color: "#fca5a5", fontSize: 12 }}>诊断日志：%LOCALAPPDATA%\StrategyForge\logs\launcher.log</span>
+          <span style={{ color: "#fda4af", fontSize: 12 }}>诊断日志：%LOCALAPPDATA%\StrategyForge\logs\launcher.log</span>
           <button onClick={() => setPollNonce(n => n + 1)} style={{ marginLeft: "auto", background: "#b91c1c", color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", cursor: "pointer", fontSize: 12, flexShrink: 0 }}>重试</button>
         </div>
       )}
       {/* ── Left Panel: Sessions ── */}
       <div className="border-r-2 border-border-bold overflow-auto p-6">
         <h3 className="flex justify-between items-center mb-4 text-base font-bold text-text-bright">
-          <span>StrategyForge 战略推演</span>
-          <button onClick={() => { fetchConfig(); setShowSettings(true); }} className="bg-bg-card border border-border text-text rounded-md py-0.5 px-2 cursor-pointer text-xs">⚙ 配置</button>
+          <span style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+            <span className="brandMark">SF</span>
+            <span style={{ display: "flex", flexDirection: "column", lineHeight: 1.25 }}>
+              <span>StrategyForge</span>
+              <span style={{ fontSize: 11, fontWeight: 500, color: "#8fa0c2", letterSpacing: 0.5 }}>战略决策推演</span>
+            </span>
+          </span>
+          <button onClick={() => { fetchConfig(); setShowSettings(true); }} className="bg-bg-card border border-border text-text rounded-md py-0.5 px-2 cursor-pointer text-xs hover:border-border-bold transition-colors">⚙ 配置</button>
         </h3>
 
         <div className="mb-4 bg-bg border border-border rounded-[10px] p-4">
@@ -1227,7 +1233,7 @@ export default function App() {
               「明确谁会掌权」），问句作为开放性问题无法被裁决为"已达成"，
               直接提交会令推演漂浮到"无实体达标"。 */}
           {/[？?]/.test(preGoal) && (
-            <div className="text-[12px] mb-2 px-2.5 py-1.5 rounded-md" style={{ background: "#172554", color: "#93c5fd", border: "1px solid #1e40af" }}>
+            <div className="text-[12px] mb-2 px-2.5 py-1.5 rounded-md" style={{ background: "#1a2450", color: "#b6c2fd", border: "1px solid #38488f" }}>
               问句目标将自动改写为结果目标（如「谁会掌权？」→「明确谁会掌权」），确保推演可收敛裁决
             </div>
           )}
@@ -1247,7 +1253,7 @@ export default function App() {
             <option value="narrative">📖 纯叙事（不量化）</option>
           </select>
           <label
-            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#94a3b8", marginBottom: 8, cursor: "pointer" }}
+            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#8fa0c2", marginBottom: 8, cursor: "pointer" }}
             title="快速模式：轮次≤5、智能体≤8（按频次取前8）、强制单动作——用覆盖度换 token 成本，适合轻量试探"
           >
             <input type="checkbox" checked={quickMode} onChange={e => setQuickMode(e.target.checked)} />
@@ -1264,7 +1270,7 @@ export default function App() {
                 e.target.value = "";
               }} id="rules-upload" />
               <button
-                style={{ width: "100%", height: 30, fontSize: 12, background: "#1e293b", border: "1px solid #374151", borderRadius: 6, cursor: "pointer", color: "#cbd5e1", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
+                style={{ width: "100%", height: 30, fontSize: 12, background: "#161f38", border: "1px solid #2a3854", borderRadius: 6, cursor: "pointer", color: "#c8d3ea", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 }}
                 onClick={() => (document.getElementById("rules-upload") as HTMLInputElement)?.click()}
               >📤 上传自定义规则包</button>
             </div>
@@ -1295,8 +1301,8 @@ export default function App() {
 
         {/* ── P1b 集成推演面板：同材料 N 次独立运行 + 共识聚合 ── */}
         <div className="mb-4 bg-bg border border-border rounded-[10px] p-4">
-          <div style={{ fontSize: 13, fontWeight: 700, color: "#cbd5e1", marginBottom: 4 }}>🎲 集成推演（共识聚合）</div>
-          <div style={{ fontSize: 11, color: "#64748b", marginBottom: 8, lineHeight: 1.6 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, color: "#c8d3ea", marginBottom: 4 }}>🎲 集成推演（共识聚合）</div>
+          <div style={{ fontSize: 11, color: "#5b6a8c", marginBottom: 8, lineHeight: 1.6 }}>
             对同一材料顺序执行 N 次独立推演（使用当前种子材料与上方配置，含推演前目标锚点），聚合各次客观裁决：全部运行一致达标/淘汰方记为共识，高方差方标记「单次结论不可靠」。对冲单次推演的非确定性。点击左侧会话会自动载入其种子材料与目标，可直接对历史会话发起集成。
           </div>
           <div style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 8 }}>
@@ -1321,7 +1327,7 @@ export default function App() {
               <button
                 onClick={handleEnsemble}
                 disabled={ensStarting || !sourceMaterial.trim()}
-                style={{ ...btn, flex: 1, background: "#1d4ed8", color: "#fff", border: "none", opacity: ensStarting || !sourceMaterial.trim() ? 0.5 : 1 }}
+                style={{ ...btn, flex: 1, background: "#4f5fe0", color: "#fff", border: "none", opacity: ensStarting || !sourceMaterial.trim() ? 0.5 : 1 }}
                 title="按当前种子材料与配置发起集成推演"
               >
                 {ensStarting ? "发起中..." : "发起集成推演"}
@@ -1329,20 +1335,20 @@ export default function App() {
             )}
           </div>
           {ensJob?.status === "running" && (
-            <div style={{ fontSize: 12, color: "#93c5fd", lineHeight: 1.6 }}>
+            <div style={{ fontSize: 12, color: "#b6c2fd", lineHeight: 1.6 }}>
               ⏳ 第 {(ensJob.progress?.current_run ?? 0)}/{ensJob.n_runs ?? ensJob.progress?.total_runs ?? "?"} 次运行中
               {(() => {
                 const sids = ensJob.progress?.session_ids;
                 const last = sids && sids.length > 0 ? sids[sids.length - 1] : null;
                 return last ? (
-                  <span style={{ color: "#64748b" }}>（子会话见左侧列表：{last.slice(0, 8)}）</span>
+                  <span style={{ color: "#5b6a8c" }}>（子会话见左侧列表：{last.slice(0, 8)}）</span>
                 ) : null;
               })()}
             </div>
           )}
           {ensJob && (ensJob.status === "complete" || ensJob.status === "cancelled") && ensJob.result && (
             <div style={{ fontSize: 12, lineHeight: 1.6 }}>
-              <div style={{ color: ensJob.status === "cancelled" ? "#fbbf24" : "#4ade80", marginBottom: 6 }}>
+              <div style={{ color: ensJob.status === "cancelled" ? "#fbbf24" : "#6ee7b7", marginBottom: 6 }}>
                 {ensJob.status === "cancelled" ? "⏹ 已取消（部分结果）" : "✅ 聚合完成"}
                 {ensJob.result.consensus?.headline ? `：${ensJob.result.consensus.headline}` : ""}
               </div>
@@ -1352,7 +1358,7 @@ export default function App() {
             </div>
           )}
           {ensJob?.status === "failed" && (
-            <div style={{ fontSize: 12, color: "#fca5a5", lineHeight: 1.6 }}>
+            <div style={{ fontSize: 12, color: "#fda4af", lineHeight: 1.6 }}>
               ❌ 任务失败：{ensJob.error || "未知错误"}
             </div>
           )}
@@ -1360,11 +1366,11 @@ export default function App() {
 
         {/* ── 策略优化器面板（高级，默认关闭） ── */}
         <div className="mb-4 bg-bg border border-border rounded-[10px] p-3">
-          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13, color: "#e2e8f0" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer", fontSize: 13, color: "#e8edf8" }}>
             <Toggle checked={optEnabled} onChange={setOptEnabled} />
             策略优化器
-            <span style={{ fontSize: 11, color: "#94a3b8", background: "#1e293b", borderRadius: 8, padding: "1px 6px" }}>Beta</span>
-            <span style={{ marginLeft: "auto", fontSize: 12, color: optEnabled ? "#34d399" : "#64748b" }}>{optEnabled ? "已启用" : "默认关闭"}</span>
+            <span style={{ fontSize: 11, color: "#8fa0c2", background: "#161f38", borderRadius: 8, padding: "1px 6px" }}>Beta</span>
+            <span style={{ marginLeft: "auto", fontSize: 12, color: optEnabled ? "#34d399" : "#5b6a8c" }}>{optEnabled ? "已启用" : "默认关闭"}</span>
           </label>
           {optEnabled && (
             <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1374,7 +1380,7 @@ export default function App() {
               </div>
               <div>
                 <label style={lbl}>优化目标</label>
-                <select value={optObjective} onChange={e => setOptObjective(e.target.value)} style={{ ...inp, background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6 }}>
+                <select value={optObjective} onChange={e => setOptObjective(e.target.value)} style={{ ...inp, background: "#161f38", color: "#e8edf8", border: "1px solid #223050", borderRadius: 6 }}>
                   <option value="max_win_rate">📈 最高胜率</option>
                   <option value="min_cost">💰 最低成本/风险</option>
                   <option value="balanced">⚖️ 平衡（帕累托最优）</option>
@@ -1387,10 +1393,10 @@ export default function App() {
               <div>
                 <label style={lbl}>候选方案（不同战略指令，逐一对比）</label>
                 {optScenarios.map((s, i) => (
-                  <div key={i} style={{ marginBottom: 6, background: "#1e293b", borderRadius: 6, padding: 6 }}>
+                  <div key={i} style={{ marginBottom: 6, background: "#161f38", borderRadius: 6, padding: 6 }}>
                     <div style={{ display: "flex", gap: 4, marginBottom: 4 }}>
                       <input value={s.name} onChange={e => updateScenario(i, "name", e.target.value)} placeholder="方案名" style={{ flex: 1, height: 26, fontSize: 13 }} />
-                      <button onClick={() => removeScenario(i)} disabled={optScenarios.length <= 1} style={{ ...btn, height: 26, background: "transparent", color: optScenarios.length <= 1 ? "#475569" : "#f87171", border: "none", cursor: optScenarios.length <= 1 ? "not-allowed" : "pointer" }}>✕</button>
+                      <button onClick={() => removeScenario(i)} disabled={optScenarios.length <= 1} style={{ ...btn, height: 26, background: "transparent", color: optScenarios.length <= 1 ? "#2d3d63" : "#fda4af", border: "none", cursor: optScenarios.length <= 1 ? "not-allowed" : "pointer" }}>✕</button>
                     </div>
                     <textarea value={s.directive} onChange={e => updateScenario(i, "directive", e.target.value)} placeholder="该方案的战略指令（如：坚决反对招安，独立发展）" style={{ height: 44, fontSize: 13, width: "100%" }} />
                     <input list={`ents-${i}`} value={s.entity_ref} onChange={e => updateScenario(i, "entity_ref", e.target.value)} placeholder="我方实体（留空=全体存活率；量化模式按此判胜）" style={{ height: 26, fontSize: 13, width: "100%", marginTop: 4 }} />
@@ -1399,11 +1405,11 @@ export default function App() {
                     </datalist>
                   </div>
                 ))}
-                <button onClick={addScenario} style={{ ...btn, width: "100%", background: "#1e293b", color: "#cbd5e1" }}>＋ 添加方案</button>
+                <button onClick={addScenario} style={{ ...btn, width: "100%", background: "#161f38", color: "#c8d3ea" }}>＋ 添加方案</button>
               </div>
-              <div style={{ fontSize: 12, color: "#64748b" }}>
+              <div style={{ fontSize: 12, color: "#5b6a8c" }}>
                 ⏱ 共 {optScenarios.length} 方案 × {optIterations} 次 = {optScenarios.length * optIterations} 次完整推演
-                <span style={{ display: "block", fontSize: 11, color: "#475569" }}>本地 LM Studio 串行排队，单次约数分钟，建议先用小次数试跑</span>
+                <span style={{ display: "block", fontSize: 11, color: "#2d3d63" }}>本地 LM Studio 串行排队，单次约数分钟，建议先用小次数试跑</span>
               </div>
             </div>
           )}
@@ -1424,23 +1430,27 @@ export default function App() {
             <div
               key={s.id}
               onClick={() => selectSession(s.id)}
-              className={`px-3 py-2.5 mb-2 rounded-[10px] cursor-pointer transition-colors border-2 ${
-                selectedId === s.id ? "bg-blue-900 border-accent" : "bg-bg-card border-border"
-              }`}
+              className={`sessionCard ${selectedId === s.id ? "sessionCardActive" : ""}`}
             >
               <div className="flex justify-between items-center gap-1.5">
-                <span className="text-[15px] font-semibold text-text-bright overflow-hidden text-ellipsis whitespace-nowrap">
-                  {s.title || s.id.slice(0, 8)}
+                <span style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                  <span
+                    className={`statusDot ${running ? "statusDotRunning" : s.status === "complete" ? "statusDotComplete" : s.status === "failed" ? "statusDotFailed" : s.status === "paused" ? "statusDotPaused" : "statusDotIdle"}`}
+                    title={PHASE_LABELS[s.status] || s.status}
+                  />
+                  <span className="text-[15px] font-semibold text-text-bright overflow-hidden text-ellipsis whitespace-nowrap">
+                    {s.title || s.id.slice(0, 8)}
+                  </span>
                 </span>
                 <button
                   title={running ? "推演进行中，无法删除" : "删除记录"}
                   onClick={e => handleDelete(s.id, e)}
                   disabled={running}
-                  style={{ flexShrink: 0, background: "transparent", border: "none", color: running ? "#475569" : "#f87171", cursor: running ? "not-allowed" : "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" }}
+                  style={{ flexShrink: 0, background: "transparent", border: "none", color: running ? "#2d3d63" : "#fda4af", cursor: running ? "not-allowed" : "pointer", fontSize: 14, lineHeight: 1, padding: "0 2px" }}
                 >🗑</button>
               </div>
               <div className="flex flex-wrap gap-1.5 mt-1.5 items-center">
-                <span className="text-xs text-text bg-bg rounded px-2 py-0.5">{PHASE_LABELS[s.status] || s.status}</span>
+                <span className="pill" style={{ fontSize: 10, padding: "1px 8px" }}>{PHASE_LABELS[s.status] || s.status}</span>
                 {s.entity_count > 0 && <span className="text-xs text-muted-weak">{s.entity_count} 实体</span>}
                 {s.agent_count > 0 && <span className="text-xs text-muted-weak">{s.agent_count} 智能体</span>}
                 {s.current_round > 0 && (s.status === "complete" || s.status === "failed"
@@ -1450,7 +1460,7 @@ export default function App() {
               {/* 修复（P2-7）：失败会话在列表直接显示错误原因，用户无需点进
                   会话才发现失败（旧版只有状态徽章"失败"，根因不可见） */}
               {s.status === "failed" && s.error && (
-                <div className="text-[11px] mt-1 overflow-hidden text-ellipsis whitespace-nowrap" style={{ color: "#fca5a5" }} title={s.error}>
+                <div className="text-[11px] mt-1 overflow-hidden text-ellipsis whitespace-nowrap" style={{ color: "#fda4af" }} title={s.error}>
                   ⚠ {s.error}
                 </div>
               )}
@@ -1476,12 +1486,12 @@ export default function App() {
                   : <span className="pill" title="自适应轮数上限——收敛即提前停止">{selected.current_round}/{selected.total_rounds} 轮</span>)}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <label title="启用资源分配（多动作）：每方每轮可同时把资源分配给多个动作（如进攻+防守），运行前生效" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#cbd5e1", cursor: "pointer" }}>
+                <label title="启用资源分配（多动作）：每方每轮可同时把资源分配给多个动作（如进攻+防守），运行前生效" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#c8d3ea", cursor: "pointer" }}>
                   <Toggle checked={optMultiAction} onChange={setOptMultiAction} />
                   多动作
                 </label>
                 {optMultiAction && (
-                  <select value={optMaxActions} onChange={e => setOptMaxActions(parseInt(e.target.value))} title="每方最多动作数" style={{ height: 24, fontSize: 12, background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 4 }}>
+                  <select value={optMaxActions} onChange={e => setOptMaxActions(parseInt(e.target.value))} title="每方最多动作数" style={{ height: 24, fontSize: 12, background: "#0e1626", color: "#e8edf8", border: "1px solid #223050", borderRadius: 4 }}>
                     <option value={2}>最多2</option>
                     <option value={3}>最多3</option>
                     <option value={4}>最多4</option>
@@ -1489,7 +1499,7 @@ export default function App() {
                 )}
                 {optEnabled ? (
                   optRunning ? (
-                    <button className="btnSmall" style={{ marginRight: 6, background: "#ef4444", color: "#fff", border: "none" }} onClick={cancelOptimize}>
+                    <button className="btnSmall" style={{ marginRight: 6, background: "#fb7185", color: "#fff", border: "none" }} onClick={cancelOptimize}>
                       取消优化
                     </button>
                   ) : (
@@ -1501,10 +1511,10 @@ export default function App() {
                   )
                 ) : selected && RUNNING_SET.has(selected.status) ? (
                   <>
-                    <span style={{ fontSize: 12, color: "#22c55e", background: "#052e16", borderRadius: 4, padding: "2px 8px", marginRight: 4 }}>
+                    <span style={{ fontSize: 12, color: "#34d399", background: "#06281e", borderRadius: 4, padding: "2px 8px", marginRight: 4 }}>
                       推演中
                     </span>
-                    <button className="btnSmall" style={{ marginRight: 6, background: "#ef4444", color: "#fff", border: "none" }} onClick={handleCancel} disabled={loading}>
+                    <button className="btnSmall" style={{ marginRight: 6, background: "#fb7185", color: "#fff", border: "none" }} onClick={handleCancel} disabled={loading}>
                       停止推演
                     </button>
                   </>
@@ -1517,7 +1527,7 @@ export default function App() {
                    ((selected.current_round || 0) > 0 || (selected.agent_count || 0) > 0)) ? (
                   <button
                     className="btnSmall"
-                    style={{ marginRight: 6, background: "#16a34a", color: "#fff", border: "none" }}
+                    style={{ marginRight: 6, background: "#10b981", color: "#fff", border: "none" }}
                     // 修复（第二轮审计 P2-9）：暂停会话的"继续推演"旧版调
                     // handleStart（POST /start）——/start 是全新启动语义，
                     // 对 paused 会话要么被后端守卫拒绝、要么绕过快照恢复
@@ -1553,19 +1563,19 @@ export default function App() {
             </div>
 
             {/* 主区标签切换: 图谱 / 报告 / 日志 */}
-            <div className="flex gap-1 pt-1.5 px-3">
-              {(["graph", "report", "logs", "dashboard", "timeline", "optimize", "token"] as const).map(k => (
-                <button
-                  key={k}
-                  onClick={() => setMainTab(k)}
-                  className={`px-4 py-1 rounded-lg text-[13px] cursor-pointer border border-border transition-colors ${
-                    mainTab === k ? "bg-accent text-white" : "bg-bg text-muted"
-                  }`}
-                >{k === "graph" ? "图谱" : k === "report" ? "报告" : k === "logs" ? "日志" : k === "dashboard" ? "态势" : k === "timeline" ? "时间线" : k === "token" ? "Token" : "优化"}</button>
-              ))}
+            <div className="pt-1.5 px-3">
+              <div className="segBar">
+                {(["graph", "report", "logs", "dashboard", "timeline", "optimize", "token"] as const).map(k => (
+                  <button
+                    key={k}
+                    onClick={() => setMainTab(k)}
+                    className={`segTab ${mainTab === k ? "segTabActive" : ""}`}
+                  >{k === "graph" ? "图谱" : k === "report" ? "报告" : k === "logs" ? "日志" : k === "dashboard" ? "态势" : k === "timeline" ? "时间线" : k === "token" ? "Token" : "优化"}</button>
+                ))}
+              </div>
             </div>
 
-            <div style={{ overflow: "auto", position: "relative", background: mainTab === "graph" ? "#0d1117" : "transparent" }}>
+            <div style={{ overflow: "auto", position: "relative", background: mainTab === "graph" ? "#0a0f1e" : "transparent" }}>
               {mainTab === "graph" && (
                 graphData && graphData.nodes.length > 0 ? (
                   <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
@@ -1577,14 +1587,14 @@ export default function App() {
                       }}
                       nodeLabel={(n: any) => `${n.name}\n${n.group}`}
                       nodeColor={(n: any) => {
-                        const palette = ["#60a5fa", "#f59e0b", "#34d399", "#a78bfa", "#f87171"];
+                        const palette = ["#93a4fb", "#f5b942", "#34d399", "#a78bfa", "#fda4af"];
                         const hash = [...(n.group || "")].reduce((h, c) => h + c.charCodeAt(0), 0);
                         return palette[hash % palette.length];
                       }}
                       nodeVal={(n: any) => (graphData.links.filter(l => l.source === n.id || l.target === n.id).length || 1) * 2}
                       linkLabel={(l: any) => String(l.value)}
                       linkWidth={0.5}
-                      backgroundColor="#0d1117"
+                      backgroundColor="#0a0f1e"
                     />
                     <div style={{ position: "absolute", top: 8, right: 8, display: "flex", flexDirection: "column", gap: 4, zIndex: 10 }}>
                       {[
@@ -1593,46 +1603,46 @@ export default function App() {
                         { label: "⊡", title: "重置视图（显示全部节点与连线）", onClick: () => resetGraph(graphRef) },
                       ].map(b => (
                         <button key={b.label} title={b.title} onClick={b.onClick}
-                          style={{ width: 28, height: 28, borderRadius: 4, cursor: "pointer", background: "rgba(15,23,42,0.7)", color: "#e2e8f0", border: "1px solid #334155", fontSize: 14, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                          style={{ width: 28, height: 28, borderRadius: 4, cursor: "pointer", background: "rgba(6,10,20,0.78)", color: "#e8edf8", border: "1px solid #223050", fontSize: 14, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
                           {b.label}
                         </button>
                       ))}
                     </div>
                   </div>
                 ) : (
-                  <div style={{ color: "#64748b", textAlign: "center", paddingTop: 200, fontSize: 14 }}>
+                  <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 200, fontSize: 14 }}>
                     {selected.status === "created" ? "上传文档或粘贴原文后启动推演" : "推演进行中或暂无图谱数据..."}
                   </div>
                 )
               )}
 
               {mainTab === "report" && (
-                <div style={{ padding: 16, color: "#cbd5e1", fontSize: 14, overflowY: "auto" }}>
+                <div style={{ padding: 16, color: "#c8d3ea", fontSize: 14, overflowY: "auto" }}>
                   {report ? (
                     <>
                       {/* ── 客观裁决（修复 P1-6：规则包阈值确定性判定，显著展示） ── */}
                       {report.verdict && (
-                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${(report.verdict.winners || []).length ? "#22c55e" : "#64748b"}` }}>
-                          <div style={{ fontSize: 14, fontWeight: 700, color: "#94a3b8", marginBottom: 8 }}>⚖️ 客观裁决（按规则包阈值判定，非 LLM 叙述）</div>
+                        <div style={{ marginBottom: 18, background: "#0e1626", borderRadius: 8, padding: 14, borderLeft: `3px solid ${(report.verdict.winners || []).length ? "#34d399" : "#5b6a8c"}` }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#8fa0c2", marginBottom: 8 }}>⚖️ 客观裁决（按规则包阈值判定，非 LLM 叙述）</div>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
                             {(report.verdict.winners || []).map((w: string) => (
-                              <span key={`w-${w}`} style={{ background: "#052e16", color: "#4ade80", border: "1px solid #16a34a", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 达标</span>
+                              <span key={`w-${w}`} style={{ background: "#06281e", color: "#6ee7b7", border: "1px solid #10b981", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 达标</span>
                             ))}
                             {(report.verdict.winners || []).length === 0 && (
-                              <span style={{ background: "#1e293b", color: "#94a3b8", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>无实体达成胜利条件</span>
+                              <span style={{ background: "#161f38", color: "#8fa0c2", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>无实体达成胜利条件</span>
                             )}
                             {(report.verdict.eliminated || []).map((w: string) => (
-                              <span key={`e-${w}`} style={{ background: "#450a0a", color: "#fca5a5", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>✘ {w} 已淘汰</span>
+                              <span key={`e-${w}`} style={{ background: "#450a0a", color: "#fda4af", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>✘ {w} 已淘汰</span>
                             ))}
                             {(report.verdict.not_met || []).map((w: string) => (
-                              <span key={`n-${w}`} style={{ background: "#1e293b", color: "#cbd5e1", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>— {w} 未达标</span>
+                              <span key={`n-${w}`} style={{ background: "#161f38", color: "#c8d3ea", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>— {w} 未达标</span>
                             ))}
                           </div>
-                          <div style={{ fontSize: 12, color: "#64748b" }}>
+                          <div style={{ fontSize: 12, color: "#5b6a8c" }}>
                             胜利条件：{report.verdict.threshold_desc || "—"}（{report.verdict.logic_desc || "—"}）
                           </div>
                           {report.verdict.score_note && (
-                            <div style={{ fontSize: 12, color: "#64748b", marginTop: 6, lineHeight: 1.5 }}>
+                            <div style={{ fontSize: 12, color: "#5b6a8c", marginTop: 6, lineHeight: 1.5 }}>
                               ℹ️ {report.verdict.score_note}
                             </div>
                           )}
@@ -1641,8 +1651,8 @@ export default function App() {
 
                       {/* ── 锚点（推演前目标）收敛情况：核心锚点是否收敛、结论 ── */}
                       {report.goal_resolution && (report.goal_resolution.goals || []).length > 0 && (
-                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${report.goal_resolution.converged ? "#a855f7" : report.goal_resolution.best_effort ? "#eab308" : "#f59e0b"}` }}>
-                          <div style={{ fontSize: 14, fontWeight: 700, color: "#94a3b8", marginBottom: 8 }}>
+                        <div style={{ marginBottom: 18, background: "#0e1626", borderRadius: 8, padding: 14, borderLeft: `3px solid ${report.goal_resolution.converged ? "#a855f7" : report.goal_resolution.best_effort ? "#eab308" : "#f5b942"}` }}>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#8fa0c2", marginBottom: 8 }}>
                             🎯 推演目标（核心锚点）· {report.goal_resolution.converged
                               ? `已收敛（第 ${report.goal_resolution.converged_round || "?"} 轮）`
                               : report.goal_resolution.best_effort
@@ -1650,7 +1660,7 @@ export default function App() {
                                 : "未收敛"}
                           </div>
                           {(report.goal_resolution.goals || []).map((g: string, i: number) => (
-                            <div key={`goal-${i}`} style={{ fontSize: 13, color: "#e2e8f0", marginBottom: 4, lineHeight: 1.5 }}>◆ {g}</div>
+                            <div key={`goal-${i}`} style={{ fontSize: 13, color: "#e8edf8", marginBottom: 4, lineHeight: 1.5 }}>◆ {g}</div>
                           ))}
                           {report.goal_resolution.converged ? (
                             <div style={{ fontSize: 13, color: "#d8b4fe", marginTop: 6, lineHeight: 1.6 }}>
@@ -1661,7 +1671,7 @@ export default function App() {
                               🧭 方向性结论：{report.goal_resolution.resolution || "—"}
                             </div>
                           ) : (
-                            <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, lineHeight: 1.6 }}>
+                            <div style={{ fontSize: 12, color: "#8fa0c2", marginTop: 6, lineHeight: 1.6 }}>
                               经 {report.goal_resolution.checks || 0} 次判定尚未得出明确答案
                               {report.goal_resolution.last_gap ? `；最近一次判定仍缺：${report.goal_resolution.last_gap}` : ""}
                             </div>
@@ -1671,8 +1681,8 @@ export default function App() {
 
                       {/* ── 推演叙事报告 ── */}
                       {report.summary && (
-                        <div style={{ marginBottom: 24, background: "#0f172a", borderRadius: 8, padding: 16, borderLeft: "3px solid #3b82f6" }}>
-                          <div style={{ fontSize: 15, fontWeight: 700, color: "#60a5fa", marginBottom: 12 }}>
+                        <div style={{ marginBottom: 24, background: "#0e1626", borderRadius: 8, padding: 16, borderLeft: "3px solid #6d7ffb" }}>
+                          <div style={{ fontSize: 15, fontWeight: 700, color: "#93a4fb", marginBottom: 12 }}>
                             {report.quantified ? "📋 推演报告" : "📖 故事叙事"}
                           </div>
                           {renderReportBody(report.summary)}
@@ -1682,12 +1692,12 @@ export default function App() {
                       {/* ── 风险预警 ── */}
                       {report.risk_alerts && report.risk_alerts.length > 0 && (
                         <details open style={{ marginBottom: 18 }}>
-                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#f87171", cursor: "pointer", borderLeft: "3px solid #ef4444", paddingLeft: 8, marginBottom: 6 }}>
+                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#fda4af", cursor: "pointer", borderLeft: "3px solid #fb7185", paddingLeft: 8, marginBottom: 6 }}>
                             ⚠️ 风险预警（{report.risk_alerts.length} 条）
                           </summary>
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {report.risk_alerts.map((r: string, i: number) => (
-                              <div key={i} style={{ background: "#0f172a", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #ef4444", fontSize: 13, lineHeight: 1.7 }}>🔴 {r}</div>
+                              <div key={i} style={{ background: "#0e1626", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #fb7185", fontSize: 13, lineHeight: 1.7 }}>🔴 {r}</div>
                             ))}
                           </div>
                         </details>
@@ -1696,12 +1706,12 @@ export default function App() {
                       {/* ── 策略建议 ── */}
                       {report.recommendations && report.recommendations.length > 0 && (
                         <details open style={{ marginBottom: 18 }}>
-                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#22c55e", cursor: "pointer", borderLeft: "3px solid #22c55e", paddingLeft: 8, marginBottom: 6 }}>
+                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#34d399", cursor: "pointer", borderLeft: "3px solid #34d399", paddingLeft: 8, marginBottom: 6 }}>
                             💡 策略建议（{report.recommendations.length} 条）
                           </summary>
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {report.recommendations.map((r: string, i: number) => (
-                              <div key={i} style={{ background: "#0f172a", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #22c55e", fontSize: 13, lineHeight: 1.7 }}>{r}</div>
+                              <div key={i} style={{ background: "#0e1626", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #34d399", fontSize: 13, lineHeight: 1.7 }}>{r}</div>
                             ))}
                           </div>
                         </details>
@@ -1710,12 +1720,12 @@ export default function App() {
                       {/* ── 关键因果链 ── */}
                       {report.causal_summary && report.causal_summary.length > 0 && (
                         <details open style={{ marginBottom: 18 }}>
-                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#f59e0b", cursor: "pointer", borderLeft: "3px solid #f59e0b", paddingLeft: 8, marginBottom: 6 }}>
+                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#f5b942", cursor: "pointer", borderLeft: "3px solid #f5b942", paddingLeft: 8, marginBottom: 6 }}>
                             关键因果链（{report.causal_summary.length} 条）
                           </summary>
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {report.causal_summary.map((c: string, i: number) => (
-                              <div key={i} style={{ background: "#0f172a", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #f59e0b", fontSize: 12, lineHeight: 1.7 }}>
+                              <div key={i} style={{ background: "#0e1626", borderRadius: 6, padding: "8px 12px", borderLeft: "2px solid #f5b942", fontSize: 12, lineHeight: 1.7 }}>
                                 {c}
                               </div>
                             ))}
@@ -1726,11 +1736,11 @@ export default function App() {
                       {/* ── 三、时序因果叙事 / 角色弧光 ── */}
                       {report.stage_narratives && report.stage_narratives.length > 0 && (
                         typeof report.stage_narratives[0] === "string" ? (
-                          <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: "3px solid #a78bfa" }}>
+                          <div style={{ marginBottom: 18, background: "#0e1626", borderRadius: 8, padding: 14, borderLeft: "3px solid #a78bfa" }}>
                             <div style={{ fontSize: 14, fontWeight: 700, color: "#c4b5fd", marginBottom: 10 }}>🎭 角色弧光</div>
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               {(report.stage_narratives as unknown as string[]).map((arc: string, i: number) => (
-                                <div key={i} style={{ fontSize: 13, lineHeight: 1.7, color: "#e2e8f0" }}>
+                                <div key={i} style={{ fontSize: 13, lineHeight: 1.7, color: "#e8edf8" }}>
                                   {arc}
                                 </div>
                               ))}
@@ -1742,17 +1752,17 @@ export default function App() {
                               时序因果叙事（{report.stage_narratives.length} 阶段）
                             </summary>
                             {(report.stage_narratives as any[]).map((s: any, i: number) => (
-                              <div key={i} style={{ marginBottom: 12, background: "#0f172a", borderRadius: 6, padding: 10, borderLeft: "2px solid #a78bfa" }}>
+                              <div key={i} style={{ marginBottom: 12, background: "#0e1626", borderRadius: 6, padding: 10, borderLeft: "2px solid #a78bfa" }}>
                                 <div style={{ fontWeight: 600, color: "#c4b5fd", marginBottom: 6 }}>
                                   <span style={{ background: "#312e81", padding: "1px 8px", borderRadius: 4, fontSize: 11, marginRight: 8 }}>
                                     {s.round_range || `第${(i*3+1)}-${(i+1)*3}轮`}
                                   </span>
                                   {s.stage || `阶段${i+1}`}
                                 </div>
-                                {s.start_state && <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 4, lineHeight: 1.6 }}>◉ 起始状态：{s.start_state}</div>}
-                                {s.key_decisions && <div style={{ fontSize: 12, color: "#e2e8f0", marginBottom: 4, lineHeight: 1.6 }}>◉ 核心决策：{s.key_decisions}</div>}
-                                {s.causal_logic && <div style={{ fontSize: 12, color: "#cbd5e1", marginBottom: 4, lineHeight: 1.6 }}>◉ 因果逻辑：{s.causal_logic}</div>}
-                                {s.end_state && <div style={{ fontSize: 12, color: "#64748b", lineHeight: 1.6 }}>◉ 阶段终点：{s.end_state}</div>}
+                                {s.start_state && <div style={{ fontSize: 12, color: "#8fa0c2", marginBottom: 4, lineHeight: 1.6 }}>◉ 起始状态：{s.start_state}</div>}
+                                {s.key_decisions && <div style={{ fontSize: 12, color: "#e8edf8", marginBottom: 4, lineHeight: 1.6 }}>◉ 核心决策：{s.key_decisions}</div>}
+                                {s.causal_logic && <div style={{ fontSize: 12, color: "#c8d3ea", marginBottom: 4, lineHeight: 1.6 }}>◉ 因果逻辑：{s.causal_logic}</div>}
+                                {s.end_state && <div style={{ fontSize: 12, color: "#5b6a8c", lineHeight: 1.6 }}>◉ 阶段终点：{s.end_state}</div>}
                               </div>
                             ))}
                           </details>
@@ -1766,15 +1776,15 @@ export default function App() {
                             决策偏离分析（{report.deviation_analysis.length} 次偏离）
                           </summary>
                           {report.deviation_analysis.map((d: any, i: number) => (
-                            <div key={i} style={{ marginBottom: 8, background: "#0f172a", borderRadius: 6, padding: 10, borderLeft: "2px solid #fb923c" }}>
-                              <div style={{ fontWeight: 600, color: "#fdba74", marginBottom: 4 }}>
+                            <div key={i} style={{ marginBottom: 8, background: "#0e1626", borderRadius: 6, padding: 10, borderLeft: "2px solid #fb923c" }}>
+                              <div style={{ fontWeight: 600, color: "#fcd9a8", marginBottom: 4 }}>
                                 第{d.round}轮 · {d.agent}
-                                <span style={{ fontSize: 11, marginLeft: 8, background: d.deviation_level === "显著" ? "#7c2d12" : "#422006", padding: "1px 6px", borderRadius: 4, color: d.deviation_level === "显著" ? "#fdba74" : "#f59e0b" }}>
+                                <span style={{ fontSize: 11, marginLeft: 8, background: d.deviation_level === "显著" ? "#7c2d12" : "#422006", padding: "1px 6px", borderRadius: 4, color: d.deviation_level === "显著" ? "#fcd9a8" : "#f5b942" }}>
                                   {d.deviation_level}偏离
                                 </span>
                               </div>
-                              <div style={{ fontSize: 12, color: "#e2e8f0", marginBottom: 2 }}>决策：{d.decision}</div>
-                              <div style={{ fontSize: 12, color: "#94a3b8" }}>原因：{d.reason}</div>
+                              <div style={{ fontSize: 12, color: "#e8edf8", marginBottom: 2 }}>决策：{d.decision}</div>
+                              <div style={{ fontSize: 12, color: "#8fa0c2" }}>原因：{d.reason}</div>
                             </div>
                           ))}
                         </details>
@@ -1784,7 +1794,7 @@ export default function App() {
                       {report.conclusion && (
                         report.quantified ? (
                           <details open style={{ marginBottom: 18 }}>
-                            <summary style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", cursor: "pointer", borderLeft: "3px solid #60a5fa", paddingLeft: 8, marginBottom: 6 }}>
+                            <summary style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", cursor: "pointer", borderLeft: "3px solid #93a4fb", paddingLeft: 8, marginBottom: 6 }}>
                               结论
                             </summary>
                             <div style={{ marginBottom: 12, lineHeight: 1.8 }}>
@@ -1792,8 +1802,8 @@ export default function App() {
                             </div>
                           </details>
                         ) : (
-                          <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: "3px solid #60a5fa" }}>
-                            <div style={{ fontSize: 14, fontWeight: 700, color: "#60a5fa", marginBottom: 10 }}>📌 故事收束</div>
+                          <div style={{ marginBottom: 18, background: "#0e1626", borderRadius: 8, padding: 14, borderLeft: "3px solid #93a4fb" }}>
+                            <div style={{ fontSize: 14, fontWeight: 700, color: "#93a4fb", marginBottom: 10 }}>📌 故事收束</div>
                             <div style={{ fontSize: 13 }}>
                               {renderReportBody(report.conclusion)}
                             </div>
@@ -1804,7 +1814,7 @@ export default function App() {
                       {/* ── 附录：关键事件（仅量化模式）── */}
                       {report.quantified && report.key_events && report.key_events.length > 0 && (
                         <details style={{ marginBottom: 18 }}>
-                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#64748b", cursor: "pointer", borderLeft: "3px solid #475569", paddingLeft: 8, marginBottom: 6 }}>
+                          <summary style={{ fontSize: 14, fontWeight: 700, color: "#5b6a8c", cursor: "pointer", borderLeft: "3px solid #2d3d63", paddingLeft: 8, marginBottom: 6 }}>
                             附录 · 关键事件 ({report.key_events.length} 条)
                           </summary>
                           <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
@@ -1819,7 +1829,7 @@ export default function App() {
                       )}
                     </>
                   ) : (
-                    <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                    <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                       {selected.status === "complete" ? "暂无报告数据" : "推演完成后将生成报告"}
                     </div>
                   )}
@@ -1827,15 +1837,15 @@ export default function App() {
               )}
 
                {mainTab === "dashboard" && (
-                <div style={{ padding: 16, color: "#cbd5e1", fontSize: 13, overflowY: "auto" }}>
+                <div style={{ padding: 16, color: "#c8d3ea", fontSize: 13, overflowY: "auto" }}>
                   {snapshot ? (
                     <>
                       {/* ── 自然语言态势简报 ── */}
-                      <div style={{ marginBottom: 16, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: "3px solid #3b82f6", lineHeight: 1.7 }}>
-                        <div style={{ fontSize: 14, fontWeight: 700, color: "#60a5fa", marginBottom: 10 }}>
+                      <div style={{ marginBottom: 16, background: "#0e1626", borderRadius: 8, padding: 14, borderLeft: "3px solid #6d7ffb", lineHeight: 1.7 }}>
+                        <div style={{ fontSize: 14, fontWeight: 700, color: "#93a4fb", marginBottom: 10 }}>
                           📊 第 {snapshot.round || "?"} 轮态势简报
                           {snapshot.entity_count != null && (
-                            <span style={{ fontSize: 12, fontWeight: 400, color: "#64748b", marginLeft: 12 }}>
+                            <span style={{ fontSize: 12, fontWeight: 400, color: "#5b6a8c", marginLeft: 12 }}>
                               共 {snapshot.entity_count} 个实体存活
                             </span>
                           )}
@@ -1854,14 +1864,14 @@ export default function App() {
                                 const sortedMetrics = Object.keys(Object.values(groups)[0].metrics || {});
                                 const topMetrics = sortedMetrics.slice(0, 4);
                                 return (
-                                  <div style={{ marginBottom: 10, fontSize: 13, color: "#cbd5e1" }}>
+                                  <div style={{ marginBottom: 10, fontSize: 13, color: "#c8d3ea" }}>
                                     阵营概况：{domainNames.map((d, i) => (
-                                      <span key={d}>{i > 0 && "、"}<span style={{ color: ["#3b82f6", "#ef4444", "#22c55e", "#f59e0b"][i % 4] }}>{d}</span>（{groups[d].count}个实体）</span>
+                                      <span key={d}>{i > 0 && "、"}<span style={{ color: ["#6d7ffb", "#fb7185", "#34d399", "#f5b942"][i % 4] }}>{d}</span>（{groups[d].count}个实体）</span>
                                     ))}。
                                     {topMetrics.map(m => {
                                       const ranked = domainNames.map(d => ({ d, v: groups[d].metrics?.[m] || 0 })).sort((a, b) => b.v - a.v);
                                       if (ranked.length < 2 || ranked[0].v === ranked[1].v) return null;
-                                      return <span key={m}>{fmtMetric(m)}：<span style={{ color: "#60a5fa" }}>{ranked[0].d}</span>（{ranked[0].v}分）领先，<span style={{ color: "#94a3b8" }}>{ranked[ranked.length - 1].d}</span>（{ranked[ranked.length - 1].v}分）落后。{" "}</span>;
+                                      return <span key={m}>{fmtMetric(m)}：<span style={{ color: "#93a4fb" }}>{ranked[0].d}</span>（{ranked[0].v}分）领先，<span style={{ color: "#8fa0c2" }}>{ranked[ranked.length - 1].d}</span>（{ranked[ranked.length - 1].v}分）落后。{" "}</span>;
                                     })}
                                   </div>
                                 );
@@ -1870,7 +1880,7 @@ export default function App() {
                               {/* 风险预警 */}
                               {alerts && alerts.length > 0 && (
                                 <div style={{ marginBottom: 8 }}>
-                                  <div style={{ fontSize: 13, fontWeight: 600, color: "#f59e0b", marginBottom: 4 }}>⚠️ 风险预警</div>
+                                  <div style={{ fontSize: 13, fontWeight: 600, color: "#f5b942", marginBottom: 4 }}>⚠️ 风险预警</div>
                                   {alerts.map((a, i) => {
                                     const gap = a.value - a.threshold;
                                     const pct = Math.round((a.value / Math.max(a.threshold, 1)) * 100);
@@ -1878,7 +1888,7 @@ export default function App() {
                                       ? `仅剩 ${a.value} 分，已跌破淘汰线（${a.threshold}），面临出局风险`
                                       : `降至 ${a.value} 分（安全线 ${a.threshold}），若不改善将进一步恶化`;
                                     return (
-                                      <div key={i} style={{ color: a.severity === "critical" ? "#f87171" : "#f59e0b", fontSize: 12, marginBottom: 3 }}>
+                                      <div key={i} style={{ color: a.severity === "critical" ? "#fda4af" : "#f5b942", fontSize: 12, marginBottom: 3 }}>
                                         {a.severity === "critical" ? "🔴" : "🟡"} {a.entity} {fmtMetric(a.metric)} — {desc}
                                       </div>
                                     );
@@ -1891,9 +1901,9 @@ export default function App() {
                                 <div>
                                   <div style={{ fontSize: 13, fontWeight: 600, color: "#a78bfa", marginBottom: 4 }}>📋 近期动态</div>
                                   {recent.map((r, i) => (
-                                    <div key={i} style={{ fontSize: 12, color: "#94a3b8", marginBottom: 2, paddingLeft: 8, borderLeft: "2px solid #334155" }}>
-                                      <span style={{ color: "#cbd5e1" }}>{r.agent}</span>
-                                      <span style={{ color: "#64748b" }}> → {r.action}{r.content ? `（"${r.content.slice(0, 60)}${r.content.length > 60 ? "..." : ""}"）` : ""}</span>
+                                    <div key={i} style={{ fontSize: 12, color: "#8fa0c2", marginBottom: 2, paddingLeft: 8, borderLeft: "2px solid #223050" }}>
+                                      <span style={{ color: "#c8d3ea" }}>{r.agent}</span>
+                                      <span style={{ color: "#5b6a8c" }}> → {r.action}{r.content ? `（"${r.content.slice(0, 60)}${r.content.length > 60 ? "..." : ""}"）` : ""}</span>
                                     </div>
                                   ))}
                                 </div>
@@ -1914,13 +1924,13 @@ export default function App() {
                           if (!thresholds || !e.alive) return { dot: "#6b7280", text: "已淘汰" };
                            const maxRatio = Math.max(...keys.map(k => ((e.metrics || {})[k] || 0) / Math.max(thresholds[k] || 1, 1)));
                           if (keys.some(k => ((e.metrics || {})[k] || 0) <= (thresholds[k] || 0) * 1.5))
-                            return { dot: "#ef4444", text: "危急" };
+                            return { dot: "#fb7185", text: "危急" };
                           if (keys.some(k => ((e.metrics || {})[k] || 0) <= (thresholds[k] || 0) * 2))
                             return { dot: "#f97316", text: "受创" };
                           if (keys.some(k => ((e.metrics || {})[k] || 0) <= (thresholds[k] || 0) * 3))
-                            return { dot: "#f59e0b", text: "承压" };
-                          if (maxRatio >= 4) return { dot: "#16a34a", text: "强势" };
-                          return { dot: "#22c55e", text: "稳定" };
+                            return { dot: "#f5b942", text: "承压" };
+                          if (maxRatio >= 4) return { dot: "#10b981", text: "强势" };
+                          return { dot: "#34d399", text: "稳定" };
                         };
                         const weightedScore = (e: typeof entities[0]) => {
                           if (!thresholds || !e.metrics) return 0;
@@ -1935,29 +1945,29 @@ export default function App() {
                         };
                         return (
                           <div style={{ marginBottom: 16 }}>
-                            <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 10, borderLeft: "3px solid #22c55e", paddingLeft: 8 }}>实体态势一览</div>
-                            <div style={{ background: "#0f172a", borderRadius: 8, overflow: "hidden" }}>
+                            <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 10, borderLeft: "3px solid #34d399", paddingLeft: 8 }}>实体态势一览</div>
+                            <div style={{ background: "#0e1626", borderRadius: 8, overflow: "hidden" }}>
                               <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                                 <thead>
-                                  <tr style={{ borderBottom: "1px solid #1e293b" }}>
-                                    <th style={{ padding: "8px 10px", textAlign: "left", color: "#64748b", fontWeight: 600 }}>实体</th>
-                                    {keys.map(k => <th key={k} style={{ padding: "8px 6px", textAlign: "center", color: "#64748b", fontWeight: 500, fontSize: 11 }}>{fmtMetric(k)}</th>)}
-                                    <th style={{ padding: "8px 10px", textAlign: "center", color: "#64748b", fontWeight: 600, fontSize: 11 }}>状态</th>
+                                  <tr style={{ borderBottom: "1px solid #161f38" }}>
+                                    <th style={{ padding: "8px 10px", textAlign: "left", color: "#5b6a8c", fontWeight: 600 }}>实体</th>
+                                    {keys.map(k => <th key={k} style={{ padding: "8px 6px", textAlign: "center", color: "#5b6a8c", fontWeight: 500, fontSize: 11 }}>{fmtMetric(k)}</th>)}
+                                    <th style={{ padding: "8px 10px", textAlign: "center", color: "#5b6a8c", fontWeight: 600, fontSize: 11 }}>状态</th>
                                   </tr>
                                 </thead>
                                 <tbody>
                                   {entities.map(e => {
                                     const st = getStatus(e);
                                     return (
-                                      <tr key={e.name} style={{ borderBottom: "1px solid #1e293b" }}>
-                                        <td style={{ padding: "7px 10px", color: e.alive ? "#e2e8f0" : "#475569", fontWeight: 500 }}>{e.name}</td>
+                                      <tr key={e.name} style={{ borderBottom: "1px solid #161f38" }}>
+                                        <td style={{ padding: "7px 10px", color: e.alive ? "#e8edf8" : "#2d3d63", fontWeight: 500 }}>{e.name}</td>
                                         {keys.map(k => {
                                           const val = e.metrics?.[k];
                                           const th = thresholds?.[k];
                                           const warn = th != null && val != null && val <= th * 1.5;
                                           const crit = th != null && val != null && val <= th;
                                           return (
-                                            <td key={k} style={{ padding: "7px 4px", textAlign: "center", color: crit ? "#f87171" : warn ? "#f59e0b" : "#94a3b8", fontWeight: crit ? 700 : 400 }}>
+                                            <td key={k} style={{ padding: "7px 4px", textAlign: "center", color: crit ? "#fda4af" : warn ? "#f5b942" : "#8fa0c2", fontWeight: crit ? 700 : 400 }}>
                                               {val != null ? val : "-"}
                                             </td>
                                           );
@@ -1981,7 +1991,7 @@ export default function App() {
                       {/* ── 趋势折线图 ── */}
                       {trendSnapshots.length >= 2 && snapshot.entities && snapshot.entities.length > 0 && (() => {
                         const thresholds = (snapshot as any)._thresholds as Record<string, number> | undefined;
-                        const colors = ["#3b82f6","#ef4444","#22c55e","#f59e0b","#a78bfa","#06b6d4","#f97316","#ec4899","#84cc16","#14b8a6","#e11d48","#8b5cf6","#10b981","#f43f5e","#0ea5e9","#d946ef","#65a30d","#0891b2","#be123c","#7c3aed","#059669","#e11d48","#0284c7","#c026d3","#4d7c0f","#0e7490","#9f1239"];
+                        const colors = ["#6d7ffb","#fb7185","#34d399","#f5b942","#a78bfa","#06b6d4","#f97316","#ec4899","#84cc16","#14b8a6","#e11d48","#8b5cf6","#10b981","#f43f5e","#0ea5e9","#d946ef","#65a30d","#0891b2","#be123c","#7c3aed","#059669","#e11d48","#0284c7","#c026d3","#4d7c0f","#0e7490","#9f1239"];
                         const allEntities = (snapshot.entities as Array<{name:string,metrics:Record<string,number>,alive:boolean}>);
                         const chartH = 200; const padL = 60; const padR = 30; const padB = 30; const padT = 10;
                         const svgW = 800; const svgH = chartH + padB + padT;
@@ -2011,15 +2021,15 @@ export default function App() {
                         const yScale = (s: number) => padT + plotH - ((s - minScore) / Math.max(maxScore - minScore, 1)) * plotH;
                         return (
                           <div style={{ marginBottom: 16 }}>
-                            <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 10, borderLeft: "3px solid #8b5cf6", paddingLeft: 8 }}>综合得分趋势</div>
-                            <div style={{ overflowX: "auto", background: "#0f172a", borderRadius: 8, padding: 8 }}>
+                            <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 10, borderLeft: "3px solid #8b5cf6", paddingLeft: 8 }}>综合得分趋势</div>
+                            <div style={{ overflowX: "auto", background: "#0e1626", borderRadius: 8, padding: 8 }}>
                               <svg width={svgW} height={svgH} style={{ display: "block" }}>
                                 {/* Grid */}
-                                {[0,1,2,3,4].map(i => { const y = padT + (i/4)*plotH; const v = maxScore - (i/4)*(maxScore-minScore); return <line key={i} x1={padL} y1={y} x2={svgW-padR} y2={y} stroke="#1e293b" strokeWidth={1} />; })}
+                                {[0,1,2,3,4].map(i => { const y = padT + (i/4)*plotH; const v = maxScore - (i/4)*(maxScore-minScore); return <line key={i} x1={padL} y1={y} x2={svgW-padR} y2={y} stroke="#161f38" strokeWidth={1} />; })}
                                 {/* Y labels */}
-                                {[0,1,2,3,4].map(i => { const y = padT + (i/4)*plotH; const v = maxScore - (i/4)*(maxScore-minScore); return <text key={i} x={padL-8} y={y+4} textAnchor="end" fill="#64748b" fontSize={9}>{v.toFixed(0)}</text>; })}
+                                {[0,1,2,3,4].map(i => { const y = padT + (i/4)*plotH; const v = maxScore - (i/4)*(maxScore-minScore); return <text key={i} x={padL-8} y={y+4} textAnchor="end" fill="#5b6a8c" fontSize={9}>{v.toFixed(0)}</text>; })}
                                 {/* X labels */}
-                                {trendSnapshots.map(s => { const x = xScale(s.round); return <text key={s.round} x={x} y={svgH-8} textAnchor="middle" fill="#64748b" fontSize={9}>R{s.round}</text>; })}
+                                {trendSnapshots.map(s => { const x = xScale(s.round); return <text key={s.round} x={x} y={svgH-8} textAnchor="middle" fill="#5b6a8c" fontSize={9}>R{s.round}</text>; })}
                                 {/* Lines */}
                                 {Object.entries(entityScores).map(([name, points], ei) => {
                                   if (points.length < 2) return null;
@@ -2029,13 +2039,13 @@ export default function App() {
                                   return (
                                     <g key={name}>
                                       <path d={d} fill="none" stroke={color} strokeWidth={1.5} strokeOpacity={0.7} />
-                                      {points.map((p,i) => <circle key={i} cx={xScale(p.round)} cy={yScale(p.score)} r={i===points.length-1?3:1.5} fill={i===points.length-1?color:"#1e293b"} stroke={color} strokeWidth={1} />)}
+                                      {points.map((p,i) => <circle key={i} cx={xScale(p.round)} cy={yScale(p.score)} r={i===points.length-1?3:1.5} fill={i===points.length-1?color:"#161f38"} stroke={color} strokeWidth={1} />)}
                                       <text x={xScale(s.round)+5} y={yScale(s.score)+4} fill={color} fontSize={9}>{name.length>6?name.slice(0,6)+"..":name}</text>
                                     </g>
                                   );
                                 })}
                                 {/* Legend */}
-                                <text x={svgW-padR} y={padT+8} textAnchor="end" fill="#64748b" fontSize={9}>{rounds.length} rounds</text>
+                                <text x={svgW-padR} y={padT+8} textAnchor="end" fill="#5b6a8c" fontSize={9}>{rounds.length} rounds</text>
                               </svg>
                             </div>
                           </div>
@@ -2044,7 +2054,7 @@ export default function App() {
 
                     </>
                   ) : (
-                    <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                    <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                       {selected?.status === "complete" ? "✅ 推演已完成，请查看「报告」Tab"
                         : selected?.status ? (["simulating", "reporting"].includes(selected.status) ? "⏳ 等待首轮推演数据..."
                         : "推演启动后将显示实时态势")
@@ -2055,10 +2065,10 @@ export default function App() {
               )}
 
               {mainTab === "timeline" && (
-                <div style={{ padding: 16, color: "#cbd5e1", fontSize: 13, display: "flex", flexDirection: "column", height: "100%" }}>
+                <div style={{ padding: 16, color: "#c8d3ea", fontSize: 13, display: "flex", flexDirection: "column", height: "100%" }}>
                   <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
                     {(["timeline", "causal"] as const).map(v => (
-                      <button key={v} onClick={() => setTimelineView(v)} style={{ padding: "3px 12px", borderRadius: 6, fontSize: 13, cursor: "pointer", border: "1px solid #334155", background: timelineView === v ? "#3b82f6" : "#0f172a", color: timelineView === v ? "#fff" : "#94a3b8" }}>{v === "timeline" ? "时间线" : "因果图"}</button>
+                      <button key={v} onClick={() => setTimelineView(v)} style={{ padding: "3px 12px", borderRadius: 6, fontSize: 13, cursor: "pointer", border: "1px solid #223050", background: timelineView === v ? "#6d7ffb" : "#0e1626", color: timelineView === v ? "#fff" : "#8fa0c2" }}>{v === "timeline" ? "时间线" : "因果图"}</button>
                     ))}
                   </div>
                   <div style={{ flex: 1, overflow: "auto" }}>
@@ -2066,29 +2076,29 @@ export default function App() {
                   timeline && (timeline.timelines.length > 0 || timeline.sequence.length > 0) ? (
                     <>
                       <div style={{ marginBottom: 18 }}>
-                        <div style={{ fontSize: 13, fontWeight: 700, color: "#60a5fa", marginBottom: 6, borderLeft: "3px solid #3b82f6", paddingLeft: 8 }}>
+                        <div style={{ fontSize: 13, fontWeight: 700, color: "#93a4fb", marginBottom: 6, borderLeft: "3px solid #6d7ffb", paddingLeft: 8 }}>
                           智能体行动时间线
                         </div>
                         {timeline.timelines.map((t, i) => {
                           const hasFsm = t.actions.some(a => a.driver === "fsm");
                           const canOverride = selected?.status === "simulating";
                           return (
-                          <div key={i} style={{ marginBottom: 10, background: "#0f172a", borderRadius: 6, padding: 8 }}>
+                          <div key={i} style={{ marginBottom: 10, background: "#0e1626", borderRadius: 6, padding: 8 }}>
                             <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
                               <span>{t.agent_name}</span>
                               {hasFsm && canOverride && (
                                 <button onClick={() => { setOvAgent(ovAgent === t.agent_name ? null : t.agent_name); setOvAction(""); }}
                                   title="FSM 接管中，可强制指定该角色下一步动作"
-                                  style={{ fontSize: 11, padding: "1px 8px", borderRadius: 6, cursor: "pointer", border: "1px solid #374151", background: "#1e293b", color: "#fbbf24" }}>⚙ 干预</button>
+                                  style={{ fontSize: 11, padding: "1px 8px", borderRadius: 6, cursor: "pointer", border: "1px solid #2a3854", background: "#161f38", color: "#fbbf24" }}>⚙ 干预</button>
                               )}
                             </div>
                             {ovAgent === t.agent_name && (
-                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, margin: "6px 0", background: "#1e293b", borderRadius: 6, padding: 6 }}>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, margin: "6px 0", background: "#161f38", borderRadius: 6, padding: 6 }}>
                                 <input value={ovAction} onChange={e => setOvAction(e.target.value)} placeholder="强制动作(如 attack)" style={{ flex: 1, minWidth: 100, height: 26, fontSize: 12 }} />
                                 <input value={ovTarget} onChange={e => setOvTarget(e.target.value)} placeholder="目标(可选)" list="ov-ents" style={{ width: 90, height: 26, fontSize: 12 }} />
                                 <input type="number" min={0} max={1} step={0.1} value={ovIntensity} onChange={e => setOvIntensity(Number(e.target.value))} title="强度" style={{ width: 56, height: 26, fontSize: 12 }} />
                                 <input type="number" min={1} max={20} value={ovRounds} onChange={e => setOvRounds(Math.max(1, Number(e.target.value) || 1))} title="轮数" style={{ width: 48, height: 26, fontSize: 12 }} />
-                                <button onClick={() => submitFsmOverride(t.agent_name)} style={{ height: 26, fontSize: 12, padding: "0 10px", borderRadius: 6, cursor: "pointer", border: "none", background: "#3b82f6", color: "#fff" }}>强制</button>
+                                <button onClick={() => submitFsmOverride(t.agent_name)} style={{ height: 26, fontSize: 12, padding: "0 10px", borderRadius: 6, cursor: "pointer", border: "none", background: "#6d7ffb", color: "#fff" }}>强制</button>
                                 <datalist id="ov-ents">{(graphData?.nodes || []).map(n => <option key={n.id} value={n.name} />)}</datalist>
                               </div>
                             )}
@@ -2096,10 +2106,10 @@ export default function App() {
                               {t.actions.map((a, j) => (
                                 <li key={j}>
                                   <span style={{ color: "#a78bfa" }}>{a.action}</span>
-                                  {a.driver === "fsm" ? <span style={{ color: "#64748b", fontSize: 11 }}> [FSM]</span>
+                                  {a.driver === "fsm" ? <span style={{ color: "#5b6a8c", fontSize: 11 }}> [FSM]</span>
                                     : a.driver === "forced" ? <span style={{ color: "#fbbf24", fontSize: 11 }}> [强制]</span> : null}
                                   {a.description ? <span> — {a.description}</span> : null}
-                                  {a.effect ? <span style={{ marginLeft: 6, fontSize: 11, color: a.effect.includes("-") ? "#f87171" : "#34d399" }}>（{a.effect}）</span> : null}
+                                  {a.effect ? <span style={{ marginLeft: 6, fontSize: 11, color: a.effect.includes("-") ? "#fda4af" : "#34d399" }}>（{a.effect}）</span> : null}
                                 </li>
                               ))}
                             </ul>
@@ -2109,11 +2119,11 @@ export default function App() {
                       </div>
                       {timeline.sequence.length > 0 && (
                         <div>
-                          <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0", marginBottom: 6, borderLeft: "3px solid #a78bfa", paddingLeft: 8 }}>事件序列（按时间）</div>
+                          <div style={{ fontSize: 13, fontWeight: 700, color: "#e8edf8", marginBottom: 6, borderLeft: "3px solid #a78bfa", paddingLeft: 8 }}>事件序列（按时间）</div>
                           <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
                             {timeline.sequence.map((e, i) => (
-                              <li key={i}><span style={{ color: "#94a3b8" }}>{e.agent_name}</span> {e.action}{e.description ? `: ${e.description}` : ""}
-                                {e.effect ? <span style={{ marginLeft: 6, fontSize: 11, color: e.effect.includes("-") ? "#f87171" : "#34d399" }}>（{e.effect}）</span> : null}
+                              <li key={i}><span style={{ color: "#8fa0c2" }}>{e.agent_name}</span> {e.action}{e.description ? `: ${e.description}` : ""}
+                                {e.effect ? <span style={{ marginLeft: 6, fontSize: 11, color: e.effect.includes("-") ? "#fda4af" : "#34d399" }}>（{e.effect}）</span> : null}
                               </li>
                             ))}
                           </ul>
@@ -2121,14 +2131,14 @@ export default function App() {
                       )}
                     </>
                   ) : (
-                    <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                    <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                       {selected.status === "complete" ? "暂无行动时序数据" : "推演完成后将生成行动时间线"}
                     </div>
                   )
                   ) : (
                      causal && causal.nodes.length > 0 ? (
                        <>
-                         <div style={{ flex: 1, minHeight: 250, marginBottom: 12, background: "#0d1117", borderRadius: 6, position: "relative" }}>
+                         <div style={{ flex: 1, minHeight: 250, marginBottom: 12, background: "#0a0f1e", borderRadius: 6, position: "relative" }}>
                            <div style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0 }}>
                              <ForceGraph3D
                              ref={causalGraphRef}
@@ -2137,10 +2147,10 @@ export default function App() {
                                links: causal.links.map(l => ({ source: l.source, target: l.target, value: l.label })),
                              }}
                              nodeLabel={(n: any) => `${n.name}\n${n.group}`}
-                             nodeColor={(n: any) => n.group === "agent" ? "#3b82f6" : n.group === "event" ? "#a78bfa" : "#f59e0b"}
+                             nodeColor={(n: any) => n.group === "agent" ? "#6d7ffb" : n.group === "event" ? "#a78bfa" : "#f5b942"}
                              linkLabel={(l: any) => String(l.value)}
                              linkDirectionalArrowLength={3}
-                             backgroundColor="#0d1117"
+                             backgroundColor="#0a0f1e"
                              onNodeClick={(n: any) => setSelectedCausalNode(n ? n.id : null)}
                              />
                            </div>
@@ -2151,21 +2161,21 @@ export default function App() {
                                { label: "⊡", title: "重置视图（显示全部节点与连线）", onClick: () => resetGraph(causalGraphRef) },
                              ].map(b => (
                                <button key={b.label} title={b.title} onClick={b.onClick}
-                                 style={{ width: 28, height: 28, borderRadius: 4, cursor: "pointer", background: "rgba(15,23,42,0.7)", color: "#e2e8f0", border: "1px solid #334155", fontSize: 14, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
+                                 style={{ width: 28, height: 28, borderRadius: 4, cursor: "pointer", background: "rgba(6,10,20,0.78)", color: "#e8edf8", border: "1px solid #223050", fontSize: 14, lineHeight: 1, display: "flex", alignItems: "center", justifyContent: "center" }}>
                                  {b.label}
                                </button>
                              ))}
                            </div>
                          </div>
                          {selectedCausalNode && (
-                           <div style={{ marginBottom: 12, background: "#0f172a", borderRadius: 6, padding: 10, borderLeft: "3px solid #60a5fa" }}>
+                           <div style={{ marginBottom: 12, background: "#0e1626", borderRadius: 6, padding: 10, borderLeft: "3px solid #93a4fb" }}>
                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                               <span style={{ fontWeight: 600, color: "#60a5fa", fontSize: 12 }}>
+                               <span style={{ fontWeight: 600, color: "#93a4fb", fontSize: 12 }}>
                                  📌 选中：{causal.nodes.find(n => n.id === selectedCausalNode)?.label || selectedCausalNode}
                                </span>
-                               <button onClick={() => setSelectedCausalNode(null)} style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 14 }}>✕</button>
+                               <button onClick={() => setSelectedCausalNode(null)} style={{ background: "none", border: "none", color: "#8fa0c2", cursor: "pointer", fontSize: 14 }}>✕</button>
                              </div>
-                              <div style={{ fontSize: 12, color: "#94a3b8", lineHeight: 1.6 }}>
+                              <div style={{ fontSize: 12, color: "#8fa0c2", lineHeight: 1.6 }}>
                                 {(() => {
                                   const node = causal.nodes.find(n => n.id === selectedCausalNode);
                                   if (!node) return null;
@@ -2199,7 +2209,7 @@ export default function App() {
                                   // Outgoing nodes (selected → target)
                                   if (outgoingLinks.length > 0) {
                                     const topOut = getTopNodes(outgoingLinks, l => l.target, 5);
-                                    descParts.push(<div key="out-title" style={{ marginTop: 6, color: "#60a5fa", fontWeight: 600 }}>──── 去向（指向 {topOut.length} 个节点）</div>);
+                                    descParts.push(<div key="out-title" style={{ marginTop: 6, color: "#93a4fb", fontWeight: 600 }}>──── 去向（指向 {topOut.length} 个节点）</div>);
                                     topOut.forEach((x, i) => {
                                       const lbl = x.node!.label + (x.node!.desc ? ` — ${x.node!.desc.slice(0, 80)}` : "");
                                       descParts.push(<div key={`out-${i}`} style={{ paddingLeft: 8 }}>• [{x.node!.kind}] {lbl}</div>);
@@ -2211,16 +2221,16 @@ export default function App() {
                            </div>
                          )}
                          <div>
-                           <div style={{ fontSize: 13, fontWeight: 700, color: "#f87171", marginBottom: 6, borderLeft: "3px solid #ef4444", paddingLeft: 8 }}>因果归因（源 → 目标 累计指标影响，负=致衰）</div>
+                           <div style={{ fontSize: 13, fontWeight: 700, color: "#fda4af", marginBottom: 6, borderLeft: "3px solid #fb7185", paddingLeft: 8 }}>因果归因（源 → 目标 累计指标影响，负=致衰）</div>
                            <ul style={{ margin: 0, paddingLeft: 18, lineHeight: 1.8 }}>
                              {causal.summary.map((s, i) => (
-                               <li key={i}><span style={{ color: "#94a3b8" }}>{s.source}</span> → <span style={{ color: "#94a3b8" }}>{s.target}</span>: {s.metric}{s.amount >= 0 ? "+" : ""}{s.amount}</li>
+                               <li key={i}><span style={{ color: "#8fa0c2" }}>{s.source}</span> → <span style={{ color: "#8fa0c2" }}>{s.target}</span>: {s.metric}{s.amount >= 0 ? "+" : ""}{s.amount}</li>
                              ))}
                            </ul>
                          </div>
                        </>
                     ) : (
-                      <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                      <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                         {selected.status === "complete" ? "暂无因果数据" : "推演完成后将生成因果图"}
                       </div>
                     )
@@ -2232,11 +2242,11 @@ export default function App() {
               {mainTab === "logs" && (
                 <div ref={logsRef} style={{ padding: 8, fontSize: 12 }}>
                   {logs.length === 0 && (
-                    <div style={{ color: "#94a3b8", textAlign: "center", padding: 10 }}>暂无日志</div>
+                    <div style={{ color: "#8fa0c2", textAlign: "center", padding: 10 }}>暂无日志</div>
                   )}
                   {logs.map((l, i) => (
-                    <div key={i} style={{ padding: "1px 0", color: "#94a3b8", fontFamily: "monospace" }}>
-                      <span style={{ color: "#3b82f6", marginRight: 8 }}>[{l.phase}]</span>
+                    <div key={i} style={{ padding: "1px 0", color: "#8fa0c2", fontFamily: "monospace" }}>
+                      <span style={{ color: "#6d7ffb", marginRight: 8 }}>[{l.phase}]</span>
                       {l.message}
                     </div>
                   ))}
@@ -2244,32 +2254,32 @@ export default function App() {
               )}
 
               {mainTab === "optimize" && (
-                <div style={{ padding: 16, color: "#cbd5e1", fontSize: 13 }}>
+                <div style={{ padding: 16, color: "#c8d3ea", fontSize: 13 }}>
                   {optRunning && optProgress && (
                     <div style={{ marginBottom: 16 }}>
                       <div style={{ marginBottom: 4 }}>
                         进行中：{optProgress.current}（{optProgress.done}/{optProgress.total}，当前最高胜分 {optProgress.best_win.toFixed(2)}）
                       </div>
-                      <div style={{ height: 8, background: "#0f172a", borderRadius: 4, overflow: "hidden" }}>
-                        <div style={{ height: "100%", width: `${optProgress.total ? (optProgress.done / optProgress.total * 100) : 0}%`, background: "#3b82f6" }} />
+                      <div style={{ height: 8, background: "#0e1626", borderRadius: 4, overflow: "hidden" }}>
+                        <div style={{ height: "100%", width: `${optProgress.total ? (optProgress.done / optProgress.total * 100) : 0}%`, background: "#6d7ffb" }} />
                       </div>
                     </div>
                   )}
                   {!optReport && !optRunning && (
-                    <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                    <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                       在左侧启用“策略优化器”，配置胜利条件与多个方案后点“启动优化”。
                     </div>
                   )}
                   {optReport && (
                     <>
                       {optReport.cancelled && (
-                        <div style={{ color: "#f59e0b", marginBottom: 8 }}>
+                        <div style={{ color: "#f5b942", marginBottom: 8 }}>
                           ⚠ 优化已取消，以下为已完成部分（{optReport.completed_runs}/{optReport.total_runs}）
                         </div>
                       )}
                       {optReport.recommended && (
-                        <div style={{ marginBottom: 16, background: "#0f172a", border: "1px solid #3b82f6", borderRadius: 8, padding: 12 }}>
-                          <div style={{ fontSize: 13, fontWeight: 700, color: "#60a5fa", marginBottom: 4 }}>🏆 推荐方案：{optReport.recommended.name}</div>
+                        <div style={{ marginBottom: 16, background: "#0e1626", border: "1px solid #6d7ffb", borderRadius: 8, padding: 12 }}>
+                          <div style={{ fontSize: 13, fontWeight: 700, color: "#93a4fb", marginBottom: 4 }}>🏆 推荐方案：{optReport.recommended.name}</div>
                           <div style={{ fontSize: 13 }}>
                             胜率 {(optReport.recommended.win_mean * 100).toFixed(0)}%
                             （95%CI {(optReport.recommended.win_ci95[0] * 100).toFixed(0)}–{(optReport.recommended.win_ci95[1] * 100).toFixed(0)}%）
@@ -2277,7 +2287,7 @@ export default function App() {
                              · 成本 {optReport.recommended.cost_mean.toFixed(2)}
                            </div>
                            {optReport.recommendation_rationale && (
-                             <div style={{ fontSize: 13, color: "#94a3b8", marginTop: 6, lineHeight: 1.7 }}>
+                             <div style={{ fontSize: 13, color: "#8fa0c2", marginTop: 6, lineHeight: 1.7 }}>
                                {optReport.recommendation_rationale}
                              </div>
                            )}
@@ -2285,36 +2295,36 @@ export default function App() {
                       )}
                       {optReport.scenarios && optReport.scenarios.length > 0 && (
                         <div style={{ marginBottom: 16 }}>
-                          <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0", marginBottom: 6 }}>胜率 / 成本 散点（帕累托前沿高亮）</div>
-                          <svg width={360} height={300} style={{ background: "#0f172a", borderRadius: 8 }}>
-                            <line x1={40} y1={260} x2={340} y2={260} stroke="#334155" />
-                            <line x1={40} y1={20} x2={40} y2={260} stroke="#334155" />
+                          <div style={{ fontSize: 13, fontWeight: 700, color: "#e8edf8", marginBottom: 6 }}>胜率 / 成本 散点（帕累托前沿高亮）</div>
+                          <svg width={360} height={300} style={{ background: "#0e1626", borderRadius: 8 }}>
+                            <line x1={40} y1={260} x2={340} y2={260} stroke="#223050" />
+                            <line x1={40} y1={20} x2={40} y2={260} stroke="#223050" />
                             {optReport.scenarios.map((s: any, i: number) => {
                               const cx = 40 + s.cost_mean * 300;
                               const cy = 260 - s.win_mean * 240;
                               return (
                                 <g key={i}>
-                                  <circle cx={cx} cy={cy} r={6} fill={s.is_pareto ? "#34d399" : "#64748b"} stroke="#0f172a" />
-                                  <text x={cx + 8} y={cy + 4} fill="#cbd5e1" fontSize={10}>{s.name}</text>
+                                  <circle cx={cx} cy={cy} r={6} fill={s.is_pareto ? "#34d399" : "#5b6a8c"} stroke="#0e1626" />
+                                  <text x={cx + 8} y={cy + 4} fill="#c8d3ea" fontSize={10}>{s.name}</text>
                                 </g>
                               );
                             })}
-                            <text x={190} y={285} textAnchor="middle" fill="#94a3b8" fontSize={12}>成本 (Cost) →</text>
-                            <text x={14} y={140} textAnchor="middle" fill="#94a3b8" fontSize={12} transform="rotate(-90, 14, 140)">胜率 (Win Rate) →</text>
+                            <text x={190} y={285} textAnchor="middle" fill="#8fa0c2" fontSize={12}>成本 (Cost) →</text>
+                            <text x={14} y={140} textAnchor="middle" fill="#8fa0c2" fontSize={12} transform="rotate(-90, 14, 140)">胜率 (Win Rate) →</text>
                           </svg>
                         </div>
                       )}
-                      <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0", marginBottom: 6 }}>各方案统计</div>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: "#e8edf8", marginBottom: 6 }}>各方案统计</div>
                       {optReport.scenarios && optReport.scenarios.map((s: any, i: number) => (
-                        <div key={i} style={{ marginBottom: 8, background: "#0f172a", borderRadius: 6, padding: 8, borderLeft: `3px solid ${s.is_pareto ? "#34d399" : "#475569"}` }}>
+                        <div key={i} style={{ marginBottom: 8, background: "#0e1626", borderRadius: 6, padding: 8, borderLeft: `3px solid ${s.is_pareto ? "#34d399" : "#2d3d63"}` }}>
                           <div style={{ fontWeight: 600 }}>{s.name} {s.is_pareto && <span style={{ fontSize: 11, color: "#34d399" }}>（帕累托）</span>}</div>
-                          <div style={{ fontSize: 13, color: "#94a3b8" }}>
+                          <div style={{ fontSize: 13, color: "#8fa0c2" }}>
                             胜率 {(s.win_mean * 100).toFixed(0)}% ± {((s.win_ci95 ? (s.win_ci95[1] - s.win_mean) : 0) * 100).toFixed(0)}%
                             · 成功率 {(s.success_rate * 100).toFixed(0)}%
                             · 成本 {s.cost_mean.toFixed(2)}
                             · {s.runs} 次
                           </div>
-                          {s.directive && <div style={{ fontSize: 12, color: "#64748b", marginTop: 2 }}>指令：{s.directive}</div>}
+                          {s.directive && <div style={{ fontSize: 12, color: "#5b6a8c", marginTop: 2 }}>指令：{s.directive}</div>}
                         </div>
                       ))}
                     </>
@@ -2323,7 +2333,7 @@ export default function App() {
               )}
 
               {mainTab === "token" && (
-                <div style={{ padding: 16, color: "#cbd5e1", fontSize: 13, overflowY: "auto" }}>
+                <div style={{ padding: 16, color: "#c8d3ea", fontSize: 13, overflowY: "auto" }}>
                   {tokenData ? (
                     <>
                       {/* 总览卡片 */}
@@ -2332,13 +2342,13 @@ export default function App() {
                           const fmt = (n: number) => n < 10000 ? `${n}` : n < 1_000_000 ? `${(n / 1000).toFixed(1)}K` : `${(n / 1_000_000).toFixed(2)}M`;
                           const t = (n: number) => `${fmt(n)} (入${fmt(tokenData.total_prompt_tokens)}/出${fmt(tokenData.total_completion_tokens)})`;
                           return [
-                          { label: "总 Tokens", value: fmt(tokenData.total_tokens), color: "#3b82f6" },
+                          { label: "总 Tokens", value: fmt(tokenData.total_tokens), color: "#6d7ffb" },
                           { label: "输入", value: fmt(tokenData.total_prompt_tokens), color: "#8b5cf6" },
                           { label: "输出", value: fmt(tokenData.total_completion_tokens), color: "#06b6d4" },
-                          { label: "输入/输出比", value: tokenData.total_prompt_tokens > 0 ? `1:${(tokenData.total_completion_tokens / tokenData.total_prompt_tokens).toFixed(2)}` : "N/A", color: "#f59e0b" },
+                          { label: "输入/输出比", value: tokenData.total_prompt_tokens > 0 ? `1:${(tokenData.total_completion_tokens / tokenData.total_prompt_tokens).toFixed(2)}` : "N/A", color: "#f5b942" },
                         ].map(c => (
-                          <div key={c.label} style={{ background: "#0f172a", borderRadius: 8, padding: 12, borderLeft: `3px solid ${c.color}` }}>
-                            <div style={{ fontSize: 11, color: "#94a3b8", marginBottom: 4 }}>{c.label}</div>
+                          <div key={c.label} style={{ background: "#0e1626", borderRadius: 8, padding: 12, borderLeft: `3px solid ${c.color}` }}>
+                            <div style={{ fontSize: 11, color: "#8fa0c2", marginBottom: 4 }}>{c.label}</div>
                             <div style={{ fontSize: 18, fontWeight: 700, color: c.color }}>{c.value}</div>
                           </div>
                         ))})()}
@@ -2347,12 +2357,12 @@ export default function App() {
                       {/* 各阶段分布 */}
                       {tokenData.phases && Object.keys(tokenData.phases).length > 0 && (
                         <div style={{ marginBottom: 20 }}>
-                          <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 10, borderLeft: "3px solid #3b82f6", paddingLeft: 8 }}>各阶段分布</div>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 10, borderLeft: "3px solid #6d7ffb", paddingLeft: 8 }}>各阶段分布</div>
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {Object.entries(tokenData.phases).map(([phase, pdata]) => (
                               <div key={phase} style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                                <span style={{ width: 80, fontSize: 12, color: "#94a3b8", textAlign: "right", flexShrink: 0 }}>{phase === "ontology" ? "本体生成" : phase === "quantify" ? "量化识别" : phase === "graph" ? "图谱构建" : phase === "agents" ? "智能体工厂" : phase === "simulation" ? "模拟推演" : phase === "report" ? "报告生成" : phase === "resume" ? "续推恢复" : phase}</span>
-                                <div style={{ flex: 1, height: 20, background: "#0f172a", borderRadius: 4, overflow: "hidden", display: "flex" }}>
+                                <span style={{ width: 80, fontSize: 12, color: "#8fa0c2", textAlign: "right", flexShrink: 0 }}>{phase === "ontology" ? "本体生成" : phase === "quantify" ? "量化识别" : phase === "graph" ? "图谱构建" : phase === "agents" ? "智能体工厂" : phase === "simulation" ? "模拟推演" : phase === "report" ? "报告生成" : phase === "resume" ? "续推恢复" : phase}</span>
+                                <div style={{ flex: 1, height: 20, background: "#0e1626", borderRadius: 4, overflow: "hidden", display: "flex" }}>
                                    {tokenData.total_tokens > 0 && (
                                     <>
                                       <div style={{ height: "100%", background: "#8b5cf6", width: `${(pdata.prompt / tokenData.total_tokens * 100).toFixed(1)}%` }} title={`输入 ${pdata.prompt.toLocaleString()}`} />
@@ -2360,11 +2370,11 @@ export default function App() {
                                     </>
                                   )}
                                 </div>
-                                <span style={{ width: 60, fontSize: 11, color: "#64748b", textAlign: "left", flexShrink: 0 }}>{pdata.total < 10000 ? pdata.total : pdata.total < 1_000_000 ? (pdata.total/1000).toFixed(1) + "K" : (pdata.total/1_000_000).toFixed(2) + "M"}</span>
+                                <span style={{ width: 60, fontSize: 11, color: "#5b6a8c", textAlign: "left", flexShrink: 0 }}>{pdata.total < 10000 ? pdata.total : pdata.total < 1_000_000 ? (pdata.total/1000).toFixed(1) + "K" : (pdata.total/1_000_000).toFixed(2) + "M"}</span>
                               </div>
                             ))}
                           </div>
-                          <div style={{ display: "flex", gap: 16, marginTop: 8, fontSize: 11, color: "#64748b" }}>
+                          <div style={{ display: "flex", gap: 16, marginTop: 8, fontSize: 11, color: "#5b6a8c" }}>
                             <span><span style={{ color: "#8b5cf6" }}>■</span> 输入</span>
                             <span><span style={{ color: "#06b6d4" }}>■</span> 输出</span>
                           </div>
@@ -2374,7 +2384,7 @@ export default function App() {
                       {/* 轮次柱状图 */}
                       {tokenData.rounds && Object.keys(tokenData.rounds).length > 0 && (
                         <div style={{ marginBottom: 20 }}>
-                          <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 10, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>Token 消耗趋势 (每轮)</div>
+                          <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 10, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>Token 消耗趋势 (每轮)</div>
                            {(() => {
                              const rounds = Object.entries(tokenData.rounds);
                              if (rounds.length === 0) return null;
@@ -2396,12 +2406,12 @@ export default function App() {
                                     const val = maxTotal < 10000 ? (maxTotal * i / 4).toFixed(0)
                                       : maxTotal < 1_000_000 ? ((maxTotal / 1000) * i / 4).toFixed(1) + "K"
                                       : ((maxTotal / 1_000_000) * i / 4).toFixed(1) + "M";
-                                    return <text key={i} x={padL - 8} y={y + 4} textAnchor="end" fill="#64748b" fontSize={10}>{val}</text>;
+                                    return <text key={i} x={padL - 8} y={y + 4} textAnchor="end" fill="#5b6a8c" fontSize={10}>{val}</text>;
                                   })}
                                   {/* Grid lines */}
                                   {[0, 1, 2, 3, 4].map(i => {
                                     const y = chartH - (i / 4) * chartH + 10;
-                                    return <line key={i} x1={padL} y1={y} x2={svgW} y2={y} stroke="#1e293b" strokeWidth={1} />;
+                                    return <line key={i} x1={padL} y1={y} x2={svgW} y2={y} stroke="#161f38" strokeWidth={1} />;
                                   })}
                                   {rounds.map(([rnd, rdata], idx) => {
                                     const x = padL + idx * (barW + 6);
@@ -2410,11 +2420,11 @@ export default function App() {
                                     const yBase = chartH + 10;
                                     return (
                                       <g key={rnd}>
-                                        <rect x={x} y={yBase - hPrompt - hCompl} width={barW} height={hPrompt + hCompl} fill="#1e293b" rx={2} />
+                                        <rect x={x} y={yBase - hPrompt - hCompl} width={barW} height={hPrompt + hCompl} fill="#161f38" rx={2} />
                                         <rect x={x} y={yBase - hPrompt - hCompl} width={barW} height={hPrompt} fill="#8b5cf6" rx={2} />
                                         <rect x={x} y={yBase - hCompl} width={barW} height={hCompl} fill="#06b6d4" rx={2} />
                                         {idx % labelEvery === 0 && (
-                                          <text x={x + barW / 2} y={yBase + 14} textAnchor="middle" fill="#64748b" fontSize={9}>R{rnd}</text>
+                                          <text x={x + barW / 2} y={yBase + 14} textAnchor="middle" fill="#5b6a8c" fontSize={9}>R{rnd}</text>
                                         )}
                                         <title>{`R${rnd}: 入${rdata.prompt.toLocaleString()} 出${rdata.completion.toLocaleString()} 合计${rdata.total.toLocaleString()}`}</title>
                                       </g>
@@ -2428,7 +2438,7 @@ export default function App() {
                       )}
                     </>
                   ) : (
-                    <div style={{ color: "#64748b", textAlign: "center", paddingTop: 60 }}>
+                    <div style={{ color: "#5b6a8c", textAlign: "center", paddingTop: 60 }}>
                       {selected?.status && RUNNING_SET.has(selected.status) ? "等待 LLM 调用统计..." : "暂无 Token 统计数据"}
                     </div>
                   )}
@@ -2437,7 +2447,7 @@ export default function App() {
             </div>
 
             {selected.status === "simulating" && (
-              <div style={{ display: "flex", gap: 6, padding: "6px 12px", borderTop: "1px solid #374151", background: "#1e293b" }}>
+              <div style={{ display: "flex", gap: 6, padding: "6px 12px", borderTop: "1px solid #2a3854", background: "#161f38" }}>
                 <input
                   style={{ flex: 1, height: 28, fontSize: 13, width: "100%" }}
                   placeholder="输入干预指令（例如：全体转向保守策略）"
@@ -2457,7 +2467,7 @@ export default function App() {
             )}
           </>
         ) : (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#94a3b8", fontSize: 14 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "center", height: "100%", color: "#8fa0c2", fontSize: 14 }}>
             请选择一个推演会话以开始
           </div>
         )}
@@ -2466,13 +2476,13 @@ export default function App() {
       {/* ── P1b 集成推演结果模态框 ── */}
       {showEnsResult && ensJob?.result && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowEnsResult(false)}>
-          <div style={{ background: "#0f172a", borderRadius: 12, padding: 20, width: 880, maxWidth: "92vw", maxHeight: "86vh", overflow: "auto", border: "1px solid #334155" }} onClick={e => e.stopPropagation()}>
+          <div style={{ background: "#0e1626", borderRadius: 12, padding: 20, width: 880, maxWidth: "92vw", maxHeight: "86vh", overflow: "auto", border: "1px solid #223050" }} onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <h2 style={{ margin: 0, fontSize: 17, color: "#e2e8f0" }}>
+              <h2 style={{ margin: 0, fontSize: 17, color: "#e8edf8" }}>
                 🎲 集成推演聚合
                 {ensJob.status === "cancelled" && <span style={{ fontSize: 13, color: "#fbbf24", marginLeft: 8 }}>（已取消——仅聚合已完成运行）</span>}
               </h2>
-              <button onClick={() => setShowEnsResult(false)} style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 20 }}>✕</button>
+              <button onClick={() => setShowEnsResult(false)} style={{ background: "none", border: "none", color: "#8fa0c2", cursor: "pointer", fontSize: 20 }}>✕</button>
             </div>
 
             {(() => {
@@ -2482,62 +2492,62 @@ export default function App() {
               return (
                 <>
                   {/* ── 共识摘要 ── */}
-                  <div style={{ background: "#0f172a", border: "1px solid #334155", borderLeft: "3px solid #3b82f6", borderRadius: 8, padding: 12, marginBottom: 14 }}>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8 }}>
+                  <div style={{ background: "#0e1626", border: "1px solid #223050", borderLeft: "3px solid #6d7ffb", borderRadius: 8, padding: 12, marginBottom: 14 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 8 }}>
                       ⚖️ 共识（{c.n_runs ?? res.runs?.length ?? "?"} 次运行聚合）
                     </div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
                       {(c.stable_winners || []).map(w => (
-                        <span key={`ew-${w}`} style={{ background: "#052e16", color: "#4ade80", border: "1px solid #16a34a", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 一致达标</span>
+                        <span key={`ew-${w}`} style={{ background: "#06281e", color: "#6ee7b7", border: "1px solid #10b981", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>🏆 {w} 一致达标</span>
                       ))}
                       {(c.stable_eliminated || []).map(w => (
-                        <span key={`ee-${w}`} style={{ background: "#1e293b", color: "#94a3b8", border: "1px solid #475569", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>💀 {w} 一致淘汰</span>
+                        <span key={`ee-${w}`} style={{ background: "#161f38", color: "#8fa0c2", border: "1px solid #2d3d63", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>💀 {w} 一致淘汰</span>
                       ))}
                       {(c.high_variance || []).map(w => (
                         <span key={`ev-${w}`} style={{ background: "#422006", color: "#fde68a", border: "1px solid #a16207", borderRadius: 6, padding: "2px 10px", fontSize: 13 }}>⚠ {w} 高方差</span>
                       ))}
                       {(c.stable_winners || []).length === 0 && (c.stable_eliminated || []).length === 0 && (c.high_variance || []).length === 0 && (
-                        <span style={{ fontSize: 13, color: "#64748b" }}>无跨运行一致的达标/淘汰方</span>
+                        <span style={{ fontSize: 13, color: "#5b6a8c" }}>无跨运行一致的达标/淘汰方</span>
                       )}
                     </div>
-                    {c.headline && <div style={{ fontSize: 13, color: "#cbd5e1", marginBottom: 6 }}>{c.headline}</div>}
-                    {c.note && <div style={{ fontSize: 11, color: "#64748b", lineHeight: 1.6 }}>ℹ️ {c.note}</div>}
+                    {c.headline && <div style={{ fontSize: 13, color: "#c8d3ea", marginBottom: 6 }}>{c.headline}</div>}
+                    {c.note && <div style={{ fontSize: 11, color: "#5b6a8c", lineHeight: 1.6 }}>ℹ️ {c.note}</div>}
                   </div>
 
                   {/* ── 实体统计（按 win_score 均值降序，后端已排序） ── */}
                   {(res.entities || []).length > 0 && (
                     <div style={{ marginBottom: 14 }}>
-                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8, borderLeft: "3px solid #8b5cf6", paddingLeft: 8 }}>实体分布统计</div>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 8, borderLeft: "3px solid #8b5cf6", paddingLeft: 8 }}>实体分布统计</div>
                       <div style={{ overflowX: "auto" }}>
                         <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12 }}>
                           <thead>
-                            <tr style={{ color: "#94a3b8", textAlign: "left" }}>
+                            <tr style={{ color: "#8fa0c2", textAlign: "left" }}>
                               {["实体", "参与运行", "win_score 均值", "极差", "达标率", "淘汰率", "跨运行判定"].map(h => (
-                                <th key={h} style={{ padding: "6px 8px", borderBottom: "1px solid #334155", fontWeight: 600, whiteSpace: "nowrap" }}>{h}</th>
+                                <th key={h} style={{ padding: "6px 8px", borderBottom: "1px solid #223050", fontWeight: 600, whiteSpace: "nowrap" }}>{h}</th>
                               ))}
                             </tr>
                           </thead>
                           <tbody>
                             {res.entities.map(e => (
-                              <tr key={e.name} style={{ color: "#e2e8f0" }}>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", fontWeight: 600 }}>{e.name}</td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{e.runs}</td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{e.win_score_mean.toFixed(3)}<span style={{ color: "#64748b" }}>（{e.win_score_min.toFixed(2)}~{e.win_score_max.toFixed(2)}）</span></td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", color: e.win_score_spread >= 0.15 ? "#fbbf24" : "#94a3b8" }}>{e.win_score_spread.toFixed(3)}</td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{(e.success_rate * 100).toFixed(0)}%</td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b" }}>{(e.elimination_rate * 100).toFixed(0)}%</td>
-                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #1e293b", whiteSpace: "nowrap" }}>
-                                  {e.stable_winner ? <span style={{ color: "#4ade80" }}>🏆 一致达标</span>
-                                    : e.stable_eliminated ? <span style={{ color: "#94a3b8" }}>💀 一致淘汰</span>
+                              <tr key={e.name} style={{ color: "#e8edf8" }}>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38", fontWeight: 600 }}>{e.name}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38" }}>{e.runs}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38" }}>{e.win_score_mean.toFixed(3)}<span style={{ color: "#5b6a8c" }}>（{e.win_score_min.toFixed(2)}~{e.win_score_max.toFixed(2)}）</span></td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38", color: e.win_score_spread >= 0.15 ? "#fbbf24" : "#8fa0c2" }}>{e.win_score_spread.toFixed(3)}</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38" }}>{(e.success_rate * 100).toFixed(0)}%</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38" }}>{(e.elimination_rate * 100).toFixed(0)}%</td>
+                                <td style={{ padding: "6px 8px", borderBottom: "1px solid #161f38", whiteSpace: "nowrap" }}>
+                                  {e.stable_winner ? <span style={{ color: "#6ee7b7" }}>🏆 一致达标</span>
+                                    : e.stable_eliminated ? <span style={{ color: "#8fa0c2" }}>💀 一致淘汰</span>
                                     : hv.has(e.name) ? <span style={{ color: "#fbbf24" }}>⚠ 高方差（待验证）</span>
-                                    : <span style={{ color: "#64748b" }}>—</span>}
+                                    : <span style={{ color: "#5b6a8c" }}>—</span>}
                                 </td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       </div>
-                      <div style={{ fontSize: 11, color: "#64748b", marginTop: 6 }}>
+                      <div style={{ fontSize: 11, color: "#5b6a8c", marginTop: 6 }}>
                         注：win_score 为各胜利指标相对阈值的平均逼近度（0-1 连续分），不是胜负判据——高分≠获胜；达标与否以规则包阈值判定为准。
                       </div>
                     </div>
@@ -2546,18 +2556,18 @@ export default function App() {
                   {/* ── 各次运行裁决摘要 ── */}
                   {(res.runs || []).length > 0 && (
                     <div style={{ marginBottom: 14 }}>
-                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e2e8f0", marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>各次运行裁决</div>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#e8edf8", marginBottom: 8, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>各次运行裁决</div>
                       {res.runs.map(r => (
-                        <div key={r.run} style={{ background: "#0f172a", border: "1px solid #1e293b", borderRadius: 8, padding: "8px 12px", marginBottom: 6, fontSize: 12 }}>
+                        <div key={r.run} style={{ background: "#0e1626", border: "1px solid #161f38", borderRadius: 8, padding: "8px 12px", marginBottom: 6, fontSize: 12 }}>
                           <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center", marginBottom: 4 }}>
-                            <span style={{ fontWeight: 700, color: "#cbd5e1" }}>第 {r.run} 次</span>
-                            <span style={{ color: r.quantified ? "#4ade80" : "#94a3b8", background: "#1e293b", borderRadius: 4, padding: "1px 6px", fontSize: 11 }}>{r.quantified ? "量化" : "叙事（无裁决）"}</span>
-                            {(r.winners || []).map(w => <span key={`rw-${r.run}-${w}`} style={{ color: "#4ade80" }}>🏆 {w}</span>)}
-                            {(r.eliminated || []).map(w => <span key={`re-${r.run}-${w}`} style={{ color: "#94a3b8" }}>💀 {w}</span>)}
-                            {(r.not_met || []).length > 0 && <span style={{ color: "#64748b" }}>未达标：{r.not_met.join("、")}</span>}
+                            <span style={{ fontWeight: 700, color: "#c8d3ea" }}>第 {r.run} 次</span>
+                            <span style={{ color: r.quantified ? "#6ee7b7" : "#8fa0c2", background: "#161f38", borderRadius: 4, padding: "1px 6px", fontSize: 11 }}>{r.quantified ? "量化" : "叙事（无裁决）"}</span>
+                            {(r.winners || []).map(w => <span key={`rw-${r.run}-${w}`} style={{ color: "#6ee7b7" }}>🏆 {w}</span>)}
+                            {(r.eliminated || []).map(w => <span key={`re-${r.run}-${w}`} style={{ color: "#8fa0c2" }}>💀 {w}</span>)}
+                            {(r.not_met || []).length > 0 && <span style={{ color: "#5b6a8c" }}>未达标：{r.not_met.join("、")}</span>}
                           </div>
                           {(r.summary || r.conclusion) && (
-                            <div style={{ color: "#94a3b8", lineHeight: 1.6, maxHeight: 84, overflow: "auto", whiteSpace: "pre-wrap" }}>
+                            <div style={{ color: "#8fa0c2", lineHeight: 1.6, maxHeight: 84, overflow: "auto", whiteSpace: "pre-wrap" }}>
                               {r.summary || r.conclusion}
                             </div>
                           )}
@@ -2569,9 +2579,9 @@ export default function App() {
                   {/* ── 失败/异常运行 ── */}
                   {(res.errors || []).length > 0 && (
                     <div style={{ marginBottom: 14 }}>
-                      <div style={{ fontSize: 14, fontWeight: 700, color: "#fca5a5", marginBottom: 8, borderLeft: "3px solid #ef4444", paddingLeft: 8 }}>未产出报告的运行（不影响其余运行聚合）</div>
+                      <div style={{ fontSize: 14, fontWeight: 700, color: "#fda4af", marginBottom: 8, borderLeft: "3px solid #fb7185", paddingLeft: 8 }}>未产出报告的运行（不影响其余运行聚合）</div>
                       {res.errors!.map((er, i) => (
-                        <div key={i} style={{ fontSize: 12, color: "#fca5a5", marginBottom: 4 }}>
+                        <div key={i} style={{ fontSize: 12, color: "#fda4af", marginBottom: 4 }}>
                           第 {er.run} 次（{er.status}）：{er.error || "未知原因"}
                         </div>
                       ))}
@@ -2581,7 +2591,7 @@ export default function App() {
                   {/* ── 子会话跳转 ── */}
                   {(res.session_ids || []).length > 0 && (
                     <div>
-                      <div style={{ fontSize: 12, color: "#64748b", marginBottom: 6 }}>子会话（点击在右侧查看详情）：</div>
+                      <div style={{ fontSize: 12, color: "#5b6a8c", marginBottom: 6 }}>子会话（点击在右侧查看详情）：</div>
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                         {res.session_ids!.map((sid, i) => (
                           <button
@@ -2606,26 +2616,26 @@ export default function App() {
       {/* ── Settings Overlay ── */}
       {showSettings && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 100, display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setShowSettings(false)}>
-          <div style={{ background: "#0f172a", borderRadius: 12, padding: 24, width: 520, maxHeight: "80vh", overflow: "auto", border: "1px solid #334155" }} onClick={e => e.stopPropagation()}>
+          <div style={{ background: "#0e1626", borderRadius: 12, padding: 24, width: 520, maxHeight: "80vh", overflow: "auto", border: "1px solid #223050" }} onClick={e => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
               <h2 style={{ margin: 0, fontSize: 18 }}>LLM / 嵌入模型配置</h2>
-              <button onClick={() => setShowSettings(false)} style={{ background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 20 }}>✕</button>
+              <button onClick={() => setShowSettings(false)} style={{ background: "none", border: "none", color: "#8fa0c2", cursor: "pointer", fontSize: 20 }}>✕</button>
             </div>
 
             {/* Tabs */}
             <div style={{ display: "flex", gap: 4, marginBottom: 16 }}>
-              <button onClick={() => setSettingsTab("llm")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #334155", background: settingsTab === "llm" ? "#3b82f6" : "#0f172a", color: settingsTab === "llm" ? "#fff" : "#94a3b8", cursor: "pointer", fontSize: 13 }}>LLM 对话模型</button>
-              <button onClick={() => setSettingsTab("embed")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #334155", background: settingsTab === "embed" ? "#3b82f6" : "#0f172a", color: settingsTab === "embed" ? "#fff" : "#94a3b8", cursor: "pointer", fontSize: 13 }}>嵌入模型</button>
-              <button onClick={() => setSettingsTab("engine")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #334155", background: settingsTab === "engine" ? "#3b82f6" : "#0f172a", color: settingsTab === "engine" ? "#fff" : "#94a3b8", cursor: "pointer", fontSize: 13 }}>引擎</button>
+              <button onClick={() => setSettingsTab("llm")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #223050", background: settingsTab === "llm" ? "#6d7ffb" : "#0e1626", color: settingsTab === "llm" ? "#fff" : "#8fa0c2", cursor: "pointer", fontSize: 13 }}>LLM 对话模型</button>
+              <button onClick={() => setSettingsTab("embed")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #223050", background: settingsTab === "embed" ? "#6d7ffb" : "#0e1626", color: settingsTab === "embed" ? "#fff" : "#8fa0c2", cursor: "pointer", fontSize: 13 }}>嵌入模型</button>
+              <button onClick={() => setSettingsTab("engine")} style={{ flex: 1, padding: "6px 0", borderRadius: 6, border: "1px solid #223050", background: settingsTab === "engine" ? "#6d7ffb" : "#0e1626", color: settingsTab === "engine" ? "#fff" : "#8fa0c2", cursor: "pointer", fontSize: 13 }}>引擎</button>
             </div>
 
             {settingsTab === "llm" && (
               <>
                 <label style={lbl}>服务商</label>
                 {cfgProviders.length === 0 ? (
-                  <div style={{ color: "#f59e0b", fontSize: 13, marginBottom: 8 }}>⚠ 无法加载服务商列表 — 请确认后端已启动 (http://127.0.0.1:8000/health)</div>
+                  <div style={{ color: "#f5b942", fontSize: 13, marginBottom: 8 }}>⚠ 无法加载服务商列表 — 请确认后端已启动 (http://127.0.0.1:8000/health)</div>
                 ) : (
-                <select value={cfgLLMProvider} onChange={e => { setCfgLLMProvider(e.target.value); const p = cfgProviders.find(x => x.slug === e.target.value); if (p?.default_llm_base_url) { setCfgLLMBase(p.default_llm_base_url); setCfgLLMTest(""); } }} style={{ ...inp, background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6 }}>
+                <select value={cfgLLMProvider} onChange={e => { setCfgLLMProvider(e.target.value); const p = cfgProviders.find(x => x.slug === e.target.value); if (p?.default_llm_base_url) { setCfgLLMBase(p.default_llm_base_url); setCfgLLMTest(""); } }} style={{ ...inp, background: "#161f38", color: "#e8edf8", border: "1px solid #223050", borderRadius: 6 }}>
                   <option value="">选择服务商...</option>
                   {cfgProviders.map(p => <option key={p.slug} value={p.slug}>{p.name}{p.note ? ` (${p.note})` : ""}</option>)}
                 </select>
@@ -2634,7 +2644,7 @@ export default function App() {
                 <label style={lbl}>API 地址</label>
                 <input style={inp} value={cfgLLMBase} onChange={e => setCfgLLMBase(e.target.value)} placeholder="http://127.0.0.1:1234/v1" />
                 <div style={{ marginTop: 4, marginBottom: 12, display: "flex", gap: 8 }}>
-                  <button onClick={testLLM} disabled={cfgLLMTest === "testing"} style={{ ...btn, background: "#334155", color: "#e2e8f0" }}>
+                  <button onClick={testLLM} disabled={cfgLLMTest === "testing"} style={{ ...btn, background: "#223050", color: "#e8edf8" }}>
                     {cfgLLMTest === "testing" ? "测试中..." : cfgLLMTest === "ok" ? "✓ 连接成功" : cfgLLMTest === "fail" ? "✗ 连接失败" : "测试连接"}
                   </button>
                 </div>
@@ -2645,14 +2655,14 @@ export default function App() {
                 <label style={lbl}>模型名称</label>
                 <input style={inp} value={cfgLLMModel} onChange={e => setCfgLLMModel(e.target.value)} placeholder="qwen/qwen3.5-9b" />
                 <div style={{ marginTop: 4, marginBottom: 12 }}>
-                  <button onClick={fetchModels} disabled={cfgFetchingModels} style={{ ...btn, background: "#334155", color: "#e2e8f0" }}>{cfgFetchingModels ? "获取中..." : "拉取模型列表"}</button>
+                  <button onClick={fetchModels} disabled={cfgFetchingModels} style={{ ...btn, background: "#223050", color: "#e8edf8" }}>{cfgFetchingModels ? "获取中..." : "拉取模型列表"}</button>
                 </div>
               </>
             )}
             {settingsTab === "embed" && (
               <>
                 <label style={lbl}>服务商</label>
-                <select value={cfgEmbedProvider} onChange={e => { setCfgEmbedProvider(e.target.value); const p = cfgProviders.find(x => x.slug === e.target.value); if (p?.default_llm_base_url) { setCfgEmbedBase(p.default_llm_base_url); } }} style={{ ...inp, background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6 }}>
+                <select value={cfgEmbedProvider} onChange={e => { setCfgEmbedProvider(e.target.value); const p = cfgProviders.find(x => x.slug === e.target.value); if (p?.default_llm_base_url) { setCfgEmbedBase(p.default_llm_base_url); } }} style={{ ...inp, background: "#161f38", color: "#e8edf8", border: "1px solid #223050", borderRadius: 6 }}>
                   <option value="">独立配置...</option>
                   {cfgProviders.map(p => <option key={p.slug} value={p.slug}>{p.name}{p.default_embed_model ? ` (${p.default_embed_model})` : ""}{p.note ? ` — ${p.note}` : ""}</option>)}
                 </select>
@@ -2666,68 +2676,68 @@ export default function App() {
                 <label style={lbl}>嵌入模型名称</label>
                 <input style={inp} value={cfgEmbedModel} onChange={e => setCfgEmbedModel(e.target.value)} placeholder="text-embedding-3-small" />
                 <div style={{ marginTop: 4, marginBottom: 12 }}>
-                  <button onClick={fetchModels} disabled={cfgFetchingModels} style={{ ...btn, background: "#334155", color: "#e2e8f0" }}>{cfgFetchingModels ? "获取中..." : "拉取模型列表"}</button>
+                  <button onClick={fetchModels} disabled={cfgFetchingModels} style={{ ...btn, background: "#223050", color: "#e8edf8" }}>{cfgFetchingModels ? "获取中..." : "拉取模型列表"}</button>
                 </div>
               </>
             )}
 
             {/* LLM Model list */}
             {settingsTab === "llm" && cfgLLMFetchedModels.length > 0 && (
-              <div style={{ maxHeight: 180, overflow: "auto", marginBottom: 16, background: "#0f172a", borderRadius: 6, padding: 8 }}>
-                <div style={{ fontSize: 12, color: "#64748b", marginBottom: 4 }}>对话模型 ({cfgLLMFetchedModels.length})</div>
+              <div style={{ maxHeight: 180, overflow: "auto", marginBottom: 16, background: "#0e1626", borderRadius: 6, padding: 8 }}>
+                <div style={{ fontSize: 12, color: "#5b6a8c", marginBottom: 4 }}>对话模型 ({cfgLLMFetchedModels.length})</div>
                 {cfgLLMFetchedModels.map(m => (
-                  <div key={m} onClick={() => setCfgLLMModel(m)} style={{ padding: "3px 6px", cursor: "pointer", borderRadius: 4, fontSize: 13, color: cfgLLMModel === m ? "#3b82f6" : "#cbd5e1" }}>{m}</div>
+                  <div key={m} onClick={() => setCfgLLMModel(m)} style={{ padding: "3px 6px", cursor: "pointer", borderRadius: 4, fontSize: 13, color: cfgLLMModel === m ? "#6d7ffb" : "#c8d3ea" }}>{m}</div>
                 ))}
               </div>
             )}
-            {settingsTab === "llm" && cfgLLMModelError && <div style={{ color: "#ef4444", fontSize: 13, marginBottom: 12 }}>{cfgLLMModelError}</div>}
+            {settingsTab === "llm" && cfgLLMModelError && <div style={{ color: "#fb7185", fontSize: 13, marginBottom: 12 }}>{cfgLLMModelError}</div>}
             {/* Embed Model list */}
             {settingsTab === "embed" && cfgEmbedFetchedModels.length > 0 && (
-              <div style={{ maxHeight: 180, overflow: "auto", marginBottom: 16, background: "#0f172a", borderRadius: 6, padding: 8 }}>
-                <div style={{ fontSize: 12, color: "#64748b", marginBottom: 4 }}>嵌入模型 ({cfgEmbedFetchedModels.length})</div>
+              <div style={{ maxHeight: 180, overflow: "auto", marginBottom: 16, background: "#0e1626", borderRadius: 6, padding: 8 }}>
+                <div style={{ fontSize: 12, color: "#5b6a8c", marginBottom: 4 }}>嵌入模型 ({cfgEmbedFetchedModels.length})</div>
                 {cfgEmbedFetchedModels.map(m => (
-                  <div key={m} onClick={() => setCfgEmbedModel(m)} style={{ padding: "3px 6px", cursor: "pointer", borderRadius: 4, fontSize: 13, color: cfgEmbedModel === m ? "#3b82f6" : "#cbd5e1" }}>{m}</div>
+                  <div key={m} onClick={() => setCfgEmbedModel(m)} style={{ padding: "3px 6px", cursor: "pointer", borderRadius: 4, fontSize: 13, color: cfgEmbedModel === m ? "#6d7ffb" : "#c8d3ea" }}>{m}</div>
                 ))}
               </div>
             )}
-            {settingsTab === "embed" && cfgEmbedModelError && <div style={{ color: "#ef4444", fontSize: 13, marginBottom: 12 }}>{cfgEmbedModelError}</div>}
+            {settingsTab === "embed" && cfgEmbedModelError && <div style={{ color: "#fb7185", fontSize: 13, marginBottom: 12 }}>{cfgEmbedModelError}</div>}
 
             {/* ── 引擎配置 Tab ── */}
             {settingsTab === "engine" && (
               <>
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#94a3b8", marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>推演控制</div>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#8fa0c2", marginBottom: 8, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>推演控制</div>
                 {/* "默认轮数"输入已移除：轮数改由后端自适应（有目标上限 100 轮、
                     收敛即停；快速模式封顶 5 轮）。cfgDefaultRounds 状态保留作
                     设置回写透传——优化器探索预算仍读取该引擎配置 */}
-                <label style={lbl}>最大智能体 <span style={{ color: "#64748b" }}>— 单次推演智能体数量上限</span></label>
+                <label style={lbl}>最大智能体 <span style={{ color: "#5b6a8c" }}>— 单次推演智能体数量上限</span></label>
                 <input style={inp} type="number" min={1} max={50000} value={cfgMaxAgents} onChange={e => setCfgMaxAgents(Math.max(1, Number(e.target.value) || 1))} />
-                <label style={lbl}>候选策略数 <span style={{ color: "#64748b" }}>— LLM 每条决策生成的候选策略数</span></label>
+                <label style={lbl}>候选策略数 <span style={{ color: "#5b6a8c" }}>— LLM 每条决策生成的候选策略数</span></label>
                 <input style={inp} type="number" min={1} max={10} value={cfgCandidateCount} onChange={e => setCfgCandidateCount(Math.max(1, Number(e.target.value) || 1))} />
 
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#94a3b8", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>LLM 行为</div>
-                <label style={lbl}>决策温度: {cfgLLMTemp.toFixed(1)} <span style={{ color: "#64748b" }}>— 越高决策越随机</span></label>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#8fa0c2", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>LLM 行为</div>
+                <label style={lbl}>决策温度: {cfgLLMTemp.toFixed(1)} <span style={{ color: "#5b6a8c" }}>— 越高决策越随机</span></label>
                 <input type="range" min={0} max={1} step={0.1} value={cfgLLMTemp} onChange={e => setCfgLLMTemp(parseFloat(e.target.value))} style={{ width: "100%" }} />
-                <label style={lbl}>并发上限 <span style={{ color: "#64748b" }}>— 同时进行的 LLM 请求数</span></label>
+                <label style={lbl}>并发上限 <span style={{ color: "#5b6a8c" }}>— 同时进行的 LLM 请求数</span></label>
                 <input style={inp} type="number" min={1} max={16} value={cfgMaxConcurrent} onChange={e => setCfgMaxConcurrent(Math.max(1, Number(e.target.value) || 1))} />
-                <label style={lbl}>重试次数 <span style={{ color: "#64748b" }}>— 连接失败额外重试次数</span></label>
+                <label style={lbl}>重试次数 <span style={{ color: "#5b6a8c" }}>— 连接失败额外重试次数</span></label>
                 <input style={inp} type="number" min={0} max={10} value={cfgRetryPasses} onChange={e => setCfgRetryPasses(Math.max(0, Number(e.target.value) || 0))} />
-                <label style={lbl}>故障中断比: {cfgFailThreshold.toFixed(2)} <span style={{ color: "#64748b" }}>— agent 故障超此比例则中断推演</span></label>
+                <label style={lbl}>故障中断比: {cfgFailThreshold.toFixed(2)} <span style={{ color: "#5b6a8c" }}>— agent 故障超此比例则中断推演</span></label>
                 <input type="range" min={0} max={1} step={0.05} value={cfgFailThreshold} onChange={e => setCfgFailThreshold(parseFloat(e.target.value))} style={{ width: "100%" }} />
 
-                <div style={{ fontSize: 13, fontWeight: 700, color: "#94a3b8", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>检索</div>
-                <label style={lbl}>Top-K <span style={{ color: "#64748b" }}>— 语义检索返回片段数</span></label>
+                <div style={{ fontSize: 13, fontWeight: 700, color: "#8fa0c2", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>检索</div>
+                <label style={lbl}>Top-K <span style={{ color: "#5b6a8c" }}>— 语义检索返回片段数</span></label>
                 <input style={inp} type="number" min={1} max={30} value={cfgRetrieveTopK} onChange={e => setCfgRetrieveTopK(Math.max(1, Number(e.target.value) || 1))} />
-                <label style={lbl}>相似度阈值: {cfgSimilarity.toFixed(2)} <span style={{ color: "#64748b" }}>— 检索匹配最低相似度</span></label>
+                <label style={lbl}>相似度阈值: {cfgSimilarity.toFixed(2)} <span style={{ color: "#5b6a8c" }}>— 检索匹配最低相似度</span></label>
                 <input type="range" min={0} max={1} step={0.05} value={cfgSimilarity} onChange={e => setCfgSimilarity(parseFloat(e.target.value))} style={{ width: "100%" }} />
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#64748b" }}>— sqlite-vec 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>深度思考 <span style={{ color: "#64748b" }}>— 推理模型决策前是否深思；关闭可大幅加速大规模推演（实体抽取/分类恒为快速模式）</span><Toggle checked={cfgDeepThinking} onChange={setCfgDeepThinking} /></label>
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>关系增强 <span style={{ color: "#64748b" }}>— Kuzu 邻居增强检索</span><Toggle checked={cfgRecallBoost} onChange={setCfgRecallBoost} /></label>
-                <label style={lbl}>分块大小: {cfgChunkSize} <span style={{ color: "#64748b" }}>— 语义分块上限（影响嵌入精度，默认1000）</span></label>
+                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#5b6a8c" }}>— sqlite-vec 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
+                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>深度思考 <span style={{ color: "#5b6a8c" }}>— 推理模型决策前是否深思；关闭可大幅加速大规模推演（实体抽取/分类恒为快速模式）</span><Toggle checked={cfgDeepThinking} onChange={setCfgDeepThinking} /></label>
+                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>关系增强 <span style={{ color: "#5b6a8c" }}>— Kuzu 邻居增强检索</span><Toggle checked={cfgRecallBoost} onChange={setCfgRecallBoost} /></label>
+                <label style={lbl}>分块大小: {cfgChunkSize} <span style={{ color: "#5b6a8c" }}>— 语义分块上限（影响嵌入精度，默认1000）</span></label>
                 <input style={inp} type="number" min={256} max={65536} step={64} value={cfgChunkSize} onChange={e => setCfgChunkSize(Math.min(65536, Math.max(256, Number(e.target.value) || 6000)))} />
               </>
             )}
 
-            <button onClick={saveConfig} disabled={cfgSaving} style={{ ...btn, width: "100%", background: "#3b82f6", color: "#fff", height: 36, fontSize: 14 }}>
+            <button onClick={saveConfig} disabled={cfgSaving} style={{ ...btn, width: "100%", background: "#6d7ffb", color: "#fff", height: 36, fontSize: 14 }}>
               {cfgSaving ? "保存中..." : "保存配置"}
             </button>
           </div>
