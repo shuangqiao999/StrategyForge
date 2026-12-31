@@ -133,7 +133,7 @@ class EngineConfigUpdate(BaseModel):
     max_agents: int = 10000
     candidate_count: int = 3
     llm_temperature: float = 0.6
-    max_concurrent: int = 2
+    max_concurrent: int = 4
     retrieve_top_k: int = 5
     similarity_threshold: float = 0.4
     recall_rel_boost: bool = True

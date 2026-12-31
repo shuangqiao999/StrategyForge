@@ -560,6 +560,7 @@ class DeductionLLMClient:
         tools=None,
         max_tokens: int = 0,
         temperature: float = 1.0,
+        thinking: bool | None = None,
         **kwargs,
     ) -> DeductionLLMResponse:
         await self._ensure_client()
@@ -582,12 +583,19 @@ class DeductionLLMClient:
         }
         if max_tokens:
             payload["max_tokens"] = max_tokens
-        # 深度思考开关（UI 设置 → registry.deep_thinking）：关闭时对非结构化调用
-        # （agent 决策/叙事）注入关思考参数，大规模推演显著提速（部分决策质量
-        # 换算力）；非推理模型为无害 no-op。结构化（json_schema）调用不受此开关
-        # 影响——chat_json 已对其恒注入关思考（防推理模型占满输出预算触发
-        # structured_output_failed）；引擎曾拒绝该参数（400 已学习）时亦不注入。
-        if (not _reg.deep_thinking and not self._thinking_rejected
+        # 深度思考注入（两级）：
+        # ① 调用方显式 thinking=False → 恒注入关思考——辅助微调用（反思/ToM/
+        #    纠错/回溯等，输出 ≤300 字且有截断/元指令护栏）在推理模型上 CoT
+        #    时延远超其质量收益（实测多数调用产出"无需调整"）；引擎拒绝该
+        #    参数（400）时由 _request_with_retry 剥离重试并记住（_thinking_rejected）。
+        # ② 全局开关关（UI 设置 → registry.deep_thinking）时对非结构化调用注入
+        #    关思考参数，大规模推演显著提速（部分决策质量换算力）。
+        # thinking=None/True 且开关开 → 不注入，保留模型默认思考（叙事等
+        # 用户可见内容质量优先）。结构化（json_schema）调用不受影响——chat_json
+        # 已对其恒注入关思考（防推理模型占满输出预算触发 structured_output_failed）。
+        # 非推理模型下所有注入均为无害 no-op。
+        if ((thinking is False or not _reg.deep_thinking)
+                and not self._thinking_rejected
                 and "chat_template_kwargs" not in kwargs):
             kwargs["chat_template_kwargs"] = {"enable_thinking": False}
         payload.update({k: v for k, v in kwargs.items() if v is not None})

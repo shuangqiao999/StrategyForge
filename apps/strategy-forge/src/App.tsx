@@ -359,7 +359,7 @@ export default function App() {
       if (pr) { setCfgProviders(pr.providers || []); }
       if (eng) {
         setCfgDefaultRounds(eng.default_rounds ?? 10); setCfgMaxAgents(eng.max_agents ?? 10000);
-        setCfgCandidateCount(eng.candidate_count ?? 3); setCfgMaxConcurrent(eng.max_concurrent ?? 2);
+        setCfgCandidateCount(eng.candidate_count ?? 3); setCfgMaxConcurrent(eng.max_concurrent ?? 4);
         setCfgRetrieveTopK(eng.retrieve_top_k ?? 5); setCfgSimilarity(eng.similarity_threshold ?? 0.4);
         setCfgRecallBoost(eng.recall_rel_boost ?? true);
         setCfgEventHybrid(eng.event_hybrid ?? true);
@@ -2744,7 +2744,7 @@ export default function App() {
                 <div style={{ fontSize: 13, fontWeight: 700, color: "#8fa0c2", marginTop: 12, marginBottom: 8, borderLeft: "3px solid #f5b942", paddingLeft: 8 }}>LLM 行为</div>
                 <label style={lbl}>决策温度: {cfgLLMTemp.toFixed(1)} <span style={{ color: "#5b6a8c" }}>— 越高决策越随机</span></label>
                 <input type="range" min={0} max={1} step={0.1} value={cfgLLMTemp} onChange={e => setCfgLLMTemp(parseFloat(e.target.value))} style={{ width: "100%" }} />
-                <label style={lbl}>并发上限 <span style={{ color: "#5b6a8c" }}>— 同时进行的 LLM 请求数</span></label>
+                <label style={lbl}>并发上限 <span style={{ color: "#5b6a8c" }}>— 同时进行的 LLM 请求数（默认 4；本地推理服务/云端 API 可按需调整）</span></label>
                 <input style={inp} type="number" min={1} max={16} value={cfgMaxConcurrent} onChange={e => setCfgMaxConcurrent(Math.max(1, Number(e.target.value) || 1))} />
                 <label style={lbl}>重试次数 <span style={{ color: "#5b6a8c" }}>— 连接失败额外重试次数</span></label>
                 <input style={inp} type="number" min={0} max={10} value={cfgRetryPasses} onChange={e => setCfgRetryPasses(Math.max(0, Number(e.target.value) || 0))} />
@@ -2757,7 +2757,7 @@ export default function App() {
                 <label style={lbl}>相似度阈值: {cfgSimilarity.toFixed(2)} <span style={{ color: "#5b6a8c" }}>— 检索匹配最低相似度</span></label>
                 <input type="range" min={0} max={1} step={0.05} value={cfgSimilarity} onChange={e => setCfgSimilarity(parseFloat(e.target.value))} style={{ width: "100%" }} />
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>混合检索 <span style={{ color: "#5b6a8c" }}>— sqlite-vec 向量+全文混合</span><Toggle checked={cfgEventHybrid} onChange={setCfgEventHybrid} /></label>
-                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>深度思考 <span style={{ color: "#5b6a8c" }}>— 推理模型决策前是否深思；关闭可大幅加速大规模推演（实体抽取/分类恒为快速模式）</span><Toggle checked={cfgDeepThinking} onChange={setCfgDeepThinking} /></label>
+                <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>深度思考 <span style={{ color: "#5b6a8c" }}>— 推理模型决策前是否深思；关闭可大幅加速大规模推演（实体抽取/分类、反思/ToM/纠错等微调用恒为快速模式）</span><Toggle checked={cfgDeepThinking} onChange={setCfgDeepThinking} /></label>
                 <label style={{ ...lbl, display: "flex", alignItems: "center", gap: 8 }}>关系增强 <span style={{ color: "#5b6a8c" }}>— Kuzu 邻居增强检索</span><Toggle checked={cfgRecallBoost} onChange={setCfgRecallBoost} /></label>
                 <label style={lbl}>分块大小: {cfgChunkSize} <span style={{ color: "#5b6a8c" }}>— 语义分块上限（影响嵌入精度，默认1000）</span></label>
                 <input style={inp} type="number" min={256} max={65536} step={64} value={cfgChunkSize} onChange={e => setCfgChunkSize(Math.min(65536, Math.max(256, Number(e.target.value) || 6000)))} />

@@ -1431,6 +1431,9 @@ class SimulationEngine:
                     # 不置位 → 同一触发次轮再次命中（反思风暴，每轮为同一
                     # 触发白烧一次 token 调用）。
                     self._last_reflection_round_n[eid] = round_number
+                    # 基线随"无需调整"一并前移（同共享闸门注：已审视并作出
+                    # 判断，防持续漂移每轮重触发）
+                    self._reflection_baselines[eid] = dict(self._narrative_env)
                     if rule_added:
                         # D4: 存入快照供下轮冷静纠错
                         self._pending_corrections.setdefault(eid, []).append({
@@ -1439,7 +1442,6 @@ class SimulationEngine:
                             if agent.system_prompt_extra else "",
                             "trigger": f"{category}({keyword})",
                         })
-                        self._reflection_baselines[eid] = dict(self._narrative_env)
                     # D5: 记录到历史分类日志
                     self._log_category_event(eid, category, round_number,
                                               action.content)
@@ -1529,8 +1531,9 @@ class SimulationEngine:
                     tag = "[反思]"
                 # P1 修复：同 D1 处——无论是否产出新准则都更新反思冷却
                 self._last_reflection_round_n[eid] = round_number
-                if rule_added:
-                    self._reflection_baselines[eid] = dict(self._narrative_env)
+                # 基线随"无需调整"一并前移（同量化路径注：防持续漂移每轮
+                # 重触发条件1 的反思风暴）
+                self._reflection_baselines[eid] = dict(self._narrative_env)
                 self._log("simulation",
                     f"{tag} {agent.name}: {reason} → "
                     f"{'新增准则' if rule_added else '无需调整'} (R{round_number})")
@@ -1686,6 +1689,9 @@ class SimulationEngine:
                 system="你是潜意识分析师，输出简短行为准则或'无需调整'。",
                 temperature=0.3 if mode != "emotional" else 0.5,
                 max_tokens=_mt,
+                # 辅助微调用（≤400 字准则输出，护栏齐全）：强制关思考，
+                # 推理模型 CoT 时延远超质量收益（详见 llm_client.chat.thinking）
+                thinking=False,
             )
             text = extract_text(resp).strip()
             if not text:
@@ -1850,6 +1856,8 @@ class SimulationEngine:
                 [Message(role="user", content=prompt)],
                 system="你是冷静的纠错分析师，输出修正准则或'无需修正'。",
                 temperature=0.1, max_tokens=80,
+                # 辅助微调用：强制关思考（同 _reflect_narrative 注）
+                thinking=False,
             )
             text = extract_text(resp).strip()
             if not text or "无需修正" in text or len(text) < 2:
@@ -1899,6 +1907,8 @@ class SimulationEngine:
                 [Message(role="user", content=prompt)],
                 system="你是准则审计师。逐条判断现有准则是否过时。",
                 temperature=0.1, max_tokens=200,
+                # 辅助微调用：强制关思考（同 _reflect_narrative 注）
+                thinking=False,
             )
             text = extract_text(resp).strip()
             if not text or "无需调整" in text or len(text) < 2:
@@ -2437,6 +2447,8 @@ class SimulationEngine:
                 [Message(role="user", content=prompt)],
                 system="你是心智分析师。",
                 temperature=0.3, max_tokens=100,
+                # 辅助微调用：强制关思考（同 _reflect_narrative 注）
+                thinking=False,
             )
             judgment = extract_text(resp).strip()
             if judgment and "无" not in judgment:
@@ -2559,6 +2571,9 @@ class SimulationEngine:
                 [Message(role="user", content=prompt)],
                 system="你是潜意识分析师，输出简短行为准则或'无需调整'。",
                 temperature=_temp, max_tokens=_mt,
+                # 辅助微调用：强制关思考（同 _reflect_narrative 注）。
+                # 叙事 _narrate_round 不在此列——用户可见散文保留全局开关质量档
+                thinking=False,
             )
             text = extract_text(resp).strip()
             if not text or "无需调整" in text or "保留" in text or len(text) < 2:
@@ -3506,8 +3521,12 @@ class SimulationEngine:
                 result = await self._reflect_and_adapt(agent, round_number, _rc, mode=mode)
                 # P1 修复：同 D1 处——无论是否产出新准则都更新反思冷却
                 self._last_reflection_round_n[eid] = round_number
-                if result:
-                    self._reflection_baselines[eid] = dict(self._narrative_env)
+                # 基线随"无需调整"一并前移：模型已审视当前环境并作出判断，
+                # 参照点推进，仅当产生新漂移才再触发条件1（旧版只在新增准则
+                # 时前移：叙事模式持续漂移会每轮重触发且每次多返回"无需调整"，
+                # 形成反思风暴白烧 token；量化模式 _narrative_env 静态，此改
+                # 为语义对齐的无害 no-op）
+                self._reflection_baselines[eid] = dict(self._narrative_env)
                 self._log("simulation",
                     f"{tag} {agent.name}: {reason} → "
                     f"{'新增准则' if result else '无需调整'} (R{round_number})")

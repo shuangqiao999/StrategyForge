@@ -363,6 +363,56 @@ async def test_deep_thinking_toggle_does_not_touch_structured(monkeypatch):
     assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}
 
 
+# ── 辅助微调用 thinking=False 强制关思考（反思/ToM/纠错/回溯通道）──
+
+async def test_thinking_false_forces_off_even_when_knob_on(monkeypatch):
+    """全局开关开（质量优先默认）时，显式 thinking=False 仍注入关思考——
+    反思/ToM 等 ≤300 字护栏微调用不陪跑 CoT 时延。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", True)
+    client = _make_client(handler)
+    await client.chat([Message(role="user", content="x")],
+                      max_tokens=80, thinking=False)
+    assert seen[0].get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+async def test_thinking_none_respects_knob_on(monkeypatch):
+    """thinking=None（默认）+ 开关开：不注入——叙事等用户可见内容保留思考。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", True)
+    client = _make_client(handler)
+    await client.chat([Message(role="user", content="x")], max_tokens=500)
+    assert "chat_template_kwargs" not in seen[0]
+
+
+async def test_thinking_false_respects_rejected_learning(monkeypatch):
+    """引擎拒绝关思考参数（400 已学习）时不再注入——与全局开关同一护栏。"""
+    seen: list[dict] = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _ok_response()
+
+    monkeypatch.setitem(llm_mod._reg._data, "deep_thinking", True)
+    client = _make_client(handler)
+    # 学习记录为模块级字典（按 (api_base, model) 键控，跨实例持久）
+    monkeypatch.setitem(llm_mod._rejected_thinking_params,
+                        (client.api_base, client.model), True)
+    await client.chat([Message(role="user", content="x")],
+                      max_tokens=80, thinking=False)
+    assert "chat_template_kwargs" not in seen[0]
+
+
 # ── 2026-12 Strata 400 事故：response_format 根必须为 object ──
 # Strata/OpenAI 等引擎拒绝根非 object 的 response_format schema（400
 # "response_format schema must accept only JSON objects at its root"）。

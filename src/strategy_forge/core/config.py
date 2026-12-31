@@ -50,7 +50,11 @@ class DeductionConfig:
         # 模拟决策 LLM 温度（可调；接入 SimulationEngine，设置界面/env 真实生效）。
         # 结构化阶段(本体/图谱/情报/种子)仍用各自的低温 0.1，不受此值影响。
         self.deduction_llm_temperature = float(os.getenv("FORGE_LLM_TEMPERATURE", "0.6"))
-        self.deduction_max_concurrent = int(os.getenv("FORGE_MAX_CONCURRENT", "2"))
+        # LLM 全局并发上限（所有 chat/chat_json 调用经同一信号量）。默认 4：
+        # 本地推理服务（vLLM/Strata 连续批处理，或 LM Studio 服务端排队）下
+        # 4 路并发吞吐显著优于 2 而延迟增幅有限；弱机亦安全——服务端自行排队，
+        # 客户端 httpx 连接池按本值自动派生（≥100）。云端高并发场景按需上调。
+        self.deduction_max_concurrent = int(os.getenv("FORGE_MAX_CONCURRENT", "4"))
         self.deduction_retrieve_top_k = int(os.getenv("FORGE_RETRIEVE_TOP_K", "5"))
         self.deduction_similarity_threshold = float(os.getenv("FORGE_SIMILARITY_THRESHOLD", "0.4"))
         # 动态事件表混合检索(向量+BM25)开关，默认开启；开启时靠 RRF 排序而非余弦阈值。
