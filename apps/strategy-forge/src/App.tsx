@@ -84,6 +84,8 @@ interface ReportData {
     converged_round?: number;
     checks?: number;
     last_gap?: string;
+    best_effort?: boolean;
+    confidence?: string;
   };
 }
 
@@ -1639,11 +1641,13 @@ export default function App() {
 
                       {/* ── 锚点（推演前目标）收敛情况：核心锚点是否收敛、结论 ── */}
                       {report.goal_resolution && (report.goal_resolution.goals || []).length > 0 && (
-                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${report.goal_resolution.converged ? "#a855f7" : "#f59e0b"}` }}>
+                        <div style={{ marginBottom: 18, background: "#0f172a", borderRadius: 8, padding: 14, borderLeft: `3px solid ${report.goal_resolution.converged ? "#a855f7" : report.goal_resolution.best_effort ? "#eab308" : "#f59e0b"}` }}>
                           <div style={{ fontSize: 14, fontWeight: 700, color: "#94a3b8", marginBottom: 8 }}>
                             🎯 推演目标（核心锚点）· {report.goal_resolution.converged
                               ? `已收敛（第 ${report.goal_resolution.converged_round || "?"} 轮）`
-                              : "未收敛"}
+                              : report.goal_resolution.best_effort
+                                ? `方向性结论（未完全收敛${report.goal_resolution.confidence ? ` · 置信度${report.goal_resolution.confidence}` : ""}）`
+                                : "未收敛"}
                           </div>
                           {(report.goal_resolution.goals || []).map((g: string, i: number) => (
                             <div key={`goal-${i}`} style={{ fontSize: 13, color: "#e2e8f0", marginBottom: 4, lineHeight: 1.5 }}>◆ {g}</div>
@@ -1651,6 +1655,10 @@ export default function App() {
                           {report.goal_resolution.converged ? (
                             <div style={{ fontSize: 13, color: "#d8b4fe", marginTop: 6, lineHeight: 1.6 }}>
                               ✅ 收敛结论：{report.goal_resolution.resolution || "—"}
+                            </div>
+                          ) : report.goal_resolution.best_effort ? (
+                            <div style={{ fontSize: 13, color: "#fde68a", marginTop: 6, lineHeight: 1.6 }}>
+                              🧭 方向性结论：{report.goal_resolution.resolution || "—"}
                             </div>
                           ) : (
                             <div style={{ fontSize: 12, color: "#94a3b8", marginTop: 6, lineHeight: 1.6 }}>

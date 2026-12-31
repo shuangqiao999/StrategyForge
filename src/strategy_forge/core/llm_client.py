@@ -364,6 +364,15 @@ _JSON_SCHEMAS: dict[str, dict] = {
         },
         "required": ["resolved"]
     },
+    "best_effort_verdict": {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string"},
+            "confidence": {"type": "string"},
+            "missing": {"type": "string"},
+        },
+        "required": ["verdict"]
+    },
     "domain_detect": {
         "type": "object",
         "properties": {

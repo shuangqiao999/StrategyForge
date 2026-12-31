@@ -220,7 +220,8 @@ def test_goal_resolution_payload_converged_and_unconverged():
     # 未收敛形态
     p = orch._goal_resolution_payload()
     assert p == {"goals": ["宋江能否取代晁盖成为泊主"], "converged": False,
-                 "resolution": "", "converged_round": 0, "checks": 0, "last_gap": ""}
+                 "resolution": "", "converged_round": 0, "checks": 0, "last_gap": "",
+                 "best_effort": False, "confidence": ""}
     # 收敛形态
     orch._goal_converged = True
     orch._goal_resolution = "宋江经晁盖遗言确立继位合法性"

@@ -59,6 +59,68 @@ _QUICK_MAX_AGENTS = 8
 _ADAPTIVE_MAX_ROUNDS = 100
 _ADAPTIVE_NOGOAL_MAX = 20
 
+# 终局倒计时压力（收敛强化 L2）：最后 _COUNTDOWN_WINDOW 轮窗口起点注入期限指令
+# （国际象棋读秒效应）——agents 不知道截止日临近而持续漂移/观望，"到上限仍
+# 未收敛"概率上升；期限指令推动决定性行动/立场定局，在上限前收束局势。
+# 仅在窗口起点注入一次，避免事件记忆刷屏。
+_COUNTDOWN_WINDOW = 10
+
+# ── 收敛判据阶梯放宽（收敛强化 L1）──
+# 旧版裁判判据恒定：第 10 轮与第 90 轮用同一严格标准——问题本身难判或判据
+# 偏严时每次检查都失败，推演烧到上限仍无结论。现按严格判据失败次数递进
+# 放宽，把"永不收敛"变成"带限定词的早期收敛"（结论自带"方向性判断"限定
+# 词，报告如实呈现）：前 3 次严格判据（真摊牌尽早赢）；第 4-5 次方向性结论；
+# 第 6 次起趋势+立场。
+_CONVERGE_STRICT_CHECKS = 3
+_CONVERGE_RELAXED_CHECKS = 5
+
+
+def _convergence_criteria(pre_goals: list[str], check_count: int) -> tuple[str, str, str]:
+    """按目标类型与累计判定次数返回 (criterion, example, tier_note)。
+
+    tier_note 为空串 = 严格判据（原行为）；非空 = 放宽判据，随裁判 prompt
+    注入并说明放宽原因（对裁判透明，避免其无视放宽意图继续套用严格标准）。
+    """
+    descriptive = _is_descriptive_goal(pre_goals)
+    if check_count <= _CONVERGE_STRICT_CHECKS:
+        # 严格判据：描述性/预测型不强求"摊牌"（足以明确可辩护即收敛），
+        # 竞争型要求决定性力量对比变化
+        if descriptive:
+            criterion = (
+                "这是描述性/预测型推演：只要事件序列已足以对核心问题给出明确、可辩护的判断"
+                "（如明确的趋势走向、格局结论、关键各方的立场定局），即判定为已收敛；"
+                "不要求出现胜负裁决、某方被淘汰或压倒性军事胜利。\n"
+                "局势仍混沌、各方立场未明、缺乏支撑判断的关键事件时判定为未收敛。"
+            )
+            example = ('已收敛：{"resolved": true, "verdict": "中东局势已明确走向阵营对抗：A国与B国'
+                       '公开决裂并军事对峙，C国选边站队。关键依据：[事件5]的断交+[事件12]的军援"}\n')
+        else:
+            criterion = (
+                "只有当事件序列显示出决定性的力量对比变化（如某方掌握了压倒性筹码、对手被淘汰或屈服）"
+                "时才判定为已收敛；局势仍胶着、各方仅在试探或表态时判定为未收敛。"
+            )
+            example = ('已收敛：{"resolved": true, "verdict": "A公司通过价格战+收购完成市场垄断，'
+                       '竞争对手C已退出。关键依据：[事件5]的降价+[事件12]的收购"}\n')
+        return criterion, example, ""
+    if check_count <= _CONVERGE_RELAXED_CHECKS:
+        criterion = (
+            "核心问题已经多轮严格判定仍未收敛，现采用方向性判断判据："
+            "只要事件序列已足以对核心问题给出可辩护的方向性结论（明确趋势、各方强弱对比、"
+            "立场走向），即判定为已收敛，结论须以'方向性判断：'开头并说明关键依据；"
+            "局势仍完全混沌、连方向性判断都给不出时判定为未收敛。"
+        )
+        example = ('已收敛：{"resolved": true, "verdict": "方向性判断：A公司已占据明显优势，'
+                   '竞争对手C已收缩。关键依据：[事件5]价格战+[事件12]收购"}\n')
+        return criterion, example, f"放宽判据（已经 {check_count} 次严格判定未收敛）"
+    criterion = (
+        "核心问题已经多轮判定仍未收敛，现采用最宽判据：只要事件序列能给出明确趋势判断"
+        "及主要各方的立场/态势，即判定为已收敛，结论须以'方向性判断：'开头并说明依据与置信度；"
+        "仅当事件几乎空白或与核心问题完全无关时才判定为未收敛。"
+    )
+    example = ('已收敛：{"resolved": true, "verdict": "方向性判断（置信度中）：局势已走向阵营对抗，'
+               '虽未完全定局。关键依据：[事件3]断交+[事件8]军援"}\n')
+    return criterion, example, f"最宽判据（已经 {check_count} 次判定未收敛）"
+
 
 def _norm_seed_name(name: str) -> str:
     """种子实体名归一化：lower + 去空白/装饰标点（与 rule_engine._norm_entity_name 同构）。"""
@@ -270,6 +332,10 @@ class DeductionOrchestrator:
         self._goal_converged_round: int = 0
         self._goal_check_count: int = 0
         self._goal_last_gap: str = ""
+        # 上限兜底方向性裁决（收敛强化 L3）：推演到上限仍未收敛时追加一次
+        # 最宽判据裁决，报告呈现"方向性结论"而非只有"未收敛+缺口"
+        self._best_effort: bool = False
+        self._best_effort_confidence: str = ""
         # P2: 书籍模式（book_id 非空）——本体/图谱/情报在书籍摄入时已完成，
         # 会话启动时只物化资产（引擎已复制图目录），跳过重复摄入
         self._book_id: str = str(getattr(session, "book_id", "") or "")
@@ -1355,6 +1421,28 @@ class DeductionOrchestrator:
                             self._log("simulation", f"导演反馈已注入(第{rnd}轮): 推动缺失进展 — {verdict[:60]}")
                         except Exception as e:
                             logger.debug("[Orchestrator] 导演反馈注入失败(忽略): %s", e)
+            # ── 终局倒计时压力（收敛强化 L2）：最后 _COUNTDOWN_WINDOW 轮窗口
+            # 起点注入期限指令（读秒效应）——agents 不知道截止日临近而持续
+            # 漂移/观望，期限指令推动决定性行动/立场定局，降低"到上限仍未
+            # 收敛"概率。仅窗口起点注入一次，避免事件记忆刷屏。
+            if (pre_goals and total_rounds > _COUNTDOWN_WINDOW
+                    and total_rounds - rnd == _COUNTDOWN_WINDOW):
+                pp = getattr(self, "_preprocessor", None)
+                if pp is not None:
+                    try:
+                        _cd_goals = "；".join(pre_goals)
+                        pp.add_event_memory(
+                            content=(f"【终局倒计时·第{rnd}轮】推演将在 {_COUNTDOWN_WINDOW} 轮后到达"
+                                     f"轮数上限。核心问题（{_cd_goals}）尚缺决定性判定——各方必须在"
+                                     f"此窗口内做出决定性行动或明确立场，原地观望或重复既有行为将"
+                                     f"导致核心问题无法定局裁决，报告只能保留'方向性判断'。"),
+                            agent_id="director", round_number=rnd,
+                            event_type="user_intervention", priority=0.97,
+                        )
+                        self._log("simulation",
+                                  f"终局倒计时已注入(第{rnd}轮): 距上限 {_COUNTDOWN_WINDOW} 轮")
+                    except Exception as e:
+                        logger.debug("[Orchestrator] 终局倒计时注入失败(忽略): %s", e)
 
         # 修复（第二轮审计）：实际末轮强制冲刷待决延迟——收敛 break / 全灭
         # break 时实际末轮 < total_rounds，simulator 内部的末轮冲刷守卫
@@ -1366,6 +1454,23 @@ class DeductionOrchestrator:
                 engine.flush_pending_delays_final(rounds[-1].round_number)
             except Exception as e:
                 logger.warning("[Orchestrator] 末轮延迟冲刷失败（忽略）: %s", e)
+
+        # ── 上限兜底方向性裁决（收敛强化 L3）：跑满上限仍未收敛时，追加一次
+        # 最宽判据裁决，给出"最可辩护的方向性判断+置信度+缺失条件"，避免报告
+        # 只有"未收敛+缺口"而核心问题始终没有答案。仅对极少数漏到上限的会话
+        # 触发这一次调用（L1 判据阶梯放宽 + L2 倒计时压力后已罕见）；LLM 失败
+        # 回退原未收敛呈现，绝不阻塞报告。
+        if pre_goals and rounds and not self._goal_converged:
+            try:
+                _bv, _conf = await self._final_best_effort_verdict(rounds)
+                if _bv:
+                    self._goal_resolution = _bv
+                    self._best_effort = True
+                    self._best_effort_confidence = _conf
+                    self._log("simulation",
+                              f"上限兜底方向性裁决已生成(置信度: {_conf or '未知'}) — {_bv[:60]}")
+            except Exception as e:
+                logger.warning("[Orchestrator] 上限兜底裁决生成失败（忽略）: %s", e)
 
         self._simulation_rounds = rounds
         self._personality_log = list(getattr(engine, "_personality_log", []) or [])
@@ -1396,28 +1501,17 @@ class DeductionOrchestrator:
             return False, ""
 
         goals_text = "；".join(getattr(self, "_pre_goals", []))
-        # 描述性/预测型目标放宽判据：足以明确回答核心问题即收敛，不强求
-        # "决定性力量对比变化/对手淘汰屈服"（竞争性判据对预测型问题错位）
-        if _is_descriptive_goal(getattr(self, "_pre_goals", [])):
-            criterion = (
-                "这是描述性/预测型推演：只要事件序列已足以对核心问题给出明确、可辩护的判断"
-                "（如明确的趋势走向、格局结论、关键各方的立场定局），即判定为已收敛；"
-                "不要求出现胜负裁决、某方被淘汰或压倒性军事胜利。\n"
-                "局势仍混沌、各方立场未明、缺乏支撑判断的关键事件时判定为未收敛。"
-            )
-            example = ('已收敛：{"resolved": true, "verdict": "中东局势已明确走向阵营对抗：A国与B国'
-                       '公开决裂并军事对峙，C国选边站队。关键依据：[事件5]的断交+[事件12]的军援"}\n')
-        else:
-            criterion = (
-                "只有当事件序列显示出决定性的力量对比变化（如某方掌握了压倒性筹码、对手被淘汰或屈服）"
-                "时才判定为已收敛；局势仍胶着、各方仅在试探或表态时判定为未收敛。"
-            )
-            example = ('已收敛：{"resolved": true, "verdict": "A公司通过价格战+收购完成市场垄断，'
-                       '竞争对手C已退出。关键依据：[事件5]的降价+[事件12]的收购"}\n')
+        # 判据阶梯放宽（收敛强化 L1）：严格判据失败次数越多判据越宽，避免
+        # 恒定严格判据"烧满上限仍无结论"（描述性/竞争型分流与放宽阶梯见
+        # _convergence_criteria）
+        criterion, example, tier_note = _convergence_criteria(
+            getattr(self, "_pre_goals", []),
+            int(getattr(self, "_goal_check_count", 0) or 0))
         prompt = (
             "你是推演裁判。基于近期事件，判断推演核心问题是否已经可以给出明确、可辩护的答案。\n"
-            + criterion + "\n\n"
-            "## 示例\n"
+            + criterion + "\n"
+            + (f"说明：{tier_note}。\n" if tier_note else "")
+            + "\n## 示例\n"
             + example +
             '未收敛：{"resolved": false, "verdict": "各方仍在试探性外交，尚未出现决定性军事行动或实质性联盟破裂"}\n\n'
             f"## 核心问题\n{goals_text}\n\n"
@@ -1439,6 +1533,57 @@ class DeductionOrchestrator:
             logger.debug("[Orchestrator] 目标收敛判定失败(忽略): %s", e)
         return False, ""
 
+    async def _final_best_effort_verdict(self, rounds: list[SimulationRound]) -> tuple[str, str]:
+        """上限兜底裁决（收敛强化 L3）：未完全收敛也给出最可辩护的方向性判断。
+
+        与 _check_goal_convergence 不同：不要求"已收敛"才输出答案——裁判被
+        明确要求即使局势未定局也必须给出最可能的走向、各方相对强弱与仍缺的
+        决定性条件（best-effort 语义）。返回 (verdict, confidence)；判定失败
+        返回 ("", "")——调用方回退原未收敛呈现，绝不阻塞报告。
+        """
+        from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
+        from strategy_forge.core.llm_client import Message
+
+        from ._utils import extract_json, extract_text
+
+        name_map = {a.entity_id: a.name for a in getattr(self, "_agents", [])}
+        events: list[str] = []
+        for r in rounds[-12:]:
+            for act in r.actions:
+                who = name_map.get(act.agent_id, act.agent_id[:8])
+                events.append(f"[轮{r.round_number}] {who}: {act.content[:60]}")
+        if not events:
+            return "", ""
+        goals_text = "；".join(getattr(self, "_pre_goals", []))
+        prompt = (
+            "你是推演总裁判。推演已到达轮数上限，核心问题尚未获得完全收敛的决定性判定。\n"
+            "基于全部事件，给出最可辩护的方向性判断：即使局势未完全定局，也必须给出"
+            "最可能的结局走向、各方的相对强弱，以及仍缺失的决定性条件。\n\n"
+            f"## 核心问题\n{goals_text}\n\n"
+            "## 近期事件\n" + "\n".join(events[-40:]) + "\n\n"
+            "## 输出 JSON（纯 JSON）\n"
+            '{"verdict": "方向性判断+关键依据(100字内)", '
+            '"confidence": "高/中/低", '
+            '"missing": "仍缺失的决定性事件(40字内，无则空字符串)"}'
+        )
+        try:
+            client = LLMClient()
+            resp = await client.chat_json(
+                [Message(role="user", content=prompt)],
+                system="你是推演总裁判，只输出 JSON。",
+                schema_name="best_effort_verdict", temperature=0.2, max_tokens=400)
+            data = extract_json(extract_text(resp))
+            if isinstance(data, dict):
+                verdict = str(data.get("verdict", ""))[:200]
+                if verdict:
+                    missing = str(data.get("missing", ""))[:60]
+                    if missing:
+                        verdict += f"。仍缺：{missing}"
+                    return verdict, str(data.get("confidence", ""))[:10]
+        except Exception as e:
+            logger.debug("[Orchestrator] 上限兜底裁决失败(忽略): %s", e)
+        return "", ""
+
     def _goal_resolution_payload(self) -> dict | None:
         """锚点（推演前目标）收敛情况，随报告落盘供前端展示。
 
@@ -1455,6 +1600,10 @@ class DeductionOrchestrator:
             "converged_round": int(getattr(self, "_goal_converged_round", 0) or 0),
             "checks": int(getattr(self, "_goal_check_count", 0) or 0),
             "last_gap": getattr(self, "_goal_last_gap", "") or "",
+            # 上限兜底方向性裁决（收敛强化 L3）：True=resolution 为方向性结论
+            # （非完全收敛），confidence 为裁判置信度（高/中/低）
+            "best_effort": bool(getattr(self, "_best_effort", False)),
+            "confidence": getattr(self, "_best_effort_confidence", "") or "",
         }
 
     async def _phase5_report(self) -> None:
