@@ -11,6 +11,8 @@
 5. _build_causal_feedback：目标方增量只给方向不给精确值
 6. RuleEngine.public_metrics：公开指标声明机制（默认全私有）
 7. reason_quantified：visibility 声明解析传播 + prompt 认知框架
+8. _build_recent_contexts/_dispatch_events：知识队列为他人事件唯一来源
+   （own_events 原文旁路修复 + 私密事件参与者亲历直给）
 """
 import asyncio
 import json
@@ -148,7 +150,7 @@ def test_render_other_entity_line_no_private_metrics():
         "乙方", "military",
         {"strength": 87.3, "morale": 42.0, "_intel_exposed": 1.0},
         set(),  # 规则包未声明任何公开指标
-        [], None, "",
+        None, "",
     )
     assert "87.3" not in line and "42.0" not in line
     assert "strength" not in line and "morale" not in line
@@ -161,22 +163,24 @@ def test_render_other_entity_line_public_metrics_only():
     line = _render_other_entity_line(
         "乙方", "military",
         {"public_approval": 66.0, "strength": 87.3},
-        {"public_approval"}, [], None, "",
+        {"public_approval"}, None, "",
     )
     assert "66.0" in line
     assert "87.3" not in line
 
 
-def test_render_other_entity_line_private_events_not_rendered():
-    """他方近期行动：公开可见、私密不渲染；距离与 ToM 认知保留。"""
+def test_render_other_entity_line_no_recent_action_render():
+    """P修复（旁路修复）：认知行不再渲染近期行动——原文直给=旁路知识队列。
+
+    旧版在此渲染最近公开事件原文，与 own_events 构成双旁路：知识队列
+    刻意延迟/失真压制的事件在此被原文直给。行动信息一律经知识队列
+    （近期局势通道）送达；本行只保留公开指标/距离/ToM 认知。
+    """
     line = _render_other_entity_line(
         "乙方", "military", {}, set(),
-        [{"agent": "a2", "content": "公开军事演习", "visibility": "public"},
-         {"agent": "a2", "content": "秘密部署导弹", "visibility": "private"}],
         123.0, "该角色善于伪装",
     )
-    assert "公开军事演习" in line
-    assert "秘密部署导弹" not in line
+    assert "近期公开行动" not in line
     assert "123m" in line
     assert "该角色善于伪装" in line
 
@@ -310,6 +314,93 @@ def test_reason_prompt_has_imperfect_information_framing():
     assert "你对其他参与方的认知" in prompt            # 认知化标题
     # 旧全知标题必须移除
     assert "其他参与方状态（仅供你参考" not in prompt
+
+
+# ── 8. _build_recent_contexts/_dispatch_events：传播旁路修复 ────────────
+
+def _mk_propagation_engine(trust_map: dict, agents: list,
+                           name_to_id: dict) -> SimulationEngine:
+    """裸 SimulationEngine（绕过 __init__）+ 知识传播依赖项。"""
+    eng = SimulationEngine.__new__(SimulationEngine)
+    eng.agents = agents
+    eng._states = {a.entity_id: None for a in agents}
+    eng._name_to_id = name_to_id
+    eng._intel_bonuses = {}
+    eng._agent_knowledge = {}
+    eng._event_history = []
+
+    class _Trust:
+        def get_trust(self, source: str, target: str) -> float:
+            return trust_map.get(source, {}).get(target, 0.0)
+    eng.reasoner = _Trust()
+    return eng
+
+
+def test_recent_contexts_trust_gap_observed():
+    """核心回归：信任度延迟必须产生可观察的 agent 上下文差异。
+
+    旁路修复回归：旧版 own_events 把所有可见他人事件原文混入上下文，
+    知识队列的延迟/失真完全失效（对手最新行动原文直给）。现他人事件
+    只走队列：盟友（信任+2→延迟1轮）事件已送达；对手（信任-2→延迟3轮）
+    1 轮前的事件仍被压制——agent 看到的是信息差本身。
+    """
+    agents = [
+        DeductionAgentProfile(entity_id="e_me", name="我", persona=""),
+        DeductionAgentProfile(entity_id="e_ally", name="友", persona=""),
+        DeductionAgentProfile(entity_id="e_enemy", name="敌", persona=""),
+    ]
+    eng = _mk_propagation_engine(
+        {"e_me": {"友": 2.0, "敌": -2.0}}, agents,
+        {"我": "e_me", "友": "e_ally", "敌": "e_enemy"})
+    eng._event_history = [
+        {"round": 1, "agent": "e_ally", "agent_name": "友", "visibility": "public",
+         "content": "友举行军事演习", "participants": ""},
+        {"round": 2, "agent": "e_enemy", "agent_name": "敌", "visibility": "public",
+         "content": "敌部署导弹", "participants": ""},
+        {"round": 3, "agent": "e_me", "agent_name": "我", "visibility": "public",
+         "content": "我进行防御部署", "participants": ""},
+    ]
+    eng._dispatch_events(1)
+    eng._dispatch_events(2)
+    eng._dispatch_events(3)
+    ctx = eng._build_recent_contexts(agents, 3)
+    mine = ctx["e_me"]
+    # 盟友 R1 事件：延迟 1 → R2 送达 → R3 已 ripe，且署名行动者
+    assert "友:" in mine, f"队列条目应署名行动者: {mine}"
+    assert "军事演习" in mine, f"盟友事件（延迟1轮）应已送达: {mine}"
+    # 对手 R2 事件：延迟 3 → R5 才送达 → R3 仍被压制
+    # （旧版 own_events 会把这条原文直给——旁路修复的核心断言）
+    assert "导弹部署" not in mine and "敌" not in mine, \
+        f"对手事件应仍被延迟压制（原文旁路已修复）: {mine}"
+    # 自己的行动原文直给并标注（自己）
+    assert "防御部署" in mine and "（自己）" in mine, f"自身行动应原文直给: {mine}"
+
+
+def test_private_event_participant_gets_raw():
+    """私密事件：参与者亲历直给（延迟0/无失真），非参与者不分发，行动者不重复入队。"""
+    agents = [
+        DeductionAgentProfile(entity_id="e_me", name="我", persona=""),
+        DeductionAgentProfile(entity_id="e_part", name="盟", persona=""),
+        DeductionAgentProfile(entity_id="e_out", name="旁", persona=""),
+    ]
+    eng = _mk_propagation_engine({}, agents,
+                                 {"我": "e_me", "盟": "e_part", "旁": "e_out"})
+    content = "我私下接触盟友并交换秘密协议"
+    eng._event_history = [
+        {"round": 1, "agent": "e_me", "agent_name": "我", "visibility": "private",
+         "content": content, "participants": "盟"},
+    ]
+    eng._dispatch_events(1)
+    q = eng._agent_knowledge
+    assert "e_me" not in q, "行动者不入队（经 own_events 原文直给，避免重复）"
+    assert "e_out" not in q, "非参与者不得获得私密事件"
+    entries = q.get("e_part", [])
+    assert len(entries) == 1
+    assert entries[0]["deliver_round"] == 1, "参与者亲历：延迟应为 0"
+    assert entries[0]["content_delivered"] == content, "参与者亲历：不应失真"
+    # 交付验证：当轮即 ripe 且原文
+    ripe = SimulationEngine._deliver_ripe_knowledge(eng, "e_part", 1)
+    assert len(ripe) == 1 and ripe[0]["content_delivered"] == content
 
 
 if __name__ == "__main__":

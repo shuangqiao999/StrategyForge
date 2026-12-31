@@ -78,15 +78,19 @@ def _event_visible_to(e: dict, entity_id: str, name: str = "") -> bool:
 
 def _render_other_entity_line(
     st_name: str, st_domain: str, st_metrics: dict[str, float],
-    public_metrics: set[str], recent_events: list[dict],
-    dist: float | None, tom_judgment: str,
+    public_metrics: set[str], dist: float | None, tom_judgment: str,
 ) -> str:
     """渲染"你对该方的认知"单行（信息差原则：不含他方真实指标）。
 
-    只含公开可观察信息：规则包声明的公开指标、公开行动（私密事件不渲染）、
-    空间距离（直接观察可及）、ToM 认知（可能错误——这正是信息差的价值）。
+    只含公开可观察信息：规则包声明的公开指标、空间距离（直接观察可及）、
+    ToM 认知（可能错误——这正是信息差的价值）。
     旧版 to_prompt_context() 全量指标 + 多轮趋势 = 全知视角：事件层守得
     再严，一抬头看到对方血条，信息差即被绕过。
+
+    P修复（旁路修复）：不再渲染「近期公开行动」——旧版在此直渲染最近
+    公开事件原文，与 own_events 构成第二旁路：知识队列刻意延迟/失真
+    压着的事件在此被原文直给。行动信息一律经知识队列（近期局势通道，
+    信任度驱动的延迟/失真/衰减/谍报加成）送达。
     """
     line = f"{st_name}({st_domain})" if st_domain else st_name
     if public_metrics:
@@ -96,10 +100,6 @@ def _render_other_entity_line(
             if k in public_metrics and not k.startswith("_"))
         if pm:
             line += f": {pm}"
-    pub = [e for e in recent_events if (e.get("visibility", "") or "public") != "private"]
-    if pub:
-        line += ("  近期公开行动: "
-                 + "; ".join(e.get("content", "")[:40] for e in pub[-2:]))
     if dist is not None:
         line += f"  距离: {dist:.0f}m"
     if tom_judgment:
@@ -2672,24 +2672,31 @@ class SimulationEngine:
             for a_id in alive_ids:
                 if a_id == actor_id:
                     continue
-                # 可见性过滤：私密事件仅分发给参与者——否则知识传播系统
-                # 就是私密事件的泄漏通道（"延迟+失真"不等于隐私，失真后
-                # 照样泄漏事件本身）。行动者自己经 own_events 路径获取。
-                if (evt.get("visibility", "") or "public") == "private":
+                is_private = (evt.get("visibility", "") or "public") == "private"
+                if is_private:
+                    # 可见性过滤：私密事件仅分发给参与者——否则知识传播系统
+                    # 就是私密事件的泄漏通道（"延迟+失真"不等于隐私，失真后
+                    # 照样泄漏事件本身）。行动者自己经 own_events 路径获取。
                     _parts = {p.strip() for p in (evt.get("participants", "") or "").split("|")
                               if p.strip()}
                     _a_name = next((a.name for a in self.agents if a.entity_id == a_id), "")
                     if a_id not in _parts and _a_name not in _parts:
                         continue
-                # Trust lookup: matrix is indexed by [entity_id][name]; seed_trust stores
-                # by source entity_id → target name. We need observer's entity_id (a_id)
-                # looking at actor's name.
-                trust = self.reasoner.get_trust(a_id, actor_name)
-                # Intel bonus: if observer has gathered intel on actor, reduce delay + distortion
-                intel_bonus = (self._intel_bonuses.get(a_id, {}).get(actor_name, 0.0)
-                               + self._intel_bonuses.get(a_id, {}).get(actor_id, 0.0))
-                delay = max(0, _compute_delay(trust + intel_bonus * 2.0) - int(intel_bonus))
-                distortion = _compute_distortion(trust + intel_bonus * 2.0)
+                    # P修复：参与者是事件的亲历者——直给原文，无延迟无失真。
+                    # 旧版对参与者也套用信任度失真（语义错误：他不是"听说"，
+                    # 而是在场）；行动者不入队（own_events 原文直给，避免重复）
+                    delay = 0
+                    distortion = 0.0
+                else:
+                    # Trust lookup: matrix is indexed by [entity_id][name]; seed_trust stores
+                    # by source entity_id → target name. We need observer's entity_id (a_id)
+                    # looking at actor's name.
+                    trust = self.reasoner.get_trust(a_id, actor_name)
+                    # Intel bonus: if observer has gathered intel on actor, reduce delay + distortion
+                    intel_bonus = (self._intel_bonuses.get(a_id, {}).get(actor_name, 0.0)
+                                   + self._intel_bonuses.get(a_id, {}).get(actor_id, 0.0))
+                    delay = max(0, _compute_delay(trust + intel_bonus * 2.0) - int(intel_bonus))
+                    distortion = _compute_distortion(trust + intel_bonus * 2.0)
                 delivered_content = _distort_event_content(content, distortion)
                 self._agent_knowledge.setdefault(a_id, []).append({
                     "event_id": str(uuid4()),
@@ -2727,6 +2734,35 @@ class SimulationEngine:
         if remaining != self._agent_knowledge.get(agent_id, []):
             self._agent_knowledge[agent_id] = remaining
         return ripe
+
+    def _build_recent_contexts(
+        self, alive_agents: list, round_number: int,
+    ) -> dict[str, str]:
+        """组装各 agent 的「近期局势」上下文（知识队列为他人事件唯一来源）。
+
+        P修复（传播旁路修复）：旧版 own_events 把「所有可见的他人事件」原文
+        混入上下文并排在队列条目之后——原文路径直给对手最新行动，知识队列
+        的信任度延迟/失真/衰减/谍报加成全部失效（实证：8 条上下文中 5 条为
+        原文直给，队列压制的对手事件同样原文可见）。现：
+          - 自己的行动：原文直给（自我认知无需传播）；
+          - 他人的事件：仅经知识队列（延迟/失真/衰减/谍报加成真实生效），
+            并署名行动者（旧版队列条目无署名，通道统一后需可辨认行为主体）；
+          - 私密事件：参与者经 _dispatch_events 直给原文（亲历无失真）。
+        """
+        contexts: dict[str, str] = {}
+        for a in alive_agents:
+            ripe = self._deliver_ripe_knowledge(a.entity_id, round_number)
+            items: list[str] = []
+            for k in ripe[-8:]:
+                items.append(f"• [{k['round_occurred']}] {k.get('actor', '?')}: "
+                             f"{k['content_delivered']}")
+            own_events = [e for e in self._event_history[-5:]
+                          if e.get("agent") == a.entity_id]
+            for e in own_events:
+                text = e.get("content", "")[:80]
+                items.append(f"• [R{e.get('round', '?')}]（自己）{text}")
+            contexts[a.entity_id] = "\n".join(items[-8:]) or "（无近期事件）"
+        return contexts
 
     def _grant_intel_bonuses(self, decisions: list[dict[str, Any]],
                              states: dict[str, Any],
@@ -2927,8 +2963,10 @@ class SimulationEngine:
             # B1: 只渲染 Top-K 最相关他方(盟友/对手>最近>最危急)，其余仅计数量，
             # 把每 agent prompt 的他方块从 O(N) 降到 O(K)，消除 O(N^2) 与逐轮膨胀。
             # 认知化渲染：他方块只含"公开可观察信息 + 你的认知"——
-            # 公开指标（规则包声明）、公开行动、空间距离、ToM 判断；
-            # 不渲染他方真实指标/趋势/聚合值（全知视角绕过信息差）。
+            # 公开指标（规则包声明）、空间距离、ToM 判断；
+            # 不渲染他方真实指标/趋势/聚合值（全知视角绕过信息差），
+            # 也不渲染其近期行动（原文直给=旁路知识队列，行动信息经
+            # 近期局势通道以信任度延迟/失真送达）
             from strategy_forge.core.config import config as _c
             topk = max(1, int(getattr(_c, "deduction_sim_others_topk", 10)))
             public_metrics = re_engine.public_metrics()
@@ -2961,12 +2999,11 @@ class SimulationEngine:
             def _detail(a) -> str:
                 st = states[a.entity_id]
                 # 认知化渲染（纯函数 _render_other_entity_line 可单测）：
-                # 公开指标/公开行动/距离/ToM——不含他方真实指标与趋势
+                # 公开指标/空间距离/ToM——不含他方真实指标与趋势；行动信息
+                # 不在此渲染（原文直给=旁路知识队列），一律走近期局势通道
                 return _render_other_entity_line(
                     st.name, getattr(st, "domain", ""), st.metrics or {},
                     public_metrics,
-                    [e for e in self._event_history[-10:]
-                     if e.get("agent") == a.entity_id],
                     _dist(a),
                     # P1 修复：视角错误——_target_models 按 [观察者id][目标名]
                     # 索引（_update_target_mental_model 写入），旧版取 a 的
@@ -3047,22 +3084,9 @@ class SimulationEngine:
             for a in alive_agents
         }
         # ── 信息传播：per-agent 近期事件（信任度驱动延迟/失真）──
-        _recent_ctxs: dict[str, str] = {}
-        for a in alive_agents:
-            ripe = self._deliver_ripe_knowledge(a.entity_id, round_number)
-            items: list[str] = []
-            for k in ripe[-8:]:
-                items.append(f"• [{k['round_occurred']}] {k['content_delivered']}")
-            # 补充 agent 可见的他人事件（走统一可见性判定：私密事件仅
-            # 参与者可见）。旧版 "a.name in content" 子串匹配会让他人私密
-            # 事件只要提到该 agent 的名字就泄漏给他（哪怕他不是参与者）
-            own_events = [e for e in self._event_history[-5:]
-                          if e.get("agent") == a.entity_id
-                          or _event_visible_to(e, a.entity_id, a.name)]
-            for e in own_events:
-                text = e.get("content", "")[:80]
-                items.append(f"• [R{e.get('round','?')}] {text}")
-            _recent_ctxs[a.entity_id] = "\n".join(items[-8:]) or "（无近期事件）"
+        # P修复：组装提取为 _build_recent_contexts——own_events 原文旁路
+        # 知识队列的修复 + 队列条目署名行动者（详见方法 docstring）
+        _recent_ctxs = self._build_recent_contexts(alive_agents, round_number)
 
         async def decide(agent: DeductionAgentProfile) -> dict[str, Any] | None:
             from strategy_forge.core.config import config as _cr
