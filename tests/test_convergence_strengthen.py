@@ -1,10 +1,10 @@
-"""收敛机制强化（L1 判据阶梯 / L2 终局倒计时 / L3 上限兜底裁决）回归测试。
+"""收敛机制强化（每轮判定 / L1 判据阶梯 / L2 终局倒计时 / L3 上限兜底裁决）回归测试。
 
 背景：轮数设定移除后改为自适应上限（有目标 100 轮），需避免"烧满上限仍
-无推演结果"——L1 按严格判据失败次数阶梯放宽收敛判据（把"永不收敛"变成
-"带限定词的早期收敛"）；L2 最后 10 轮窗口起点注入期限指令（读秒效应）；
-L3 跑满上限仍未收敛时追加一次最宽判据裁决（best-effort 方向性结论）。
-离线可跑（不触 LLM/嵌入服务）。
+无推演结果"——收敛判定自第 3 轮起每轮执行（早收束不空转）；L1 按已运行
+轮数阶梯放宽收敛判据（把"永不收敛"变成"带限定词的早期收敛"）；L2 最后
+10 轮窗口起点注入期限指令（读秒效应）；L3 跑满上限仍未收敛时追加一次
+最宽判据裁决（best-effort 方向性结论）。离线可跑（不触 LLM/嵌入服务）。
 """
 import asyncio
 from unittest import mock
@@ -22,33 +22,33 @@ from strategy_forge.engine.orchestrator import (
 # ── L1：收敛判据阶梯（纯函数）──
 
 def test_criteria_strict_tier_competitive():
-    """前 3 次判定维持严格判据（竞争型要求决定性力量对比变化）。"""
-    for count in (1, 2, 3):
-        criterion, _example, note = _convergence_criteria(["A公司最终胜出"], count)
+    """≤30 轮维持严格判据（竞争型要求决定性力量对比变化）。"""
+    for rnd in (3, 10, 30):
+        criterion, _example, note = _convergence_criteria(["A公司最终胜出"], rnd)
         assert "决定性的力量对比变化" in criterion
         assert note == ""
 
 
 def test_criteria_strict_tier_descriptive():
     """描述性目标严格档：不强求摊牌（原行为保留）。"""
-    criterion, _example, note = _convergence_criteria(["未来半年的局势走向"], 2)
+    criterion, _example, note = _convergence_criteria(["未来半年的局势走向"], 5)
     assert "描述性/预测型推演" in criterion
     assert note == ""
 
 
 def test_criteria_relaxed_tier():
-    """第 4-5 次判定：放宽为方向性结论判据，tier_note 对裁判透明。"""
-    for count in (4, 5):
-        criterion, example, note = _convergence_criteria(["A公司最终胜出"], count)
+    """31-50 轮：放宽为方向性结论判据，tier_note 对裁判透明。"""
+    for rnd in (31, 50):
+        criterion, example, note = _convergence_criteria(["A公司最终胜出"], rnd)
         assert "方向性判断判据" in criterion
         assert "方向性判断：" in example
-        assert "放宽判据" in note and str(count) in note
+        assert "放宽判据" in note and str(rnd) in note
 
 
 def test_criteria_widest_tier():
-    """第 6 次起：最宽判据（趋势+立场即收敛），tier_note 说明放宽。"""
-    for count in (6, 9):
-        criterion, example, note = _convergence_criteria(["A公司最终胜出"], count)
+    """51 轮起：最宽判据（趋势+立场即收敛），tier_note 说明放宽。"""
+    for rnd in (51, 90):
+        criterion, example, note = _convergence_criteria(["A公司最终胜出"], rnd)
         assert "最宽判据" in criterion
         assert "方向性判断" in example
         assert "最宽判据" in note
@@ -58,7 +58,10 @@ def test_criteria_widest_tier():
 
 def _run_phase4(config, pre_goals, *, total_rounds_session,
                 check_result=(False, ""), best_effort=("", "")):
-    """跑一次 _phase4_simulation，收敛判定/兜底裁决打桩，返回编排器实例。"""
+    """跑一次 _phase4_simulation，收敛判定/兜底裁决打桩，返回编排器实例。
+
+    orch._check_calls 记录实际发起收敛判定的轮次号（每轮判定验证用）。
+    """
     captured: dict = {}
 
     class FakeEngine:
@@ -121,8 +124,10 @@ def _run_phase4(config, pre_goals, *, total_rounds_session,
     orch._goal_resolution = ""
     orch._best_effort = False
     orch._best_effort_confidence = ""
+    orch._check_calls: list[int] = []
 
-    async def _fake_check(rounds):
+    async def _fake_check(rounds, round_no=0):
+        orch._check_calls.append(round_no)
         return check_result
 
     async def _fake_best(rounds):
@@ -214,3 +219,32 @@ def test_best_effort_skipped_without_goals():
     assert orch._best_effort is False
     assert orch._goal_resolution == ""
     assert orch._goal_resolution_payload() is None
+
+
+# ── 每轮收敛判定 ──
+
+def test_per_round_check_starts_at_third_round():
+    """第 3 轮为最早判定轮：5 轮会话在第 3、4 轮判定（第 5 轮为末轮不判）。"""
+    orch = _run_phase4({"total_rounds": 5}, ["核心问题"], total_rounds_session=5)
+    assert orch._check_calls == [3, 4]
+
+
+def test_per_round_check_converges_immediately():
+    """每轮判定：100 轮会话第 3 轮裁判通过 → 立即收束，仅判定一次。"""
+    orch = _run_phase4({"total_rounds": 100}, ["核心问题"], total_rounds_session=100,
+                       check_result=(True, "明确答案"))
+    assert orch._goal_converged is True
+    assert orch._goal_converged_round == 3
+    assert orch._check_calls == [3]
+
+
+def test_director_feedback_throttled_every_5_rounds():
+    """每轮判定连续失败：导演反馈每 5 轮才注入一次，而非每轮注入。"""
+    orch = _run_phase4({"total_rounds": 20}, ["核心问题"], total_rounds_session=20,
+                       check_result=(False, "缺少决定性事件"))
+    # 第 3-19 轮每轮判定（第 20 轮为末轮不判），共 17 次
+    assert orch._check_calls == list(range(3, 20))
+    fb = [c for c in orch._preprocessor.calls
+          if "导演提示" in c.get("content", "")]
+    # 仅第 5/10/15 轮（能被 5 整除）注入；第 10 轮终局倒计时不在此计数
+    assert [c["round_number"] for c in fb] == [5, 10, 15]

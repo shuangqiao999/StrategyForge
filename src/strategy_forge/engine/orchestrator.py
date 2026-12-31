@@ -51,13 +51,28 @@ _QUICK_MAX_ROUNDS = 5
 _QUICK_MAX_AGENTS = 8
 
 # 自适应轮数（前端轮数设定已移除，轮数从"用户参数"降级为"安全上限+收敛早停"）：
-# _ADAPTIVE_MAX_ROUNDS——有目标会话的上限：收敛检查每 conv_interval 轮判定一次，
-#   核心问题已有明确答案即提前收束，实际轮数由收敛判定决定（1-100 自适应）。
+# _ADAPTIVE_MAX_ROUNDS——有目标会话的上限：收敛检查自第
+#   _FIRST_CONV_CHECK_ROUND 轮起每轮判定一次，核心问题已有明确答案即
+#   提前收束，实际轮数由收敛判定决定（1-100 自适应）。
 # _ADAPTIVE_NOGOAL_MAX——无目标会话的兜底上限：收敛检查依赖目标锚点，无目标
 #   会话没有收敛信号（resume 的旧版无目标会话、pre-goal 提交失败边缘情况可能
 #   落入此分支），跑满 _ADAPTIVE_MAX_ROUNDS 会是 token 黑洞，给小探索预算。
 _ADAPTIVE_MAX_ROUNDS = 100
 _ADAPTIVE_NOGOAL_MAX = 20
+
+# ── 每轮收敛判定 ──
+# 旧版每 conv_interval 轮（3-10 轮）才判定一次：目标早已收敛也要空转到下一
+# 检查点才收束，上限提到 100 后空转浪费同比放大；且 interval 与 total_rounds
+# 联动（total_rounds//10），大轮数会话每 10 轮才判一次，系统性错过早收窗口。
+# 现自第 _FIRST_CONV_CHECK_ROUND 轮起每轮判定（保留前 2 轮观察——早期事件
+# 信息过少，裁判判定噪声大），判定即收敛立即收束。
+_FIRST_CONV_CHECK_ROUND = 3
+
+# 导演反馈节流：每轮判定下若每次失败都注入会刷屏事件记忆（100 轮会话 ≈ 100
+# 条高优先干预，淹没 agents 自身事件、干扰正常推演）。注入节流为每
+# _DIRECTOR_FEEDBACK_EVERY 轮一次；_goal_last_gap 仍每轮更新（报告缺口
+# 展示不受节流影响）。
+_DIRECTOR_FEEDBACK_EVERY = 5
 
 # 终局倒计时压力（收敛强化 L2）：最后 _COUNTDOWN_WINDOW 轮窗口起点注入期限指令
 # （国际象棋读秒效应）——agents 不知道截止日临近而持续漂移/观望，"到上限仍
@@ -67,22 +82,24 @@ _COUNTDOWN_WINDOW = 10
 
 # ── 收敛判据阶梯放宽（收敛强化 L1）──
 # 旧版裁判判据恒定：第 10 轮与第 90 轮用同一严格标准——问题本身难判或判据
-# 偏严时每次检查都失败，推演烧到上限仍无结论。现按严格判据失败次数递进
+# 偏严时每次检查都失败，推演烧到上限仍无结论。现按已运行轮数递进
 # 放宽，把"永不收敛"变成"带限定词的早期收敛"（结论自带"方向性判断"限定
-# 词，报告如实呈现）：前 3 次严格判据（真摊牌尽早赢）；第 4-5 次方向性结论；
-# 第 6 次起趋势+立场。
-_CONVERGE_STRICT_CHECKS = 3
-_CONVERGE_RELAXED_CHECKS = 5
+# 词，报告如实呈现）：≤30 轮严格判据（真摊牌尽早赢）；31-50 轮方向性结论；
+# 51 轮起趋势+立场（最宽）。
+# 定档依据是已运行轮数而非失败检查次数：每轮判定下检查次数 ≈ 轮数-2，且
+# 暂停/恢复后检查次数清零重计而轮数不清零——轮数口径跨 resume 稳定。
+_CONVERGE_STRICT_ROUNDS = 30
+_CONVERGE_RELAXED_ROUNDS = 50
 
 
-def _convergence_criteria(pre_goals: list[str], check_count: int) -> tuple[str, str, str]:
-    """按目标类型与累计判定次数返回 (criterion, example, tier_note)。
+def _convergence_criteria(pre_goals: list[str], round_no: int) -> tuple[str, str, str]:
+    """按目标类型与已运行轮数返回 (criterion, example, tier_note)。
 
     tier_note 为空串 = 严格判据（原行为）；非空 = 放宽判据，随裁判 prompt
     注入并说明放宽原因（对裁判透明，避免其无视放宽意图继续套用严格标准）。
     """
     descriptive = _is_descriptive_goal(pre_goals)
-    if check_count <= _CONVERGE_STRICT_CHECKS:
+    if round_no <= _CONVERGE_STRICT_ROUNDS:
         # 严格判据：描述性/预测型不强求"摊牌"（足以明确可辩护即收敛），
         # 竞争型要求决定性力量对比变化
         if descriptive:
@@ -102,7 +119,7 @@ def _convergence_criteria(pre_goals: list[str], check_count: int) -> tuple[str, 
             example = ('已收敛：{"resolved": true, "verdict": "A公司通过价格战+收购完成市场垄断，'
                        '竞争对手C已退出。关键依据：[事件5]的降价+[事件12]的收购"}\n')
         return criterion, example, ""
-    if check_count <= _CONVERGE_RELAXED_CHECKS:
+    if round_no <= _CONVERGE_RELAXED_ROUNDS:
         criterion = (
             "核心问题已经多轮严格判定仍未收敛，现采用方向性判断判据："
             "只要事件序列已足以对核心问题给出可辩护的方向性结论（明确趋势、各方强弱对比、"
@@ -111,7 +128,7 @@ def _convergence_criteria(pre_goals: list[str], check_count: int) -> tuple[str, 
         )
         example = ('已收敛：{"resolved": true, "verdict": "方向性判断：A公司已占据明显优势，'
                    '竞争对手C已收缩。关键依据：[事件5]价格战+[事件12]收购"}\n')
-        return criterion, example, f"放宽判据（已经 {check_count} 次严格判定未收敛）"
+        return criterion, example, f"放宽判据（已经 {round_no} 轮仍未收敛）"
     criterion = (
         "核心问题已经多轮判定仍未收敛，现采用最宽判据：只要事件序列能给出明确趋势判断"
         "及主要各方的立场/态势，即判定为已收敛，结论须以'方向性判断：'开头并说明依据与置信度；"
@@ -119,7 +136,7 @@ def _convergence_criteria(pre_goals: list[str], check_count: int) -> tuple[str, 
     )
     example = ('已收敛：{"resolved": true, "verdict": "方向性判断（置信度中）：局势已走向阵营对抗，'
                '虽未完全定局。关键依据：[事件3]断交+[事件8]军援"}\n')
-    return criterion, example, f"最宽判据（已经 {check_count} 次判定未收敛）"
+    return criterion, example, f"最宽判据（已经 {round_no} 轮仍未收敛）"
 
 
 def _norm_seed_name(name: str) -> str:
@@ -1343,9 +1360,9 @@ class DeductionOrchestrator:
         self._simulation_rounds = rounds
         start_rnd = self._resume_start_round + 1
         pre_goals = getattr(self, "_pre_goals", []) or []
-        # 设定轮数是上限而非必跑条件：每 conv_interval 轮判定一次目标是否已显现，
-        # 已显现则提前收束，不再继续跑满剩余轮数
-        conv_interval = max(3, min(10, total_rounds // 10))
+        # 设定轮数是上限而非必跑条件：自第 _FIRST_CONV_CHECK_ROUND 轮起每轮
+        # 判定目标是否已显现，已显现则提前收束，不再跑满剩余轮数
+        # （不空转到下一检查点）
         for rnd in range(start_rnd, total_rounds + 1):
             if self._cancel is not None and self._cancel.is_set():
                 self._log("simulation", "推演收到取消信号，提前终止")
@@ -1379,11 +1396,11 @@ class DeductionOrchestrator:
                                   token_json=_json.dumps(
                                       merge_persisted_stats(_old, stats),
                                       ensure_ascii=False))
-            # ── 目标收敛检查：每 conv_interval 轮判定核心问题是否已可明确回答 ──
-            if (pre_goals and rnd < total_rounds and rnd >= conv_interval
-                    and rnd % conv_interval == 0):
+            # ── 目标收敛检查：自第 _FIRST_CONV_CHECK_ROUND 轮起每轮判定
+            # 核心问题是否已可明确回答（每轮判定——判定即收敛立即收束）──
+            if pre_goals and rnd < total_rounds and rnd >= _FIRST_CONV_CHECK_ROUND:
                 self._goal_check_count = getattr(self, "_goal_check_count", 0) + 1
-                resolved, verdict = await self._check_goal_convergence(rounds)
+                resolved, verdict = await self._check_goal_convergence(rounds, rnd)
                 if resolved:
                     self._goal_resolution = verdict
                     self._goal_converged = True
@@ -1399,8 +1416,10 @@ class DeductionOrchestrator:
                     # 描述性目标不强求"摊牌"——改为催促产出可支撑判断的
                     # 实质性事件（竞争性判据对预测型问题错位，实测 9 次
                     # 收敛检查全未收敛且反馈反复催促摊牌）。
+                    # 节流：每轮判定下每次失败都注入会刷屏事件记忆——仅每
+                    # _DIRECTOR_FEEDBACK_EVERY 轮注入一次（last_gap 仍每轮更新）。
                     pp = getattr(self, "_preprocessor", None)
-                    if pp is not None:
+                    if pp is not None and rnd % _DIRECTOR_FEEDBACK_EVERY == 0:
                         try:
                             goals_text = "；".join(pre_goals)
                             if _is_descriptive_goal(pre_goals):
@@ -1480,11 +1499,13 @@ class DeductionOrchestrator:
                           status=SessionStatus.REPORTING.value,
                           phase=DeductionPhase.REPORT.value)
 
-    async def _check_goal_convergence(self, rounds: list[SimulationRound]) -> tuple[bool, str]:
+    async def _check_goal_convergence(self, rounds: list[SimulationRound],
+                                      round_no: int = 0) -> tuple[bool, str]:
         """用 LLM 判定推演核心问题是否已可基于事件给出明确答案。
 
         返回 (resolved, verdict)。resolved=True 时 verdict 为答案+依据；
         False 时 verdict 为缺失的决定性条件（可为空）。判定失败一律视为未收敛。
+        round_no 为当前轮次号（L1 判据定档依据）；为 0 时退回累计检查次数。
         """
         from strategy_forge.core.llm_client import DeductionLLMClient as LLMClient
         from strategy_forge.core.llm_client import Message
@@ -1501,11 +1522,13 @@ class DeductionOrchestrator:
             return False, ""
 
         goals_text = "；".join(getattr(self, "_pre_goals", []))
-        # 判据阶梯放宽（收敛强化 L1）：严格判据失败次数越多判据越宽，避免
-        # 恒定严格判据"烧满上限仍无结论"（描述性/竞争型分流与放宽阶梯见
+        # 判据阶梯放宽（收敛强化 L1）：按已运行轮数定档（每轮判定下轮数口径
+        # 比检查次数口径稳定——检查次数跨 resume 清零重计），避免恒定严格
+        # 判据"烧满上限仍无结论"（描述性/竞争型分流与放宽阶梯见
         # _convergence_criteria）
         criterion, example, tier_note = _convergence_criteria(
             getattr(self, "_pre_goals", []),
+            int(round_no) if round_no else
             int(getattr(self, "_goal_check_count", 0) or 0))
         prompt = (
             "你是推演裁判。基于近期事件，判断推演核心问题是否已经可以给出明确、可辩护的答案。\n"
