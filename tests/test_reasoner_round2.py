@@ -239,6 +239,125 @@ def test_reason_llm_fail_marker_on_exception():
     assert "llm_fail" in result and "400" in result["llm_fail"]
 
 
+# 2027-01 实跑日志：美国 决策调用 "model did not return valid JSON: ...
+# char 342"（解析位置远低于预算 2000）→ 旧版直接回退 observe，agent 本轮
+# 行动丢失。现对齐 reporter._FORMAT_HINT 模式：追加纠正指令重试一次。
+
+_FORMAT_ERR_MSG = ("LLM 引擎结构化输出失败：model did not return valid JSON: "
+                   "Expecting value: line 7 column 20 (char 342)"
+                   "（解析错误位置 char 342 远低于输出预算 2000"
+                   "——模型输出格式非法而非预算截断，同参重试无意义）")
+
+
+def test_reason_format_error_retried_once_with_hint():
+    """决策 JSON 格式非法 → 追加纠正指令重试一次；重试成功则正常选中（不回退）。"""
+    from strategy_forge.core.llm_client import LLMResponseError
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    payload = json.dumps({"actions": [
+        {"action": "compete", "target": "", "content": "立即启动粮食收储专项",
+         "rationale": "r", "risk_level": "medium"}]}, ensure_ascii=False)
+
+    calls: list = []
+
+    class _FlakyClient:
+        async def chat_json(self, messages, **kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                raise LLMResponseError(_FORMAT_ERR_MSG)
+            return SimpleNamespace(text=payload)
+
+    r = StrategicReasoner(candidate_count=1)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(r.reason(agent, {"recent_events": "无"}, 1,
+                                  client=_FlakyClient()))
+    assert result["selected"]["action"] == "compete"
+    assert "llm_fail" not in result, "重试成功不应携带失败标记"
+    assert len(calls) == 2, "格式错误应恰好重试一次"
+    # 纠正指令须追加到最后一条 user 消息
+    last = calls[-1][-1]
+    assert "严格合法的 JSON" in last.content
+    assert "\\n" in last.content, "纠正指令须含转义示例"
+
+
+def test_reason_format_retry_exhausted_falls_back():
+    """格式修复重试仍失败 → 回退 observe 且带 llm_fail（重试仅限一次，不无限循环）。"""
+    from strategy_forge.core.llm_client import LLMResponseError
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    calls: list = []
+
+    class _AlwaysBadClient:
+        async def chat_json(self, messages, **kwargs):
+            calls.append(messages)
+            raise LLMResponseError(_FORMAT_ERR_MSG)
+
+    r = StrategicReasoner(candidate_count=1)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(
+        r.reason(agent, {"recent_events": "无"}, 1, client=_AlwaysBadClient()))
+    assert result["selected"]["action"] == "observe"
+    assert "llm_fail" in result and "valid JSON" in result["llm_fail"]
+    assert len(calls) == 2, "重试仅限一次（原始+1 纠正重试），不得无限循环"
+
+
+def test_reason_conn_error_not_retried():
+    """连接类异常不走格式修复重试——原样重抛（simulator 指数退避/失败汇总依赖它）。"""
+    from strategy_forge.core.llm_client import LLMConnectionError
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    calls: list = []
+
+    class _ConnFailClient:
+        async def chat_json(self, messages, **kwargs):
+            calls.append(messages)
+            raise LLMConnectionError("connection refused")
+
+    r = StrategicReasoner(candidate_count=1)
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    with pytest.raises(LLMConnectionError):
+        asyncio.run(r.reason(agent, {"recent_events": "无"}, 1,
+                             client=_ConnFailClient()))
+    assert len(calls) == 1, "连接错误不得触发格式纠正重试"
+
+
+def test_reason_quantified_format_error_retried_once():
+    """量化路径（默认主路径）同款机制：格式错误追加纠正指令重试一次。"""
+    from strategy_forge.core.llm_client import LLMResponseError
+    from strategy_forge.engine.models import DeductionAgentProfile
+    from strategy_forge.engine.rule_engine import RuleEngine
+    from strategy_forge.engine.strategic_reasoner import StrategicReasoner
+
+    payload = json.dumps({"action_type": "attack", "target": "敌方A",
+                          "intensity": 0.7, "rationale": "抓住战机"},
+                         ensure_ascii=False)
+
+    calls: list = []
+
+    class _FlakyClient:
+        async def chat_json(self, messages, **kwargs):
+            calls.append(messages)
+            if len(calls) == 1:
+                raise LLMResponseError(_FORMAT_ERR_MSG)
+            return SimpleNamespace(text=payload)
+
+    r = StrategicReasoner(candidate_count=1)
+    state = SimpleNamespace(metrics={"strength": 50.0},
+                            to_prompt_context=lambda: "测试体: strength=50.0")
+    re_eng = RuleEngine.from_domain("military")
+    agent = DeductionAgentProfile(entity_id="e1", name="测试体", persona="稳健")
+    result = asyncio.run(r.reason_quantified(
+        agent, state, re_eng, round_number=1, client=_FlakyClient()))
+    assert "llm_fail" not in result, "重试成功不应携带失败标记"
+    assert result["action_type"] != "observe"
+    assert len(calls) == 2, "格式错误应恰好重试一次"
+    last = calls[-1][-1]
+    assert "严格合法的 JSON" in last.content
+
+
 def test_reason_llm_fail_marker_on_unparseable_content():
     """模型输出非空但提不出合法动作（截断 JSON/散文）→ observe 回退必须带
     llm_fail 标记（P0 静默 observe 修复）。

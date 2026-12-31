@@ -149,6 +149,17 @@ $strategic_context
 
 只输出 JSON 对象（actions 字段为数组），不要 markdown，不要解释。"""
 
+# 调用级格式失败的修复重试指令（模型输出非法 JSON、解析错误位置远低于输出
+# 预算——llm_client 的快速失败路径）。与 reporter._FORMAT_HINT 同款模式：
+# 此型失败同参重试几乎必然复现同型非法格式（本地模型偶发在字符串内输出
+# 未转义换行/杂散字符），但追加纠正指令重试一次实测有效（qwen4-35b E2E）；
+# 缺这层时 agent 本轮行动丢失、静默回退 observe。
+_FORMAT_RETRY_HINT = (
+    "\n\n【重要】上一次输出不是合法 JSON，无法解析（错误位置远在输出末尾之前，"
+    "不是长度问题）。本次必须："
+    "1) 只输出严格合法的 JSON：字符串内的换行/引号/制表符必须转义为 \\n、\\\"、\\t；"
+    "2) 不得输出注释、尾逗号、单引号；JSON 前后不得有任何解释文字。")
+
 
 class StrategicReasoner:
     """Multi-candidate strategic reasoning engine.
@@ -400,6 +411,50 @@ class StrategicReasoner:
             lines.append(f"  {label}：{other[:12]}（信任分 {score:+.1f}）")
         return "\n".join(lines) if lines else "（信任关系不显著）"
 
+    async def _chat_json_with_format_retry(
+        self, llm: Any, messages: list, system: str, schema_name: str, **kwargs,
+    ) -> Any:
+        """chat_json + 一次性格式修复重试（对齐 reporter._FORMAT_HINT 模式）。
+
+        引擎报 structured_output_failed 且解析错误位置远低于输出预算（llm_client
+        错误信息含 "valid JSON" / "structured output"）时，说明模型产出的是
+        「完整但非法」的 JSON——llm_client 已正确快速失败（同参重试必复现同型
+        非法格式）。但追加纠正指令重试一次对本地模型实测有效；缺这层时 agent
+        本轮行动丢失、静默回退 observe。重试仅限一次：二次失败说明同型格式
+        仍在复现，回退才是正确行为。连接类异常原样重抛（调用方依赖它做指数
+        退避重试与失败汇总）。
+        """
+        from strategy_forge.core.llm_client import LLMConnectionError, Message
+
+        _format_retried = False
+        while True:
+            try:
+                return await llm.chat_json(messages, system=system,
+                                           schema_name=schema_name, **kwargs)
+            except LLMConnectionError:
+                raise
+            except Exception as e:
+                _err = str(e)
+                if (not _format_retried
+                        and ("valid JSON" in _err
+                             or "structured output" in _err.lower())):
+                    _format_retried = True
+                    logger.warning("[Reasoner] 决策 JSON 格式非法，追加纠正指令重试一次: %s",
+                                   _err[:120])
+                    _msgs = list(messages)
+                    for _i in range(len(_msgs) - 1, -1, -1):
+                        if getattr(_msgs[_i], "role", None) == "user":
+                            _msgs[_i] = Message(
+                                role="user",
+                                content=_msgs[_i].content + _FORMAT_RETRY_HINT)
+                            break
+                    else:
+                        _msgs.append(Message(role="user",
+                                             content=_FORMAT_RETRY_HINT.strip()))
+                    messages = _msgs
+                    continue
+                raise
+
     async def reason(
         self, agent: DeductionAgentProfile, world_state: dict, round_number: int,
         client: Any = None,
@@ -467,7 +522,11 @@ class StrategicReasoner:
             if self._chat_fn is not None:
                 content = await asyncio.to_thread(self._chat_fn, messages, system, self._temperature)
             else:
-                response = await llm.chat_json(messages, system=system, schema_name="strategy_candidates", temperature=self._temperature, max_tokens=2000)
+                # 格式修复重试经 helper：模型输出非法 JSON（解析位置远低于预算）时
+                # 追加纠正指令重试一次，避免直接丢失本轮行动
+                response = await self._chat_json_with_format_retry(
+                    llm, messages, system, "strategy_candidates",
+                    temperature=self._temperature, max_tokens=2000)
                 content = extract_text(response)
                 if not str(content).strip():
                     _llm_fail = "LLM 返回空内容（输出预算耗尽或引擎异常）"
@@ -732,9 +791,12 @@ class StrategicReasoner:
                 content = await asyncio.to_thread(
                     self._chat_fn, [Message(role="user", content=prompt)], system, self._temperature)
             else:
+                # 格式修复重试经 helper（与叙事路径同款）：量化路径是默认主路径，
+                # 非法 JSON 直接回退 observe 的代价更高
                 _schema = "strategy_multi" if self._enable_multi_action else "strategy_single"
-                resp = await llm.chat_json([Message(role="user", content=prompt)],
-                                      system=system, schema_name=_schema, temperature=self._temperature)
+                resp = await self._chat_json_with_format_retry(
+                    llm, [Message(role="user", content=prompt)], system, _schema,
+                    temperature=self._temperature)
                 content = extract_text(resp)
             data = extract_json(content)
             if not isinstance(data, dict):
