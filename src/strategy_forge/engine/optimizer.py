@@ -155,7 +155,10 @@ class StrategyOptimizer:
         source = session.source_material or ""
         if not source.strip():
             raise RuntimeError("种子材料为空，无法进行推演优化")
-        total_rounds = session.total_rounds or _reg.default_rounds
+        # 探索预算与主推演自适应上限解耦：优化器跑 M 方案 × N 迭代 × 轮数，
+        # 若继承主推演的自适应上限（100 轮）将变成 M×N×100 轮的 token 爆炸；
+        # 改用引擎默认轮数作探索预算，钳 [1,50]（防御遗留 config 巨值）
+        total_rounds = max(1, min(int(_reg.default_rounds or 10), 50))
         max_concurrent = max_concurrent or _reg.max_concurrent
         # 确定性种子基：同一 session 的蒙特卡洛种子可跨重启复现
         # （旧版用未播种的全局 random → 同方案两次优化胜率统计完全不同）

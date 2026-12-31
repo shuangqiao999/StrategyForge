@@ -750,6 +750,7 @@ def _make_orch(rule_engine, states, store):
     orch._cancel = None
     orch._preprocessor = None
     orch._pre_goals = []
+    orch._quick_mode = False  # phase4 自适应轮数解析需要（_resolve_total_rounds）
     orch._enable_narrate = False
     orch._enable_multi_action = False
     orch._max_actions = 3

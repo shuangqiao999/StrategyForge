@@ -50,6 +50,15 @@ _SEED_NAME_STRIP_RE = _re.compile(r'[\s\u3000""\'\'\"\"\'\'()\[\]（）【】《
 _QUICK_MAX_ROUNDS = 5
 _QUICK_MAX_AGENTS = 8
 
+# 自适应轮数（前端轮数设定已移除，轮数从"用户参数"降级为"安全上限+收敛早停"）：
+# _ADAPTIVE_MAX_ROUNDS——有目标会话的上限：收敛检查每 conv_interval 轮判定一次，
+#   核心问题已有明确答案即提前收束，实际轮数由收敛判定决定（1-100 自适应）。
+# _ADAPTIVE_NOGOAL_MAX——无目标会话的兜底上限：收敛检查依赖目标锚点，无目标
+#   会话没有收敛信号（resume 的旧版无目标会话、pre-goal 提交失败边缘情况可能
+#   落入此分支），跑满 _ADAPTIVE_MAX_ROUNDS 会是 token 黑洞，给小探索预算。
+_ADAPTIVE_MAX_ROUNDS = 100
+_ADAPTIVE_NOGOAL_MAX = 20
+
 
 def _norm_seed_name(name: str) -> str:
     """种子实体名归一化：lower + 去空白/装饰标点（与 rule_engine._norm_entity_name 同构）。"""
@@ -1077,10 +1086,62 @@ class DeductionOrchestrator:
                           status=SessionStatus.SIMULATING.value,
                           phase=DeductionPhase.SIMULATION.value)
 
+    def _resolve_total_rounds(self) -> int:
+        """自适应轮数：会话无显式 total_rounds 时按性质决定上限。
+
+        轮数设定已从前端移除（降级为安全上限+收敛早停）：
+        - 显式指定（旧版前端/API/集成直传 config，创建时已钳 [1,100]）优先；
+        - 快速模式封顶 5 轮（run() 封顶逻辑已持久化，此处兜底）；
+        - 有 pre-goal → _ADAPTIVE_MAX_ROUNDS：收敛检查判定核心问题已有明确
+          答案即提前收束，实际轮数由收敛决定；
+        - 无 pre-goal → _ADAPTIVE_NOGOAL_MAX：无收敛信号，兜底预算。
+        解析值回写会话行与 config（与快速模式轮次封顶同模式），resume/重新
+        推演路径读取确定值——回写的是自适应上限而非实际末轮，重新推演仍
+        获得完整上限（实际末轮只影响展示，由前端按状态区分）。
+        """
+        cfg_data = self.store.get(self.session.id) or {}
+        cfg = cfg_data.get("config_json", {}) or {}
+        if isinstance(cfg, str):
+            try:
+                cfg = _json.loads(cfg)
+            except Exception:
+                cfg = {}
+        explicit: int | None = None
+        if isinstance(cfg, dict) and cfg.get("total_rounds") is not None:
+            try:
+                explicit = int(cfg["total_rounds"])
+            except (TypeError, ValueError):
+                explicit = None
+        if explicit is not None:
+            resolved = max(1, min(explicit, _ADAPTIVE_MAX_ROUNDS))
+        elif self._quick_mode:
+            resolved = _QUICK_MAX_ROUNDS
+        elif getattr(self, "_pre_goals", None):
+            resolved = _ADAPTIVE_MAX_ROUNDS
+        else:
+            resolved = _ADAPTIVE_NOGOAL_MAX
+        if resolved != int(getattr(self.session, "total_rounds", 0) or 0):
+            self.session.total_rounds = resolved
+            try:
+                if isinstance(cfg, dict):
+                    cfg["total_rounds"] = resolved
+                    self.store.update(self.session.id, total_rounds=resolved,
+                                      config_json=_json.dumps(cfg, ensure_ascii=False))
+                else:
+                    self.store.update(self.session.id, total_rounds=resolved)
+            except Exception as _e:
+                logger.warning("[Orchestrator] 自适应轮数持久化失败（仅内存值生效）: %s", _e)
+        _src = ("显式指定" if explicit is not None
+                else "快速模式封顶" if self._quick_mode
+                else "有目标·自适应上限" if getattr(self, "_pre_goals", None)
+                else "无目标·兜底上限")
+        self._log("simulation", f"自适应轮数: {resolved} 轮[{_src}]（收敛即提前停止）")
+        return resolved
+
     async def _phase4_simulation(self) -> None:
         _current_phase.set("simulation")
         self._check_cancel()
-        total_rounds = self.session.total_rounds
+        total_rounds = self._resolve_total_rounds()
         re_engine = self._rule_engine
         states: dict[str, Any] = self._states
         if re_engine is not None and not states:

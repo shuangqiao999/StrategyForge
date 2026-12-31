@@ -572,6 +572,20 @@ async def start_deduction(session_id: str, request: Request):
     if session.status.value in _RUNNING_STATUSES:
         raise HTTPException(409, f"无法启动：当前状态为 {session.status.value}"
                                  "（若为崩溃残留，请强制删除会话后重建）")
+    # 推演目标必填：无 pre-goal 的会话没有收敛信号（收敛检查依赖目标锚点），
+    # 放行后只能跑满自适应上限而无明确终点——入口拦截，提示先设定目标。
+    # （仅拦新启动/重新推演；/resume 续跑不拦——旧规则启动的无目标会话
+    # 暂停后仍可继续，编排器对无目标会话有兜底轮数上限）
+    _sdata = engine.session_store.get(session_id) or {}
+    _scfg = (_sdata or {}).get("config_json", {}) or {}
+    if isinstance(_scfg, str):
+        try:
+            _scfg = json.loads(_scfg)
+        except Exception:
+            _scfg = {}
+    if not (isinstance(_scfg, dict) and _scfg.get("pre_goals")):
+        raise HTTPException(400, "推演目标为必填项：请先为该会话设定推演前目标，"
+                                 "再启动推演。")
     cancels, ded_tasks = _ded_state(request.app)
     existing = ded_tasks.get(session_id)
     if existing is not None and not existing.done():

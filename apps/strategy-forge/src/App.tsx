@@ -247,12 +247,10 @@ export default function App() {
   const [ensStarting, setEnsStarting] = useState(false);
   const [showEnsResult, setShowEnsResult] = useState(false);
   const ensPollRef = useRef<number | null>(null);
-  const [rounds, setRounds] = useState(10);
-  const [roundMode, setRoundMode] = useState<"preset" | "custom">("preset");
-  // 修复（第二轮审计 P2-17）：引擎设置里的"默认轮数"旧版是死配置——
-  // rounds 硬编码初始 10，从不与设置同步，创建会话恒发显式 total_rounds，
-  // 改设置零效果。现：用户未手动改过轮数时跟随 default_rounds。
-  const [roundsTouched, setRoundsTouched] = useState(false);
+  // 轮数设定已移除：后端自适应轮数（有目标会话上限 100 轮、收敛即提前停止；
+  // 快速模式封顶 5 轮），前端不再传 total_rounds。
+  // 选中会话已存的目标（pre-goal 提交失败兜底重送用，见 handleStart）
+  const [sessionGoals, setSessionGoals] = useState<string[]>([]);
   const [domains, setDomains] = useState<Array<{domain:string;name:string}>>([]);
 
   // ── 策略优化器 ──
@@ -391,13 +389,6 @@ export default function App() {
     tick();
     return () => { cancelled = true; };
   }, [fetchConfig, pollNonce]);
-
-  // 修复（P2-17）：引擎设置"默认轮数"生效——用户未手动改过轮数时跟随设置值
-  useEffect(() => {
-    if (!roundsTouched && cfgDefaultRounds >= 1 && cfgDefaultRounds <= 100) {
-      setRounds(cfgDefaultRounds);
-    }
-  }, [cfgDefaultRounds, roundsTouched]);
 
   // 动态加载规则包领域列表（内置 + 自定义），解耦前端硬编码
   useEffect(() => { fetchDomains(); }, []);
@@ -617,6 +608,7 @@ export default function App() {
     // 以表单种子材料为启用条件，旧版选中历史会话不载入，用户把"待推演
     // 材料"存成会话后选中它也无法发起集成推演。详情失败不阻塞会话查看。
     const reqToken = ++selectReqRef.current;
+    setSessionGoals([]);  // 先清再载：防上一会话的目标残留被误判为"已提交"
     fetch(`${API_BASE}/session/${id}`)
       .then(r => (r.ok ? r.json() : null))
       .then(d => {
@@ -627,6 +619,7 @@ export default function App() {
           ? d.pre_goals.map((g: unknown) => String(g).trim()).filter(Boolean)
           : [];
         setPreGoal(goals.join("；"));
+        setSessionGoals(goals);
         setUploadNotice("");  // 材料已切换，旧文档的截断提示失效
       })
       .catch(() => { /* 详情拉取失败：保留当前表单，不阻塞会话查看 */ });
@@ -635,9 +628,16 @@ export default function App() {
   const handleCreate = useCallback(async () => {
     if (!title.trim()) return;
     if (!sourceMaterial.trim()) return;
+    // 推演目标必填：无目标的会话没有收敛信号（后端 /start 同样硬拦），
+    // 入口即校验，避免建出无法启动的死会话
+    if (!preGoal.trim()) {
+      alert("推演目标为必填项：请先填写推演目标（核心问题/愿景），再创建会话。");
+      return;
+    }
     setCreating(true);
     try {
-      const cfg: Record<string, unknown> = { domain, total_rounds: rounds, quick_mode: quickMode };
+      // total_rounds 不再下发：后端自适应轮数（有目标上限 100 轮、收敛即停）
+      const cfg: Record<string, unknown> = { domain, quick_mode: quickMode };
       const r = await fetch(`${API_BASE}/session`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -656,7 +656,7 @@ export default function App() {
       }
       const data = await r.json();
       setSelectedId(data.id);
-      setSessions(prev => [{ id: data.id, title: data.title, status: data.status, phase: "", entity_count: 0, relation_count: 0, agent_count: 0, current_round: 0, total_rounds: rounds, created_at: data.created_at }, ...prev]);
+      setSessions(prev => [{ id: data.id, title: data.title, status: data.status, phase: "", entity_count: 0, relation_count: 0, agent_count: 0, current_round: 0, total_rounds: 0, created_at: data.created_at }, ...prev]);
       // 修复（第二轮审计 P1-2）：用户在创建页填写的"推演前愿景/目标"
       // 旧版被静默丢弃（sendPreGoal 全文件无调用点，pre_goals 机制不可达，
       // 优化器"回退会话 pre_goals"链路永远走不到）。现随创建串行提交。
@@ -681,7 +681,7 @@ export default function App() {
       alert("创建会话失败: " + (err.message || "未知错误"));
     }
     setCreating(false);
-  }, [title, sourceMaterial, domain, rounds, preGoal, quickMode]);
+  }, [title, sourceMaterial, domain, preGoal, quickMode]);
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -722,18 +722,43 @@ export default function App() {
 
   const handleStart = useCallback(async () => {
     if (!selectedId) return;
+    // 推演目标必填：会话已有目标直接启动；会话无目标但表单填了
+    // （创建时 pre-goal 提交失败的边缘情况）先补送目标再启动；
+    // 两者皆空拦截——后端 /start 同样硬拦，此处给即时反馈
+    if (sessionGoals.length === 0) {
+      if (!preGoal.trim()) {
+        alert("推演目标为必填项：请先填写推演目标，再启动推演。");
+        return;
+      }
+      try {
+        const gr = await fetch(`${API_BASE}/session/${selectedId}/pre-goal`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: preGoal.trim() }),
+        });
+        if (!gr.ok) throw new Error(`HTTP ${gr.status}`);
+        setSessionGoals([preGoal.trim()]);
+      } catch {
+        alert("推演目标提交失败，无法启动推演（目标为必填项），请重试。");
+        return;
+      }
+    }
     setLoading(true);
     setLogs([]);
     try {
       await persistSettings(selectedId);
       const r = await fetch(`${API_BASE}/session/${selectedId}/start`, { method: "POST" });
-      if (!r.ok) throw new Error(await r.text());
+      if (!r.ok) {
+        let detail = await r.text().catch(() => "");
+        try { detail = JSON.parse(detail).detail || detail; } catch { /* 非 JSON 原样展示 */ }
+        throw new Error(detail || `HTTP ${r.status}`);
+      }
       await fetchSessions();
     } catch (e: any) {
       alert("推演启动失败: " + (e.message || "未知错误"));
     }
     setLoading(false);
-  }, [selectedId, fetchSessions, persistSettings]);
+  }, [selectedId, fetchSessions, persistSettings, preGoal, sessionGoals]);
 
   const handleCancel = useCallback(async () => {
     if (!selectedId) return;
@@ -815,6 +840,12 @@ export default function App() {
       alert("请先填写种子材料（集成推演对同一材料跑多次独立推演）");
       return;
     }
+    // 推演目标必填（与创建会话同规则）：集成推演的每次运行都是独立推演，
+    // 无目标则 N 次运行全部没有收敛锚点
+    if (!preGoal.trim()) {
+      alert("推演目标为必填项：请先填写推演目标，再发起集成推演。");
+      return;
+    }
     setEnsStarting(true);
     try {
       const r = await fetch(`${API_BASE}/ensemble`, {
@@ -824,11 +855,12 @@ export default function App() {
           title: title.trim() || "集成推演",
           source_material: sourceMaterial,
           config: {
-            domain, total_rounds: rounds, quick_mode: quickMode,
+            // total_rounds 不再下发：后端自适应轮数（有目标上限 100 轮、收敛即停）
+            domain, quick_mode: quickMode,
             // 锚点继承：创建页设置的推演前目标（核心锚点）必须带入集成
             // 推演的每次运行——否则 N 次运行全部无锚点，"集成"沦为无
             // 方向即兴表演的重复（旧版静默丢弃用户设置）。
-            pre_goals: preGoal.trim() ? [preGoal.trim()] : [],
+            pre_goals: [preGoal.trim()],
           },
           n_runs: ensRuns,
         }),
@@ -849,7 +881,7 @@ export default function App() {
       alert("发起集成推演失败: " + (err.message || "未知错误"));
     }
     setEnsStarting(false);
-  }, [sourceMaterial, title, domain, rounds, quickMode, ensRuns, pollEnsemble, preGoal]);
+  }, [sourceMaterial, title, domain, quickMode, ensRuns, pollEnsemble, preGoal]);
 
   const handleEnsembleCancel = useCallback(async () => {
     if (!ensJob || ensJob.status !== "running") return;
@@ -1184,9 +1216,10 @@ export default function App() {
           />
           <textarea
             className="h-12 text-[13px] mb-2 w-full bg-bg-input text-text border border-border rounded-md p-2 resize-y"
-            placeholder="推演目标/愿景（可选）——目标怎么设定，推演就朝哪个方向演进"
+            placeholder="推演目标/愿景（必填）——目标怎么设定，推演就朝哪个方向演进；达到目标即自动收敛停止"
             value={preGoal}
             onChange={e => setPreGoal(e.target.value)}
+            style={!preGoal.trim() ? { borderColor: "#7f1d1d" } : undefined}
           />
           {/* 问句目标提示：后端会自动改写为结果目标（「谁会掌权？」→
               「明确谁会掌权」），问句作为开放性问题无法被裁决为"已达成"，
@@ -1196,39 +1229,8 @@ export default function App() {
               问句目标将自动改写为结果目标（如「谁会掌权？」→「明确谁会掌权」），确保推演可收敛裁决
             </div>
           )}
-          <div className="flex gap-1.5 mb-2 items-center">
-            <select
-              value={roundMode === "preset" ? String(rounds) : "custom"}
-              onChange={e => {
-                const v = e.target.value;
-                setRoundsTouched(true);
-                if (v === "custom") { setRoundMode("custom"); return; }
-                setRoundMode("preset");
-                setRounds(parseInt(v));
-              }}
-              title="推演轮数"
-              className="h-8 flex-1 bg-bg-card text-text border border-border rounded-md text-[13px]"
-            >
-              <option value="5">{">"} 5 轮</option>
-              <option value="10">{">"} 10 轮（默认）</option>
-              <option value="15">{">"} 15 轮</option>
-              <option value="20">{">"} 20 轮</option>
-              <option value="30">{">"} 30 轮</option>
-              <option value="50">{">"} 50 轮</option>
-              <option value="100">{">"} 100 轮</option>
-              <option value="custom">✎ 手动输入...</option>
-            </select>
-            {roundMode === "custom" && (
-              <input
-                type="number"
-                min={1} max={100}
-                value={rounds}
-                onChange={e => { const v = parseInt(e.target.value); if (v >= 1 && v <= 100) { setRoundsTouched(true); setRounds(v); } }}
-                style={{ width: 70, height: 32, background: "#0f172a", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 6, fontSize: 13, textAlign: "center" }}
-                title="手动输入 1-100 轮"
-              />
-            )}
-          </div>
+          {/* 轮数设定已移除：后端自适应轮数——有目标会话上限 100 轮，
+              收敛判定达成即提前停止；快速模式封顶 5 轮 */}
           <select
             value={domain}
             onChange={e => setDomain(e.target.value)}
@@ -1439,7 +1441,9 @@ export default function App() {
                 <span className="text-xs text-text bg-bg rounded px-2 py-0.5">{PHASE_LABELS[s.status] || s.status}</span>
                 {s.entity_count > 0 && <span className="text-xs text-muted-weak">{s.entity_count} 实体</span>}
                 {s.agent_count > 0 && <span className="text-xs text-muted-weak">{s.agent_count} 智能体</span>}
-                {s.current_round > 0 && <span className="text-xs text-muted-weak">{s.current_round}/{s.total_rounds} 轮</span>}
+                {s.current_round > 0 && (s.status === "complete" || s.status === "failed"
+                  ? <span className="text-xs text-muted-weak" title="实际推演轮数（收敛/终止即停）">{s.current_round} 轮</span>
+                  : <span className="text-xs text-muted-weak" title="自适应轮数上限——收敛即提前停止">{s.current_round}/{s.total_rounds} 轮</span>)}
               </div>
               {/* 修复（P2-7）：失败会话在列表直接显示错误原因，用户无需点进
                   会话才发现失败（旧版只有状态徽章"失败"，根因不可见） */}
@@ -1465,7 +1469,9 @@ export default function App() {
                 {selected.entity_count > 0 && <span className="pill">{selected.entity_count} 实体</span>}
                 {selected.relation_count > 0 && <span className="pill">{selected.relation_count} 关系</span>}
                 {selected.agent_count > 0 && <span className="pill">{selected.agent_count} 智能体</span>}
-                {selected.current_round > 0 && <span className="pill">{selected.current_round}/{selected.total_rounds} 轮</span>}
+                {selected.current_round > 0 && (selected.status === "complete" || selected.status === "failed"
+                  ? <span className="pill" title="实际推演轮数（收敛/终止即停）">{selected.current_round} 轮</span>
+                  : <span className="pill" title="自适应轮数上限——收敛即提前停止">{selected.current_round}/{selected.total_rounds} 轮</span>)}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <label title="启用资源分配（多动作）：每方每轮可同时把资源分配给多个动作（如进攻+防守），运行前生效" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 12, color: "#cbd5e1", cursor: "pointer" }}>
@@ -2682,8 +2688,9 @@ export default function App() {
             {settingsTab === "engine" && (
               <>
                 <div style={{ fontSize: 13, fontWeight: 700, color: "#94a3b8", marginBottom: 8, borderLeft: "3px solid #f59e0b", paddingLeft: 8 }}>推演控制</div>
-                <label style={lbl}>默认轮数 <span style={{ color: "#64748b" }}>— 创建会话时的预设推演轮数</span></label>
-                <input style={inp} type="number" min={1} max={100} value={cfgDefaultRounds} onChange={e => setCfgDefaultRounds(Math.max(1, Number(e.target.value) || 1))} />
+                {/* "默认轮数"输入已移除：轮数改由后端自适应（有目标上限 100 轮、
+                    收敛即停；快速模式封顶 5 轮）。cfgDefaultRounds 状态保留作
+                    设置回写透传——优化器探索预算仍读取该引擎配置 */}
                 <label style={lbl}>最大智能体 <span style={{ color: "#64748b" }}>— 单次推演智能体数量上限</span></label>
                 <input style={inp} type="number" min={1} max={50000} value={cfgMaxAgents} onChange={e => setCfgMaxAgents(Math.max(1, Number(e.target.value) || 1))} />
                 <label style={lbl}>候选策略数 <span style={{ color: "#64748b" }}>— LLM 每条决策生成的候选策略数</span></label>
